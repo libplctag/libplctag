@@ -1,0 +1,40 @@
+perf_benchmark: mode=auto op=read groups=1 threads=1 tags=25600 duration=10s tag=protocol=modbus-tcp&gateway=127.0.0.1:50210&path=1&name=hr10
+Creating 25600 tags...
+2026-11-28 09:18:53.807505 thread(1) tag(0) [MODBUS] WARN reset_plc:962 Starting reset_plc() - connection will be closed.
+2026-11-28 09:18:53.807572 thread(1) tag(0) [MODBUS] WARN reset_plc:978 MUTEX: Acquire. Resetting PLC.
+2026-11-28 09:18:53.807581 thread(1) tag(0) [MODBUS] WARN reset_plc:1038 MUTEX: Release. PLC reset.
+All 25600 tags created in 3635 ms.
+2026-11-28 09:18:58.478090 thread(2) tag(11036) [MODBUS] WARN mb_read_start:3620 Operation in progress!
+2026-11-28 09:18:58.478156 thread(2) tag(11036) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+
+--- Results ---
+Duration:       10001 ms
+Total ops:      252078
+Total errors:   0
+Ops/sec:        25205.3
+Latency us:     p50 999424  p95 1032192  p99 1081344  max 1085824
+CPU load:       148.71%  (59.00 us/op)
+RSS growth:     15784 KB  (peak 95112 KB)
+Create/prime:   3635 / 2588 ms
+Fairness CV:    3.71%
+Fairness ratio: 0.0000
+Worst window:   min/max 0.0000  CV 8.45%  (5 s windows of 10 s)
+Worst conn win: min/max 1.0000  CV 0.00%
+Tag ops:        CV 3.71%  std dev 0.37  (worst connection)
+
+Statistics Summary:
+-------------------
+Count:              25600
+Min:                0
+Max:                10
+Mean:               9.85
+Std Dev:            0.37
+Variance:           0.13
+CV:                 3.71%
+Min/Max Ratio:      0.000
+Q1 (25%):           10
+Median (50%):       10
+Q3 (75%):           10
+IQR (Q3-Q1):        0
+Destroying tags...
+Done.

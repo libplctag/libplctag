@@ -2064,8 +2064,8 @@ static void destroy_tag_common(plc_tag_p tag) {
         plc_tag_generic_handle_event_callbacks(tag);
     }
 
-    /* wake the tickler */
-    plc_tag_tickler_wake();
+    /* wake the tickler, unless it skips this tag: a wake is a full scan of every tag. */
+    if(!atomic_get_bool(&tag->skip_tickler)) { plc_tag_tickler_wake(); }
 
     /* release the reference outside the mutex. */
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "rc_dec: Releasing reference to tag %" PRId32 " and tag mutex not locked.",

@@ -182,6 +182,9 @@ static int cmp_int64(const void *a, const void *b) {
 
 /* Read every tag at least passes times and for at least read_s seconds.  Logs each pass, then
    the summary.  Returns the failure count. */
+/* How long the create phase took, for the "first data" line: set once, after create. */
+static int64_t create_us = 0;
+
 static int32_t run_reads(int32_t passes, int32_t read_s) {
     int32_t cap = passes;
     int64_t *pass_us = (int64_t *)calloc((size_t)cap, sizeof(int64_t));
@@ -214,6 +217,12 @@ static int32_t run_reads(int32_t passes, int32_t read_s) {
         printf("read     pass %" PRId32 ": %" PRId32 " tags in %.3f ms, %.0f tags/s, %" PRId32 " failures\n", done + 1, num_tags,
                (double)pass_us[done] / 1000.0, pass_us[done] > 0 ? (double)num_tags * 1e6 / (double)pass_us[done] : 0.0,
                failures);
+        if(done == 0 && failures == 0) {
+            /* What an application waits for before it has a value from every tag: the cold
+               connection and create, then one read of each (the write phase is not counted). */
+            printf("first    data from %" PRId32 " tags in %.1f ms (create %.1f ms + first read pass %.1f ms)\n", num_tags,
+                   (double)(create_us + pass_us[0]) / 1000.0, (double)create_us / 1000.0, (double)pass_us[0] / 1000.0);
+        }
     }
 
     mark("reads end");
@@ -519,6 +528,7 @@ int main(int argc, char **argv) {
     mark("create start");
     failures += run_phase(PHASE_CREATE, &elapsed_us);
     mark("create end");
+    create_us = elapsed_us;
     int64_t rss_created_kb = peak_rss_kb();
     printf("memory   peak RSS %" PRId64 " KB before create, %" PRId64 " KB after create, %.0f bytes per tag\n", rss_start_kb,
            rss_created_kb, (double)(rss_created_kb - rss_start_kb) * 1024.0 / num_tags);

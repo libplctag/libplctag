@@ -1,0 +1,69 @@
+perf_env: power and thermal state are only checked on macOS.
+server: build-release/bin_dist/ab_server --plc=ControlLogix --port=44870 --path=1,0 --tag=TestBigArray:DINT[1000]
+
+=== period 50 ms
+  period 50 ms, 100 tags: on time (reads 20001 of 20000, worst gap 51 ms, errors 0, client 2% CPU)
+  period 50 ms, 200 tags: on time (reads 39979 of 40000, worst gap 59 ms, errors 0, client 3% CPU)
+  period 50 ms, 400 tags: on time (reads 79965 of 80000, worst gap 59 ms, errors 0, client 7% CPU)
+  period 50 ms, 800 tags: on time (reads 159951 of 160000, worst gap 61 ms, errors 0, client 15% CPU)
+  period 50 ms, 1600 tags: on time (reads 319929 of 320000, worst gap 61 ms, errors 0, client 36% CPU)
+  period 50 ms, 3200 tags: on time (reads 640082 of 640064, worst gap 75 ms, errors 0, client 120% CPU)
+  period 50 ms, 6400 tags: LATE (reads 1279131 of 1280000, worst gap 130 ms, errors 0, client 189% CPU)
+  period 50 ms, 4800 tags: on time (reads 960049 of 960000, worst gap 88 ms, errors 0, client 173% CPU)
+  period 50 ms, 5600 tags: on time (reads 1119990 of 1120000, worst gap 79 ms, errors 0, client 184% CPU)
+  period 50 ms, 6000 tags: on time (reads 1199971 of 1200000, worst gap 56 ms, errors 0, client 186% CPU)
+
+=== period 100 ms
+  period 100 ms, 100 tags: on time (reads 9993 of 10000, worst gap 111 ms, errors 0, client 2% CPU)
+  period 100 ms, 200 tags: on time (reads 19991 of 20000, worst gap 110 ms, errors 0, client 2% CPU)
+  period 100 ms, 400 tags: on time (reads 40000 of 40000, worst gap 100 ms, errors 0, client 4% CPU)
+  period 100 ms, 800 tags: on time (reads 79985 of 80000, worst gap 115 ms, errors 0, client 9% CPU)
+  period 100 ms, 1600 tags: on time (reads 159988 of 160000, worst gap 118 ms, errors 0, client 23% CPU)
+  period 100 ms, 3200 tags: on time (reads 319958 of 320032, worst gap 124 ms, errors 0, client 65% CPU)
+  period 100 ms, 6400 tags: on time (reads 640026 of 640000, worst gap 107 ms, errors 0, client 166% CPU)
+  period 100 ms, 12800 tags: on time (reads 1279543 of 1280000, worst gap 116 ms, errors 0, client 191% CPU)
+  period 100 ms, 25600 tags: LATE (reads 2514463 of 2560000, worst gap 267 ms, errors 0, client 211% CPU)
+  period 100 ms, 19200 tags: LATE (reads 1881527 of 1920000, worst gap 362 ms, errors 0, client 200% CPU)
+  period 100 ms, 16000 tags: LATE (reads 1599241 of 1600000, worst gap 225 ms, errors 0, client 196% CPU)
+  period 100 ms, 14400 tags: on time (reads 1439408 of 1440000, worst gap 116 ms, errors 0, client 195% CPU)
+  period 100 ms, 15200 tags: LATE (reads 1519058 of 1520000, worst gap 201 ms, errors 0, client 194% CPU)
+
+=== period 250 ms
+  period 250 ms, 100 tags: on time (reads 3997 of 4000, worst gap 258 ms, errors 0, client 1% CPU)
+  period 250 ms, 200 tags: on time (reads 7999 of 8000, worst gap 260 ms, errors 0, client 2% CPU)
+  period 250 ms, 400 tags: on time (reads 15993 of 16000, worst gap 254 ms, errors 0, client 3% CPU)
+  period 250 ms, 800 tags: on time (reads 32000 of 32000, worst gap 251 ms, errors 0, client 6% CPU)
+  period 250 ms, 1600 tags: on time (reads 63968 of 64000, worst gap 263 ms, errors 0, client 13% CPU)
+  period 250 ms, 3200 tags: on time (reads 128000 of 128000, worst gap 261 ms, errors 0, client 41% CPU)
+  period 250 ms, 6400 tags: on time (reads 256040 of 256000, worst gap 254 ms, errors 0, client 143% CPU)
+  period 250 ms, 12800 tags: on time (reads 511898 of 512000, worst gap 276 ms, errors 0, client 164% CPU)
+  period 250 ms, 25600 tags: on time (reads 1023205 of 1024000, worst gap 471 ms, errors 0, client 181% CPU)
+  period 250 ms, 51200 tags: on time (reads 2044859 of 2048000, worst gap 465 ms, errors 0, client 208% CPU)
+  period 250 ms, 102400 tags: LATE (no result, rc 1)
+  period 250 ms, 76800 tags: LATE (reads 1219340 of 3072307, worst gap 621 ms, errors 0, client 173% CPU)
+  period 250 ms, 64000 tags: on time (reads 2522164 of 2560256, worst gap 374 ms, errors 0, client 215% CPU)
+  period 250 ms, 70400 tags: LATE (reads 1254440 of 2816000, worst gap 742 ms, errors 0, client 173% CPU)
+
+=== period 1000 ms
+  period 1000 ms, 100 tags: on time (reads 1000 of 1000, worst gap 1008 ms, errors 0, client 1% CPU)
+  period 1000 ms, 200 tags: on time (reads 1997 of 2000, worst gap 1006 ms, errors 0, client 1% CPU)
+  period 1000 ms, 400 tags: on time (reads 4000 of 4000, worst gap 1005 ms, errors 0, client 2% CPU)
+  period 1000 ms, 800 tags: on time (reads 8000 of 8000, worst gap 1010 ms, errors 0, client 4% CPU)
+  period 1000 ms, 1600 tags: on time (reads 15991 of 16000, worst gap 1011 ms, errors 0, client 9% CPU)
+  period 1000 ms, 3200 tags: on time (reads 31974 of 32000, worst gap 1012 ms, errors 0, client 22% CPU)
+  period 1000 ms, 6400 tags: on time (reads 64003 of 64000, worst gap 1012 ms, errors 0, client 112% CPU)
+  period 1000 ms, 12800 tags: on time (reads 127989 of 128000, worst gap 1009 ms, errors 0, client 126% CPU)
+  period 1000 ms, 25600 tags: on time (reads 255951 of 256000, worst gap 1013 ms, errors 0, client 145% CPU)
+  period 1000 ms, 51200 tags: on time (reads 511695 of 512000, worst gap 1024 ms, errors 0, client 166% CPU)
+  period 1000 ms, 102400 tags: LATE (no result, rc 1)
+  period 1000 ms, 76800 tags: on time (reads 767411 of 768000, worst gap 1044 ms, errors 0, client 178% CPU)
+  period 1000 ms, 89600 tags: on time (reads 894393 of 896089, worst gap 1054 ms, errors 0, client 180% CPU)
+  period 1000 ms, 96000 tags: on time (reads 962149 of 960096, worst gap 1025 ms, errors 0, client 186% CPU)
+
+cip: maximum on-time tags, 10 s runs, delay 0 ms
+
+period ms   max tags    reads/s  client %  first late
+       50       6000     120000     185.6        6400
+      100      14400     144000     194.5       15200
+      250      64000     256000     214.8       70400
+     1000      96000      96000     185.6      102400

@@ -1,0 +1,126 @@
+perf_benchmark: mode=auto op=read groups=1 threads=1 tags=38400 duration=10s tag=protocol=modbus-tcp&gateway=127.0.0.1:50210&path=1&name=hr10
+Creating 38400 tags...
+2026-11-28 09:34:12.116711 thread(1) tag(0) [MODBUS] WARN reset_plc:975 Starting reset_plc() - connection will be closed.
+2026-11-28 09:34:12.116783 thread(1) tag(0) [MODBUS] WARN reset_plc:991 MUTEX: Acquire. Resetting PLC.
+2026-11-28 09:34:12.116792 thread(1) tag(0) [MODBUS] WARN reset_plc:1051 MUTEX: Release. PLC reset.
+All 38400 tags created in 1653 ms.
+2026-11-28 09:34:13.770505 thread(2) tag(31) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.770521 thread(2) tag(31) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.771457 thread(2) tag(50) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.771469 thread(2) tag(50) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.772375 thread(2) tag(68) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.772391 thread(2) tag(68) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.773195 thread(2) tag(84) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.773215 thread(2) tag(84) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.773948 thread(2) tag(99) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.773960 thread(2) tag(99) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.774747 thread(2) tag(115) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.774766 thread(2) tag(115) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.875958 thread(2) tag(11252) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.875988 thread(2) tag(11252) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.876922 thread(2) tag(11271) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.876947 thread(2) tag(11271) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.877735 thread(2) tag(11287) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.877752 thread(2) tag(11287) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.878528 thread(2) tag(11303) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.878549 thread(2) tag(11303) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.879284 thread(2) tag(11318) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.879297 thread(2) tag(11318) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.880046 thread(2) tag(11336) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.880058 thread(2) tag(11336) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.880776 thread(2) tag(11351) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.880788 thread(2) tag(11351) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.881474 thread(2) tag(11365) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.881485 thread(2) tag(11365) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.980962 thread(2) tag(22189) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.980997 thread(2) tag(22189) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.981942 thread(2) tag(22208) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.981977 thread(2) tag(22208) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.982667 thread(2) tag(22212) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.982685 thread(2) tag(22212) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.983545 thread(2) tag(22229) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.983564 thread(2) tag(22229) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.984401 thread(2) tag(22246) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.984414 thread(2) tag(22246) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.985193 thread(2) tag(22262) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.985209 thread(2) tag(22262) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.985931 thread(2) tag(22277) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.985943 thread(2) tag(22277) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.986645 thread(2) tag(22291) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.986660 thread(2) tag(22291) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.987345 thread(2) tag(22305) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.987358 thread(2) tag(22305) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.988080 thread(2) tag(22318) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.988101 thread(2) tag(22318) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.988959 thread(2) tag(22337) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.988979 thread(2) tag(22337) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.989813 thread(2) tag(22357) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.989825 thread(2) tag(22357) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:13.990618 thread(2) tag(22375) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:13.990636 thread(2) tag(22375) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.091932 thread(2) tag(33446) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.091963 thread(2) tag(33446) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.092617 thread(2) tag(33447) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.092633 thread(2) tag(33447) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.093433 thread(2) tag(33463) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.093452 thread(2) tag(33463) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.093478 thread(2) tag(33464) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.093487 thread(2) tag(33464) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.094241 thread(2) tag(33481) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.094258 thread(2) tag(33481) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.095011 thread(2) tag(33498) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.095035 thread(2) tag(33498) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.095770 thread(2) tag(33515) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.095781 thread(2) tag(33515) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.096476 thread(2) tag(33530) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.096488 thread(2) tag(33530) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.097178 thread(2) tag(33546) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.097190 thread(2) tag(33546) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.097906 thread(2) tag(33562) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.097942 thread(2) tag(33562) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.098636 thread(2) tag(33576) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.098648 thread(2) tag(33576) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.099372 thread(2) tag(33594) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.099391 thread(2) tag(33594) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.100093 thread(2) tag(33611) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.100105 thread(2) tag(33611) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.100805 thread(2) tag(33627) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.100817 thread(2) tag(33627) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.101499 thread(2) tag(33643) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.101511 thread(2) tag(33643) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.102205 thread(2) tag(33659) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.102224 thread(2) tag(33659) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+2026-11-28 09:34:14.127934 thread(2) tag(36438) [MODBUS] WARN mb_read_start:3633 Operation in progress!
+2026-11-28 09:34:14.127967 thread(2) tag(36438) [LIB] WARN plc_tag_read:2218 Response from read command returned error PLCTAG_ERR_BUSY!
+
+--- Results ---
+Duration:       10000 ms
+Total ops:      307849
+Total errors:   0
+Ops/sec:        30784.9
+Latency us:     p50 1277952  p95 1540096  p99 1540096  max 1525996
+CPU load:       78.80%  (25.60 us/op)
+RSS growth:     23248 KB  (peak 140940 KB)
+Create/prime:   1653 / 1609 ms
+Fairness CV:    14.29%
+Fairness ratio: 0.0000
+Worst window:   min/max 0.0000  CV 21.52%  (5 s windows of 10 s)
+Worst conn win: min/max 1.0000  CV 0.00%
+Tag ops:        CV 14.29%  std dev 1.15  (worst connection)
+
+Statistics Summary:
+-------------------
+Count:              38400
+Min:                0
+Max:                10
+Mean:               8.02
+Std Dev:            1.15
+Variance:           1.31
+CV:                 14.29%
+Min/Max Ratio:      0.000
+Q1 (25%):           7
+Median (50%):       8
+Q3 (75%):           9
+IQR (Q3-Q1):        2
+Destroying tags...
+Done.

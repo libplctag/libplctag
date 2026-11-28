@@ -55,6 +55,7 @@ MAX_ARRAY_ELEMS = 65535
 # test_many_tags output lines this script reads; every other line is only echoed.
 PATTERNS = {
     "create_ms": r"^create\s+\d+ tags in (\d+) ms",
+    "first_data_ms": r"^first\s+data from \d+ tags in ([\d.]+) ms",
     "write_ms": r"^write\s+\d+ tags in (\d+) ms",
     "destroy_ms": r"^destroy\s+\d+ tags in (\d+) ms",
     "fastest_ms,median_ms,slowest_ms,mean_ms":
@@ -145,7 +146,7 @@ COLUMNS = (("tags", "tags", "{:.0f}"), ("rc", "rc", "{:.0f}"),
            ("server_cpu_pct", "srv %", "{:.1f}"), ("server_thread_pct", "srv thr %", "{:.1f}"),
            ("machine_cpu_pct", "mach %", "{:.1f}"), ("rss_created_kb", "cli KB", "{:.0f}"),
            ("bytes_per_tag", "B/tag", "{:.0f}"), ("server_rss_kb", "srv KB", "{:.0f}"),
-           ("create_ms", "create ms", "{:.0f}"), ("destroy_ms", "destroy ms", "{:.0f}"),
+           ("create_ms", "create ms", "{:.0f}"), ("first_data_ms", "first data ms", "{:.0f}"), ("destroy_ms", "destroy ms", "{:.0f}"),
            ("allocs_per_create", "allocs/create", "{:.2f}"), ("allocs_per_read", "allocs/read", "{:.4f}"))
 
 
@@ -173,8 +174,9 @@ def self_check():
                "memory   peak RSS 100 KB before create, 300 KB after create, 1024 bytes per tag\n",
                "reads    3 passes: fastest 1.500 ms, median 2.000 ms, slowest 3.000 ms, mean 2.167 ms\n",
                "rate     fastest pass 133333 tags/s, median pass 100000 tags/s, overall 90000 tags/s\n",
-               "CPU      client 5.0 ms over 7.0 ms of reads, 71.4% of one core\n"])
-    assert r["create_ms"] == 12 and r["bytes_per_tag"] == 1024 and r["median_ms"] == 2.0
+               "CPU      client 5.0 ms over 7.0 ms of reads, 71.4% of one core\n",
+               "first    data from 200 tags in 14.5 ms (create 12.0 ms + first read pass 2.5 ms)\n"])
+    assert r["first_data_ms"] == 14.5 and r["create_ms"] == 12 and r["bytes_per_tag"] == 1024 and r["median_ms"] == 2.0
     assert r["fastest_rate"] == 133333 and r["client_cpu_pct"] == 71.4
     assert "-" in table([dict(tags=1)])
     assert server_limited(dict(server_cpu_pct=96.0), 95) and not server_limited(dict(server_cpu_pct=50.0), 95)

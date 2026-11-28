@@ -253,13 +253,13 @@ Runs on the code from Phase 8.  Items are from the must-do list.
 
 | Item | Work | Who |
 | --- | --- | --- |
-| #6 | Connection-count ramp on the L81, 1 to 8 connections | Built 2026-11-18 (`run_connection_ramp.py`, in `run_hardware_tests.py`); user runs |
-| #8 | Modbus tag ramp, 50 to 50000 tags | Built 2026-11-18 (`run_tag_ramp.py --protocol=modbus`); user runs on Linux |
-| #13 | Allocation counting by interposing, macOS and Linux | Built 2026-11-18 (`liballoc_count`, `run_tag_ramp.py --alloc-count`); macOS checked, Linux needs `-DUSE_VALGRIND=1` |
-| #10 | v2.7.2 vs HEAD, no regressions | User, Linux |
-| #11 | Fairness gate thresholds, final on Linux | User, Linux |
-| #14, #15 | Linux fairness and Modbus scale matrices; final performance numbers | User, Linux |
-| #18 | Backoff unit tests in Windows and ARM CI | Check the CI run |
+| #6 | Connection-count ramp on the L81, 1 to 8 connections | Built 2026-11-18 (`run_connection_ramp.py`, in `run_hardware_tests.py`); not run on Linux 2026-11-24 |
+| #8 | Modbus tag ramp, 50 to 50000 tags | Built 2026-11-18 (`run_tag_ramp.py --protocol=modbus`); Linux 2026-11-24: fails at 50000 tags, 1 connection |
+| #13 | Allocation counting by interposing, macOS and Linux | Built 2026-11-18 (`liballoc_count`, `run_tag_ramp.py --alloc-count`); macOS checked; Linux 2026-11-24: no counts |
+| #10 | v2.7.2 vs HEAD, no regressions | Linux 2026-11-24: WORSE cells (Modbus 14, Logix 368) |
+| #11 | Fairness gate thresholds, final on Linux | Linux 2026-11-24: gate agreed (single thread, every tag within 1 op of the median); in `stats.c` |
+| #14, #15 | Linux fairness and Modbus scale matrices; final performance numbers | Linux 2026-11-24: Modbus and Logix scale, Logix release run; Modbus fairness spot check; CIP fairness at 200 tags |
+| #18 | Backoff unit tests in Windows and ARM CI | User: mostly passing, a few timing failures (2026-11-24) |
 
 Release when all of Phase 9 passes.
 

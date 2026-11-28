@@ -1,0 +1,7 @@
+a run 1: ops=79200 cpu=33.85% max_gap_ms=105 p99_ms=104
+b run 1: ops=78851 cpu=42.41% max_gap_ms=238 p99_ms=143
+a run 2: ops=78357 cpu=33.77% max_gap_ms=220 p99_ms=193
+b run 2: ops=78727 cpu=41.09% max_gap_ms=219 p99_ms=135
+a run 3: ops=79200 cpu=34.23% max_gap_ms=153 p99_ms=125
+b run 3: ops=78916 cpu=41.12% max_gap_ms=145 p99_ms=121
+DONE

@@ -120,12 +120,12 @@ def thread_sweep_matrix(protocol, delay_ms=0, thread_counts=SWEEP_THREADS, tags_
     return configs
 
 
-def fairness_matrix(delay_ms=1.0):
+def fairness_matrix(delay_ms=1.0, tags=None):
     """Threads x connections at a fixed tag count, every server at the same delay."""
     configs = []
     for protocol, (threads, conns), mode, op in itertools.product(
             ["logix", "micro800", "modbus"], MATRIX_CELLS, ["sync", "async"], ["read", "write"]):
-        configs.append(dict(protocol=protocol, delay=delay_ms, tags=MATRIX_TAGS[protocol], duration=MATRIX_DURATION[protocol],
+        configs.append(dict(protocol=protocol, delay=delay_ms, tags=tags or MATRIX_TAGS[protocol], duration=MATRIX_DURATION[protocol],
                             threads=threads, groups=conns, group_by="tag", per_conn_tag=True, elems=1,
                             mode=mode, op=op))
     return configs
@@ -556,6 +556,7 @@ def main():
     p.add_argument("--only", help="run only configurations whose key contains this text; comma separated for several")
     p.add_argument("--thread-sweep", choices=["modbus", "logix", "micro800"], help="run the thread sweep instead")
     p.add_argument("--fairness-matrix", action="store_true", help="run the step 3A fairness matrix instead")
+    p.add_argument("--fairness-tags", type=int, help="fairness matrix: tags per cell for every protocol, instead of the default")
     p.add_argument("--scale-matrix", choices=["modbus", "logix", "micro800"],
                    help="run the tags x threads x connections matrix instead")
     p.add_argument("--release-matrix", choices=["modbus", "logix", "micro800"],
@@ -585,7 +586,7 @@ def main():
         p.error("--a, --b and --server-dir (or --logix-attrs) are required")
 
     if args.fairness_matrix:
-        matrix = fairness_matrix(1.0 if args.delay_ms is None else args.delay_ms)
+        matrix = fairness_matrix(1.0 if args.delay_ms is None else args.delay_ms, args.fairness_tags)
     elif args.release_matrix:
         matrix = release_matrix(args.release_matrix, 0.3 if args.delay_ms is None else args.delay_ms)
     elif args.auto_matrix:

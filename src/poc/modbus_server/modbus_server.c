@@ -341,7 +341,9 @@ static void print_statistics(server_ctx_t *server) {
 static void signal_handler(void) {
     if(g_server) {
         g_server->running = 0;
-        coro_stop(g_server->coro_net);
+        /* the tasks' socket calls now fail, so each one frees what it owns and ends. */
+        socket_set_shutdown();
+        coro_drain(g_server->coro_net);
     }
 }
 

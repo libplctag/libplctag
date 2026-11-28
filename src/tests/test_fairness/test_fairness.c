@@ -340,8 +340,9 @@ int main(int argc, char **argv) {
     stats_print_summary(stderr, &summary);
     stats_print_histogram(stderr, read_counts, num_tags, 0, 40);
 
-    /* Assess fairness and set return code */
-    if(stats_assess_fairness(&summary, stderr) != 0) { rc = PLCTAG_ERR_BAD_STATUS; }
+    /* Assess fairness and set return code.  The gate is within one connection, so with
+       several connections only the per-connection check below fails the test. */
+    if(stats_assess_fairness(&summary, stderr, num_groups <= 1) != 0) { rc = PLCTAG_ERR_BAD_STATUS; }
 
     /* Each connection's tags must be fair among themselves too. */
     for(int32_t g = 0; g < num_groups && num_groups > 1; g++) {
@@ -358,7 +359,7 @@ int main(int argc, char **argv) {
 
         fprintf(stderr, "\nConnection %" PRId32 " (%d tags):\n", g + 1, group_size);
         if(group_size > 1 && stats_calculate(group_counts, group_size, &group_summary) == 0) {
-            if(stats_assess_fairness(&group_summary, stderr) != 0) { rc = PLCTAG_ERR_BAD_STATUS; }
+            if(stats_assess_fairness(&group_summary, stderr, 1) != 0) { rc = PLCTAG_ERR_BAD_STATUS; }
         }
 
         free(group_counts);

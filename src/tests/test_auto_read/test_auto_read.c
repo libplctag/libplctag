@@ -412,7 +412,7 @@ int main(int argc, char **argv) {
 
     /* across mixed periods the counts differ by design. */
     int fair = 1;
-    if(stats_ok && num_periods == 1) { fair = (stats_assess_fairness(&summary, stderr) == 0); }
+    if(stats_ok && num_periods == 1) { fair = (stats_assess_fairness(&summary, stderr, 1) == 0); }
 
     /* A tag that never reads is perfectly fair, so check the count too.  The floor is half
        the expected count, loose enough for CI stalls; it catches a stopped tag, not a slow one. */

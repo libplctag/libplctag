@@ -315,9 +315,12 @@ Read, median ops/s:
 
 Proposed thresholds, from these runs:
 
-- `tag_cv` ≤ 1% (HEAD's worst is 0.59%).
-- `window_min_max` ≥ 0.80 (HEAD's worst is 0.857). To be confirmed against the
-  performance/efficiency core gap.
+- Superseded 2026-11-24 (Linux Modbus run): `tag_cv` ≤ 1% and a cross-thread `window_min_max` ≥ 0.80
+  are not gates. At about 13 ops per tag one op is about 7%, and cross-thread ratios measure the OS
+  scheduler. The gate is one thread, within one connection: every tag within 1 op of the median
+  (`tag_std_dev` ≤ 0.5 as a check). `tag_cv` and `window_min_max` are reported only.
+- Earlier proposal, from the macOS runs: `tag_cv` ≤ 1% (HEAD's worst 0.59%), `window_min_max` ≥ 0.80
+  (HEAD's worst 0.857).
 
 ### v2.7.2 vs HEAD 5b148252, tags × threads × connections, Linux (2026-11-01)
 

@@ -1,0 +1,16 @@
+modbus period=100 tags=4000 a run1: reads=363131 of 396000 (92%) cpu=164.91% p99_ms=303
+modbus period=100 tags=4000 b run1: reads=71692 of 396000 (18%) cpu=157.88% p99_ms=770
+modbus period=100 tags=4000 a run2: reads=377643 of 396000 (95%) cpu=169.76% p99_ms=193
+modbus period=100 tags=4000 b run2: reads=77740 of 396000 (20%) cpu=160.79% p99_ms=868
+modbus period=100 tags=4000 a run3: reads=380216 of 396000 (96%) cpu=169.52% p99_ms=176
+modbus period=100 tags=4000 b run3: reads=72704 of 396000 (18%) cpu=158.29% p99_ms=672
+modbus period=100 tags=1900 a run1: reads=188698 of 188100 (100%) cpu=83.75% p99_ms=143
+modbus period=100 tags=1900 b run1: reads=169003 of 188100 (90%) cpu=127.65% p99_ms=319
+modbus period=100 tags=1900 a run2: reads=189044 of 188100 (101%) cpu=82.82% p99_ms=121
+modbus period=100 tags=1900 b run2: reads=179982 of 188100 (96%) cpu=139.75% p99_ms=233
+modbus period=100 tags=1900 a run3: reads=189725 of 188100 (101%) cpu=84.63% p99_ms=125
+modbus period=100 tags=1900 b run3: reads=178966 of 188100 (95%) cpu=140.48% p99_ms=201
+modbus period=1000 tags=35200 a run1: reads=299939 of 316800 (95%) cpu=178.87% p99_ms=1278
+modbus period=1000 tags=35200 b run1: 
+modbus period=1000 tags=35200 a run2: reads=308309 of 316800 (97%) cpu=179.45% p99_ms=1147
+modbus period=1000 tags=35200 b run2: 

@@ -1,0 +1,21 @@
+command=python3 src/tests/scripts/run_max_load.py --bench=perf/a/perf_benchmark --server-dir=build-release/bin_dist --protocol=modbus --max-tags=20000
+start=2026-11-26T19:45:31-0800
+commit=v2.7.2-233-gf0ba6b58-dirty
+---
+os=Linux
+arch=x86_64
+kernel=7.1.3+deb14-amd64
+hostname=dell-tower
+manufacturer=Dell Inc.
+product=Precision Tower 3420
+cpu_model=Intel(R) Core(TM) i5-6500 CPU @ 3.20GHz
+cpu_count=4
+cpu_freq=3300.002 MHz
+ram=31 GB
+ulimit_n=1024
+thermal_before=
+deep_idle_before=blocked
+end=2026-11-26T19:50:12-0800
+thermal_after=
+deep_idle_after=blocked
+exit_code=0

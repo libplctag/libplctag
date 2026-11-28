@@ -21,19 +21,19 @@ Consolidated 2026-11-08 from `ephemeral_docs/deferred_fixes.md` (DF),
 | 3 | `PLCTAG_MAX_TAGS` default | ST §7 | 262144 | Done in code; record only |
 | 4 | Pad slot table entries to 64 bytes | ST §7 | Keep unpadded; revisit if cache effects show in testing | Decided |
 | 5 | Idle CPU phase in `test_many_tags` | SP 1.1 | Add it, off by default (`--idle-s`) | Done |
-| 6 | Connection count ramp on the L81, 1-8 connections | SP 1.2 | Short hardware test | Built 2026-11-18; user runs |
-| 7 | CIP tag ramp, 200 to 200000 tags, zero delay | SP 1.3/1.4 | `run_tag_ramp.py` + `test_many_tags --passes --read-s` | Built; 200000 is client-bound, see #16 |
-| 8 | Modbus tag ramp, 50 to 50000 tags | SP 2.3 | New ramp test, stop at 100% server CPU | Built 2026-11-18; user runs on Linux |
+| 6 | Connection count ramp on the L81, 1-8 connections | SP 1.2 | Short hardware test | Built 2026-11-18; not run on Linux 2026-11-24 (optional) |
+| 7 | CIP tag ramp, 200 to 200000 tags, zero delay | SP 1.3/1.4 | `run_tag_ramp.py` + `test_many_tags --passes --read-s` | Linux 2026-11-24 run: 427 ms median at 200000, HEAD only; see SUMMARY.md |
+| 8 | Modbus tag ramp, 50 to 50000 tags | SP 2.3 | New ramp test, stop at 100% server CPU | Linux 2026-11-24: fails at 50000 tags, 1 connection (PENDING); stop rule not reached |
 | 9 | Machine-total and per-thread CPU monitoring | SP 3.4 | Added to `run_perf_compare.py`; macOS path untested | Done (Linux) |
-| 10 | v2.7.2 vs HEAD: no regressions | SP 3.5 | Keep the pairwise comparison; no 2.7.0/2.7.1 table | Run on Linux |
-| 11 | Fairness gate thresholds | SP 3A | Functional on M1, final on Linux | To do |
+| 10 | v2.7.2 vs HEAD: no regressions | SP 3.5 | Keep the pairwise comparison; no 2.7.0/2.7.1 table | Linux 2026-11-24: WORSE cells, Modbus 14 of 192, Logix 368 of 444 (CPU per op); see SUMMARY.md |
+| 11 | Fairness gate thresholds | SP 3A | Functional on M1, final on Linux | Linux 2026-11-24: gate agreed: one thread, every tag within 1 op of the median per connection; in `stats.c` |
 | 12 | Release regression gate | SP 4 | Covered by 5-11 | Follows from them |
-| 13 | Allocation counting by interposing | SP 5 | macOS and Linux | Built 2026-11-18; checked on macOS |
-| 14 | Re-run Linux fairness and Modbus scale matrices, deep idle blocked | PF | User runs | To run |
-| 15 | Final performance numbers | PF | Linux machine | To run |
+| 13 | Allocation counting by interposing | SP 5 | macOS and Linux | Linux 2026-11-24: no counts, runner reports alloc_count not loaded |
+| 14 | Re-run Linux fairness and Modbus scale matrices, deep idle blocked | PF | User runs | Linux 2026-11-24: Modbus scale and fairness spot check run; CIP fairness at 200 tags run |
+| 15 | Final performance numbers | PF | Linux machine | Linux 2026-11-24: Logix scale and release run; see SUMMARY.md |
 | 16 | Tag list insert and remove cost | PF | Array, list and treap trialled | Treap committed (c4753f13) |
 | 17 | Small first packet of an async cycle | PF | Deferred: only a tight poll loop shows it | Deferred 2026-11-08 |
-| 18 | Backoff unit tests on Windows and ARM in CI | DF | Not reviewed | Check the next CI run |
+| 18 | Backoff unit tests on Windows and ARM in CI | DF | Not reviewed | User: mostly passing, a few timing failures; not verified here (2026-11-24) |
 
 Deferred or closed are listed at the end.
 

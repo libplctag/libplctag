@@ -96,6 +96,12 @@ util_err_t coro_run(coro_net_t **coro_net, uint32_t tick_interval_ms);
 util_err_t coro_stop(coro_net_t *coro_net);
 
 /**
+ * @brief Like coro_stop(), but first lets every task run until it removes itself (for two seconds at most).
+ *        The tasks must be told to finish some other way, such as socket_set_shutdown().  Safe in a signal handler.
+ */
+util_err_t coro_drain(coro_net_t *coro_net);
+
+/**
  * @brief Set the time (util_mono_us()) at which a task waiting in coro_wait_until() runs again.
  */
 void coro_set_wake(coro_task_handle_t task, int64_t deadline_us);

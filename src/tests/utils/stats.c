@@ -194,50 +194,23 @@ void stats_print_histogram(FILE *stream, const int *values, int count, int num_b
     free(buckets);
 }
 
-int stats_assess_fairness(const stats_summary_t *summary, FILE *stream) {
+int stats_assess_fairness(const stats_summary_t *summary, FILE *stream, int gate) {
     if(!summary) { return -1; }
 
-    int is_fair = 1;
+    /* One thread, one connection: every tag completes the same number of ops, give or take
+     * one of the median (healthy runs show 50, 51 and 52 together: tags start at different
+     * points in the first period and a read may be in flight at the end).  CV and min/max are reported only: at a dozen ops per tag one op is about 7%, and
+     * across threads they mostly measure the OS scheduler. */
+    int is_fair = (summary->median - summary->min) <= 1 && (summary->max - summary->median) <= 1;
 
     if(stream) {
         fprintf(stream, "\nFairness Assessment:\n");
         fprintf(stream, "--------------------\n");
-
-        /* CV assessment */
-        if(summary->cv < 5.0) {
-            fprintf(stream, "CV:        EXCELLENT (%.2f%% < 5%%)\n", summary->cv);
-        } else if(summary->cv < 10.0) {
-            fprintf(stream, "CV:        GOOD (%.2f%% < 10%%)\n", summary->cv);
-        } else if(summary->cv < 20.0) {
-            fprintf(stream, "CV:        ACCEPTABLE (%.2f%% < 20%%)\n", summary->cv);
-        } else {
-            fprintf(stream, "CV:        POOR (%.2f%% >= 20%%)\n", summary->cv);
-            is_fair = 0;
-        }
-
-        /* Min/Max ratio assessment */
-        if(summary->min_max_ratio > 0.9) {
-            fprintf(stream, "Min/Max:   EXCELLENT (%.3f > 0.9)\n", summary->min_max_ratio);
-        } else if(summary->min_max_ratio > 0.8) {
-            fprintf(stream, "Min/Max:   GOOD (%.3f > 0.8)\n", summary->min_max_ratio);
-        } else if(summary->min_max_ratio > 0.7) {
-            fprintf(stream, "Min/Max:   ACCEPTABLE (%.3f > 0.7)\n", summary->min_max_ratio);
-        } else {
-            /* ponytail: min/max ratio is an extreme-value order statistic over
-             * num_tags samples, not a dispersion measure -- it gets more
-             * extreme as num_tags grows or per-tag counts shrink (e.g. under
-             * ASan/MSan's slowdown), even when scheduling is perfectly fair.
-             * CV already measures dispersion correctly, so min/max is
-             * informational only and never fails the assessment. */
-            fprintf(stream, "Min/Max:   POOR (%.3f <= 0.7) [informational only]\n", summary->min_max_ratio);
-        }
-
-        /* Overall result */
-        fprintf(stream, "\nResult:    %s\n", is_fair ? "PASS" : "FAIL");
-    } else {
-        /* Silent mode - just check thresholds */
-        if(summary->cv >= 20.0) { is_fair = 0; }
+        fprintf(stream, "Spread:    %s (min %d, median %d, max %d; each within 1 of the median)\n", is_fair ? "OK" : "TOO WIDE", summary->min, summary->median, summary->max);
+        fprintf(stream, "CV:        %.2f%% [informational only]\n", summary->cv);
+        fprintf(stream, "Min/Max:   %.3f [informational only]\n", summary->min_max_ratio);
+        fprintf(stream, "\nResult:    %s%s\n", is_fair ? "PASS" : "FAIL", gate ? "" : " [informational only]");
     }
 
-    return is_fair ? 0 : -1;
+    return (is_fair || !gate) ? 0 : -1;
 }

@@ -64,6 +64,8 @@ struct coro_net_t {
     bool running;          // Signals whether the loop should continue
     bool in_run_loop;      // True when we're inside coro_run() call stack
     bool destroy_on_exit;  // Set when coro_destroy() is called while in_run_loop
+    bool draining;         // coro_drain(): run every task until it removes itself
+    int64_t drain_deadline_us;
 
 #ifdef _WIN32
     bool wsa_initialized;
@@ -321,6 +323,16 @@ util_err_t coro_create(coro_net_t **out_coro_net, size_t max_tasks) {
     return UTIL_OK;
 }
 
+util_err_t coro_drain(coro_net_t *net) {
+    if(!net) { return UTIL_EINVAL; }
+
+    net->drain_deadline_us = util_mono_us() + 2000000;
+    net->draining = true;
+    coro_wake(net);
+
+    return UTIL_OK;
+}
+
 util_err_t coro_stop(coro_net_t *net) {
     if(!net) { return UTIL_EINVAL; }
 
@@ -426,6 +438,21 @@ util_err_t coro_run(coro_net_t **net_ptr, uint32_t tick_interval_ms) {
         size_t nfds = 0;
         int64_t next_wake_us = 0; /* earliest coro_wait_until() deadline still ahead, 0 for none */
         int64_t now_us = util_mono_us();
+
+        /* draining: every task runs each pass until it removes itself, or the time is up. */
+        if(net->draining) {
+            bool live = false;
+
+            for(size_t i = 0; i < net->max_tasks; i++) {
+                if(net->task_fds[i] != INVALID_SOCKET) {
+                    live = true;
+                    net->task_events[i] = CORO_EVENT_ALWAYS;
+                    net->task_wake_us[i] = 0;
+                }
+            }
+
+            if(!live || now_us >= net->drain_deadline_us) { break; }
+        }
 
         /* do it here before we continue elsewhere */
         net->iteraction_count++;

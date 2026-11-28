@@ -1,0 +1,12 @@
+#!/bin/bash
+# Modbus 1000 ms, 12800 tags, delay 0, fresh server per run, stderr kept.  Run from the repo root.
+D=docs/perf/Precision-Tower-3420-i5-6500-32GB/2.7.3_release/max_load0/trace
+TAG='protocol=modbus-tcp&gateway=127.0.0.1:50210&path=1&name=hr10'
+: > $D/summary.txt
+for i in 1 2 3; do for v in a b; do
+  build-release/bin_dist/modbus_server --listen=127.0.0.1:50210 --holding-registers=100 --debug=WARN >/dev/null 2>&1 & S=$!; sleep 1
+  timeout 120 perf/$v/perf_benchmark --mode=auto --groups=1 --threads=1 --tags=12800 --duration=10 --auto-ms=1000 --tag="$TAG" >$D/$v$i.out 2>$D/$v$i.err
+  kill $S; wait $S 2>/dev/null
+  echo "$v run$i: $(grep '^auto,' $D/$v$i.out | awk -F, '{printf "reads=%s of 115200 cpu=%s%% p99_ms=%.0f", $7,$9,$16/1000}') warns=$(grep -c WARN $D/$v$i.err) unmatched=$(grep -c 'No tag matched' $D/$v$i.err)" >> $D/summary.txt
+done; done
+echo DONE >> $D/summary.txt

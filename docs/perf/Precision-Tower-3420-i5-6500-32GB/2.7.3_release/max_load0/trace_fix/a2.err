@@ -1,0 +1,303 @@
+perf_benchmark: mode=auto op=read groups=1 threads=1 tags=12800 duration=10s tag=protocol=modbus-tcp&gateway=127.0.0.1:50210&path=1&name=hr10
+Creating 12800 tags...
+2026-11-28 07:26:58.393804 thread(1) tag(0) [MODBUS] WARN reset_plc:974 Starting reset_plc() - connection will be closed.
+2026-11-28 07:26:58.393870 thread(1) tag(0) [MODBUS] WARN reset_plc:986 MUTEX: Acquire. Resetting PLC.
+2026-11-28 07:26:58.393877 thread(1) tag(0) [MODBUS] WARN reset_plc:1038 MUTEX: Release. PLC reset.
+All 12800 tags created in 1217 ms.
+
+--- Results ---
+Duration:       10000 ms
+Total ops:      116424
+Total errors:   0
+Ops/sec:        11642.4
+Latency us:     p50 999424  p95 999424  p99 999424  max 1005969
+CPU load:       77.62%  (66.67 us/op)
+RSS growth:     8144 KB  (peak 49012 KB)
+Create/prime:   1217 / 821 ms
+Fairness CV:    3.23%
+Fairness ratio: 0.9000
+Worst window:   min/max 0.7500  CV 9.43%  (5 s windows of 10 s)
+Worst conn win: min/max 1.0000  CV 0.00%
+Tag ops:        CV 3.23%  std dev 0.29  (worst connection)
+
+Statistics Summary:
+-------------------
+Count:              12800
+Min:                9
+Max:                10
+Mean:               9.10
+Std Dev:            0.29
+Variance:           0.09
+CV:                 3.23%
+Min/Max Ratio:      0.900
+Q1 (25%):           9
+Median (50%):       9
+Q3 (75%):           9
+IQR (Q3-Q1):        0
+Destroying tags...
+2026-11-28 07:27:12.325637 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43362 -- discarding.
+2026-11-28 07:27:12.326481 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.339449 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43363 -- discarding.
+2026-11-28 07:27:12.339510 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43364 -- discarding.
+2026-11-28 07:27:12.339536 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43365 -- discarding.
+2026-11-28 07:27:12.339848 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.339880 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.339895 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.339948 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43366 -- discarding.
+2026-11-28 07:27:12.339963 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.340037 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43367 -- discarding.
+2026-11-28 07:27:12.340063 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43368 -- discarding.
+2026-11-28 07:27:12.340087 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43369 -- discarding.
+2026-11-28 07:27:12.340111 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43370 -- discarding.
+2026-11-28 07:27:12.340696 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.340739 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43371 -- discarding.
+2026-11-28 07:27:12.340755 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.340829 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.340871 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.340910 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.341121 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43372 -- discarding.
+2026-11-28 07:27:12.341952 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43373 -- discarding.
+2026-11-28 07:27:12.341981 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43374 -- discarding.
+2026-11-28 07:27:12.342006 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43375 -- discarding.
+2026-11-28 07:27:12.342029 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43376 -- discarding.
+2026-11-28 07:27:12.342053 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43377 -- discarding.
+2026-11-28 07:27:12.342642 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.342693 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.342736 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.342759 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43379 -- discarding.
+2026-11-28 07:27:12.342773 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.342796 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.342809 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.342858 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.343102 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43380 -- discarding.
+2026-11-28 07:27:12.343175 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.348709 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43381 -- discarding.
+2026-11-28 07:27:12.348765 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43382 -- discarding.
+2026-11-28 07:27:12.348790 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43383 -- discarding.
+2026-11-28 07:27:12.348814 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43384 -- discarding.
+2026-11-28 07:27:12.348837 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43385 -- discarding.
+2026-11-28 07:27:12.348860 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43386 -- discarding.
+2026-11-28 07:27:12.348884 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43387 -- discarding.
+2026-11-28 07:27:12.348907 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43388 -- discarding.
+2026-11-28 07:27:12.348930 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43389 -- discarding.
+2026-11-28 07:27:12.348953 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43390 -- discarding.
+2026-11-28 07:27:12.349184 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43391 -- discarding.
+2026-11-28 07:27:12.354059 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.354910 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43392 -- discarding.
+2026-11-28 07:27:12.354973 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43393 -- discarding.
+2026-11-28 07:27:12.354999 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43394 -- discarding.
+2026-11-28 07:27:12.356441 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.356488 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.356501 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.356513 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.356526 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.356538 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.356550 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.356562 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.356574 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.356586 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.356598 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.356610 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.356623 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.356770 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43405 -- discarding.
+2026-11-28 07:27:12.356830 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43406 -- discarding.
+2026-11-28 07:27:12.356856 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43407 -- discarding.
+2026-11-28 07:27:12.356879 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43408 -- discarding.
+2026-11-28 07:27:12.356902 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43409 -- discarding.
+2026-11-28 07:27:12.356925 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43410 -- discarding.
+2026-11-28 07:27:12.356948 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43411 -- discarding.
+2026-11-28 07:27:12.356971 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43412 -- discarding.
+2026-11-28 07:27:12.356994 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43413 -- discarding.
+2026-11-28 07:27:12.357017 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43414 -- discarding.
+2026-11-28 07:27:12.357040 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43415 -- discarding.
+2026-11-28 07:27:12.357063 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43416 -- discarding.
+2026-11-28 07:27:12.357087 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43417 -- discarding.
+2026-11-28 07:27:12.357110 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43418 -- discarding.
+2026-11-28 07:27:12.358626 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.358652 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.358666 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.358678 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.358699 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.358712 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.358724 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.358737 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.358786 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43419 -- discarding.
+2026-11-28 07:27:12.358853 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43420 -- discarding.
+2026-11-28 07:27:12.358879 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43421 -- discarding.
+2026-11-28 07:27:12.358902 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43422 -- discarding.
+2026-11-28 07:27:12.358927 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43423 -- discarding.
+2026-11-28 07:27:12.358950 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43424 -- discarding.
+2026-11-28 07:27:12.358973 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43425 -- discarding.
+2026-11-28 07:27:12.358996 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43426 -- discarding.
+2026-11-28 07:27:12.359019 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43427 -- discarding.
+2026-11-28 07:27:12.360572 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.360609 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.360626 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.360630 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.360645 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.360828 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43429 -- discarding.
+2026-11-28 07:27:12.360886 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43430 -- discarding.
+2026-11-28 07:27:12.360911 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43431 -- discarding.
+2026-11-28 07:27:12.360934 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43432 -- discarding.
+2026-11-28 07:27:12.363554 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.363702 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43471 -- discarding.
+2026-11-28 07:27:12.363738 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43472 -- discarding.
+2026-11-28 07:27:12.364782 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.364814 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.364828 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.364840 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.364853 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.364866 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.364886 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.364899 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.364985 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43494 -- discarding.
+2026-11-28 07:27:12.365018 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43495 -- discarding.
+2026-11-28 07:27:12.365044 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43496 -- discarding.
+2026-11-28 07:27:12.365078 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43497 -- discarding.
+2026-11-28 07:27:12.365995 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.366057 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.366097 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.366139 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.366178 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.366217 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.366257 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.366297 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.366336 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.366374 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.366412 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.366451 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.367910 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43498 -- discarding.
+2026-11-28 07:27:12.367925 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.367953 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43499 -- discarding.
+2026-11-28 07:27:12.367992 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43500 -- discarding.
+2026-11-28 07:27:12.368016 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43501 -- discarding.
+2026-11-28 07:27:12.368041 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43502 -- discarding.
+2026-11-28 07:27:12.368132 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43503 -- discarding.
+2026-11-28 07:27:12.368165 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43504 -- discarding.
+2026-11-28 07:27:12.368189 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43505 -- discarding.
+2026-11-28 07:27:12.368212 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43506 -- discarding.
+2026-11-28 07:27:12.368236 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43507 -- discarding.
+2026-11-28 07:27:12.368260 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43508 -- discarding.
+2026-11-28 07:27:12.368302 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43509 -- discarding.
+2026-11-28 07:27:12.368326 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43510 -- discarding.
+2026-11-28 07:27:12.368349 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43511 -- discarding.
+2026-11-28 07:27:12.368373 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43512 -- discarding.
+2026-11-28 07:27:12.368397 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43513 -- discarding.
+2026-11-28 07:27:12.368421 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43514 -- discarding.
+2026-11-28 07:27:12.368445 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43515 -- discarding.
+2026-11-28 07:27:12.369569 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.369605 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.369618 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.369630 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.370164 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43521 -- discarding.
+2026-11-28 07:27:12.370230 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43522 -- discarding.
+2026-11-28 07:27:12.370257 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43523 -- discarding.
+2026-11-28 07:27:12.370285 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43524 -- discarding.
+2026-11-28 07:27:12.370309 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43525 -- discarding.
+2026-11-28 07:27:12.372105 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372141 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372154 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372166 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372178 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372190 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372202 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372214 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372226 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372237 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372249 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372261 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372273 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372285 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372307 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372319 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372331 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372342 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.372873 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43582 -- discarding.
+2026-11-28 07:27:12.374085 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.376026 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43583 -- discarding.
+2026-11-28 07:27:12.376123 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43584 -- discarding.
+2026-11-28 07:27:12.376204 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43585 -- discarding.
+2026-11-28 07:27:12.378486 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43586 -- discarding.
+2026-11-28 07:27:12.378579 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43587 -- discarding.
+2026-11-28 07:27:12.378661 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43588 -- discarding.
+2026-11-28 07:27:12.378721 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43589 -- discarding.
+2026-11-28 07:27:12.378746 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43590 -- discarding.
+2026-11-28 07:27:12.378771 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43591 -- discarding.
+2026-11-28 07:27:12.378795 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43592 -- discarding.
+2026-11-28 07:27:12.378819 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43593 -- discarding.
+2026-11-28 07:27:12.378843 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43594 -- discarding.
+2026-11-28 07:27:12.378867 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43595 -- discarding.
+2026-11-28 07:27:12.378890 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43596 -- discarding.
+2026-11-28 07:27:12.378918 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43597 -- discarding.
+2026-11-28 07:27:12.378941 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43598 -- discarding.
+2026-11-28 07:27:12.378968 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43599 -- discarding.
+2026-11-28 07:27:12.378992 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43600 -- discarding.
+2026-11-28 07:27:12.379020 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43601 -- discarding.
+2026-11-28 07:27:12.379049 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43602 -- discarding.
+2026-11-28 07:27:12.383744 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.384115 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 43615 -- discarding.
+2026-11-28 07:27:12.412433 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.415578 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416051 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416082 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416095 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416106 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416117 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416128 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416139 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416150 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416162 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416173 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416187 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416198 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416209 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416220 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416231 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416242 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416253 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.416264 thread(2) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.419562 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44160 -- discarding.
+2026-11-28 07:27:12.419630 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.419941 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44161 -- discarding.
+2026-11-28 07:27:12.419951 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.419966 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44162 -- discarding.
+2026-11-28 07:27:12.419974 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.419989 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44163 -- discarding.
+2026-11-28 07:27:12.419997 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420011 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44164 -- discarding.
+2026-11-28 07:27:12.420019 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420034 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44165 -- discarding.
+2026-11-28 07:27:12.420041 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420056 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44166 -- discarding.
+2026-11-28 07:27:12.420074 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420090 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44167 -- discarding.
+2026-11-28 07:27:12.420097 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420112 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44168 -- discarding.
+2026-11-28 07:27:12.420120 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420134 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44169 -- discarding.
+2026-11-28 07:27:12.420142 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420157 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44170 -- discarding.
+2026-11-28 07:27:12.420164 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420179 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44171 -- discarding.
+2026-11-28 07:27:12.420187 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420203 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44172 -- discarding.
+2026-11-28 07:27:12.420210 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420225 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44173 -- discarding.
+2026-11-28 07:27:12.420233 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420247 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44174 -- discarding.
+2026-11-28 07:27:12.420255 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420269 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44175 -- discarding.
+2026-11-28 07:27:12.420277 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420291 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44176 -- discarding.
+2026-11-28 07:27:12.420299 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420314 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44177 -- discarding.
+2026-11-28 07:27:12.420323 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420337 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44178 -- discarding.
+2026-11-28 07:27:12.420345 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420360 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44179 -- discarding.
+2026-11-28 07:27:12.420368 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420382 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44180 -- discarding.
+2026-11-28 07:27:12.420390 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+2026-11-28 07:27:12.420406 thread(1) tag(0) [MODBUS] WARN tickle_all_tags:1620 No tag matched response TID 44181 -- discarding.
+2026-11-28 07:27:12.420417 thread(1) tag(0) [MODBUS] WARN decrement_request_count:3123 Attempted to decrement pending_request_count below 0!
+Done.
