@@ -492,7 +492,14 @@ static void client_handler(coro_task_handle_t handle, socket_t fd, void *context
         if(client->server->close_every > 0 && (client->server->requests_seen % client->server->close_every) == 0) {
             pdlog(LOG_MODULE_MODBUS_CORO_CLIENT, LOG_LEVEL_INFO, "Fault: closing the connection unanswered on request %" PRId64 ".",
                   client->server->requests_seen);
-            break;
+
+            /* as for --close-after-bytes: shut only the send side and read on.  Requests pipelined
+             * behind this one are still unread, and closing over them resets the connection; Windows
+             * then throws away the replies already sent that the client has not read yet. */
+            shutdown(fd, SHUT_WR);
+            client->draining = true;
+            buf_read_advance(&client->recv_buf, frame_start + frame_size - buf_read_pos(&client->recv_buf));
+            continue;
         }
 
         pdlog(LOG_MODULE_MODBUS_CORO_CLIENT, LOG_LEVEL_DETAIL,
