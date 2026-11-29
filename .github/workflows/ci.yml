@@ -16,6 +16,7 @@ jobs:
     timeout-minutes: 60
 
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: x86_64
@@ -215,6 +216,7 @@ jobs:
     timeout-minutes: 60
 
     strategy:
+      fail-fast: false
       matrix:
         include:
           - name: x64
@@ -306,6 +308,7 @@ jobs:
     timeout-minutes: 60
 
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: x86_64
@@ -377,6 +380,7 @@ jobs:
     timeout-minutes: 90
 
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: x86_64
@@ -444,6 +448,7 @@ jobs:
     timeout-minutes: 60
 
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: x86_64
@@ -503,6 +508,7 @@ jobs:
     timeout-minutes: 60
 
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: x86_64
@@ -577,6 +583,7 @@ jobs:
     timeout-minutes: 120
 
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: x86_64
@@ -718,6 +725,7 @@ jobs:
     timeout-minutes: 60
 
     strategy:
+      fail-fast: false
       matrix:
         include:
           # MSVC toolchain variants
@@ -958,6 +966,7 @@ jobs:
     timeout-minutes: 60
 
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: armv6
@@ -1190,6 +1199,7 @@ jobs:
     timeout-minutes: 60
 
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: x86_64
