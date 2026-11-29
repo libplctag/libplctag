@@ -44,6 +44,7 @@
 #include <utils/attr.h>
 #include <utils/backoff.h>
 #include <utils/debug.h>
+#include <utils/random_utils.h>
 #include <utils/rc.h>
 #include <utils/vector.h>
 #include <utils/time_utils.h>
@@ -3471,7 +3472,10 @@ static int add_tag(modbus_plc_p plc, modbus_tag_p tag) {
         /* Tags with auto-sync read configured fire their first read immediately. */
         if(tag->auto_sync_read_ms > 0) {
             int64_t now = time_ms();
-            tag->auto_sync_next_read = now;
+            /* The first read goes out now.  The send then adds one period, so this puts the second read at now + a random
+             * part of the period: tags created together must not stay in step, or each period starts with a burst and, when
+             * the PLC cannot keep up, the same tags at the end of it always lose.  The generic code does the same. */
+            tag->auto_sync_next_read = now - (int64_t)random_u64((uint64_t)tag->auto_sync_read_ms);
             tag_op_set(tag, TAG_OP_READ_REQUEST);
             tag->op_changed_time = now;
             tag->request_start_time = now;

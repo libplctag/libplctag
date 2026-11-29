@@ -333,19 +333,22 @@ static int32_t run_dead(const char *conn_string) {
     compat_snprintf(what, sizeof(what), "retry_delay_ms %d > 0", (int)delay);
     check(delay > 0, what);
 
-    /* sample a few times: the wait left is inside the delay, and counts down while it waits. */
-    for(int32_t i = 0; i < 5 && get32(conn, "connection_status") == PLCTAG_CONN_STATUS_ERR_WAIT; i++) {
-        int32_t left = get32(conn, "retry_wait_left_ms");
+    /* sample until a wait is seen counting down: on a slow host the first 100 ms wait can be over before the first sample. */
+    for(int32_t i = 0; i < 300 && !counting_down; i++) {
+        if(get32(conn, "connection_status") == PLCTAG_CONN_STATUS_ERR_WAIT) {
+            int32_t left = get32(conn, "retry_wait_left_ms");
 
-        if(left < 0 || left > get32(conn, "retry_delay_ms")) {
-            printf("\tFAIL: retry_wait_left_ms %d is outside the delay %d.\n", (int)left, (int)get32(conn, "retry_delay_ms"));
-            failures++;
+            if(left < 0 || left > get32(conn, "retry_delay_ms")) {
+                printf("\tFAIL: retry_wait_left_ms %d is outside the delay %d.\n", (int)left, (int)get32(conn, "retry_delay_ms"));
+                failures++;
+            }
+
+            if(left > 0) { counting_down = true; }
         }
-
-        if(left > 0) { counting_down = true; }
 
         compat_sleep_ms(POLL_MS, NULL);
     }
+
     check(counting_down, "retry_wait_left_ms was above 0 during the wait");
 
     show(conn);
