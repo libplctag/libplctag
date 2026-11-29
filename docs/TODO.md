@@ -3,8 +3,8 @@
 This file is for the agent on the Linux machine (Dell Precision Tower 3420, i5-6500, 4 cores,
 32 GB, Debian). It lists the Phase 9 steps that must run there, with commands.
 
-Code state: branch `ready_next_release_v2_7_3`. The simulator suite (410/410) and the hardware
-suite pass on macOS. Everything here measures performance; nothing here is a code change.
+Code state: branch `ready_next_release_v2_7_3`. The simulator suite and the hardware
+suite pass on CI (2026-11-29, run 46233197031). Everything here measures performance; nothing here is a code change.
 
 ## Rules
 
@@ -33,7 +33,7 @@ suite pass on macOS. Everything here measures performance; nothing here is a cod
 - Background docs:
   - `docs/release_2_7_3_must_do.md`: items by number.
   - `docs/performance.md`: method, verdict rules, earlier Linux results.
-  - `ephemeral_docs/release_2_7_3_plan.md`: the Phase 9 table.
+  - `docs/release_2_7_3_plan.md`: the Phase 9 table.
 
 ## 0. Builds
 
@@ -63,7 +63,7 @@ Build one `perf_benchmark` per library from the **HEAD** source. Both link the s
 mkdir -p perf/a perf/b
 for side in "a:$V272/build-release/bin_dist" "b:build-release/bin_dist"; do
     out=${side%%:*}; lib=${side#*:}
-    cc -O2 -Wall -I src/tests/utils -I "$lib" \
+    cc -O2 -Wall -I src -I src/tests/utils -I "$lib" \
         src/tests/perf_benchmark/perf_benchmark.c src/tests/utils/compat_utils.c src/tests/utils/stats.c \
         -L"$lib" -lplctag -Wl,-rpath,"$(realpath "$lib")" -lm -lpthread -o perf/$out/perf_benchmark
 done
@@ -229,5 +229,5 @@ Write `$OUT/SUMMARY.md` with:
 - anything that looked wrong in the scripts, unfixed.
 
 Then update the Status column of the summary table in `docs/release_2_7_3_must_do.md` and the
-Phase 9 table in `ephemeral_docs/release_2_7_3_plan.md` with the date and the result. Change
+Phase 9 table in `docs/release_2_7_3_plan.md` with the date and the result. Change
 nothing else. The user reviews and commits.

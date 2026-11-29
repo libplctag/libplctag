@@ -221,7 +221,10 @@ Fairness has two parts.
      whole-run finished operations across one connection's tags. The connection with the largest
      CV is reported.
    - With one thread, the rule is ±1 operation per tag, and `src/tests/test_fairness` enforces it
-     in the simulator suite.
+     in the simulator suite, and in CI (±2 under ASan and TSan). It counts from the start of the
+     test, not from each tag's creation: tags are created one after another, and a tag created
+     earlier would otherwise have more reads. Modbus tags with `auto_sync_read_ms` start at a
+     random point in their period, so tags created together do not run in bunches.
    - With several threads, ±1 is not realistic. One connection's tags belong to threads moving at
      different speeds, and the absolute gap grows with the number of cycles. Example: at 8 threads
      × 8 connections, a 1.3% thread speed gap is 12 operations at 910 operations per tag. CV is
@@ -788,7 +791,7 @@ its `--summary` CSVs. Raw CSVs (`--out`) and `perf_env.txt` files stay out of th
   the 4 performance cores and scaling bends. A separate server host would show whether the
   library goes further.
 - modbus_server is single threaded and reached 78% of its core at 8 connections with no delay.
-- Fairness is not run in CI: CI hardware is overcommitted and stalls. It runs by hand before a
-  release.
+- The fairness matrices are not run in CI: CI hardware is overcommitted and stalls. They run by
+  hand before a release. `test_fairness` (±1 on one connection) does run in CI.
 - Async throughput in the matrices depends on the phase between the 1 ms poll sleep and the
   server delay, ±20% in either direction (2026-11-07 above). CPU per op and memory do not.

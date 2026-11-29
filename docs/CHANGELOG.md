@@ -67,6 +67,7 @@
 - Race between a callback and tag destruction when create fails.
 - Use-after-free and event handling for callbacks called from within callbacks.
 - Modbus: dropped events, request/response payload mismatch, idle tag leak, double free of a request slot.
+- Modbus: tags with `auto_sync_read_ms` created together started their reads at the same moment and ran in bunches; each tag now starts at a random point in its period.
 - Windows: closed sockets were not detected the same way as on POSIX.
 - Reply data is read before a closed socket is handled.
 - musl builds link `libatomic` when needed.

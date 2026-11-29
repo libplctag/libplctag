@@ -14,7 +14,7 @@ Every run: `deep_idle_before=blocked` and `deep_idle_after=blocked` (each `perf_
 | 10 v2.7.2 vs HEAD | **WORSE cells** | Modbus 14 of 192; Logix 368 of 444 |
 | 11 Fairness thresholds | gate agreed 2026-11-24 | every tag within 1 op of the median; HEAD meets it in Modbus and CIP (200 tags) single-thread cells; see Fairness |
 | 13 Allocation counts | **no numbers** | all steps `rc=1`, columns blank |
-| 14 Fairness and Modbus scale | partial | Modbus scale; Modbus fairness spot check (2 runs); CIP fairness at 200 tags; Micro800 not run |
+| 14 Fairness and Modbus scale | partial | Modbus scale; Modbus fairness spot check (2 runs); CIP fairness at 200 tags; rerun after the stagger 2026-11-29 (below); Micro800 not run |
 | 15 Final numbers | run | Logix scale and release; many WORSE |
 | 18 Windows and ARM CI | not verified | user: mostly passing, a few timing failures on slow CI machines; `gh` is not installed here |
 
@@ -121,7 +121,7 @@ Cross-thread ratios mostly measure the OS scheduler, so the gate uses one thread
 | Not a gate: `window_min_max` across threads (report only) | both versions are exactly 0.800 at async read 1000x4, 1 connection; likely scheduler quantisation, not verified |
 | Mixed-tag auto-read, per-tag counts within one thread | `test_auto_read` with one period uses the same rule; mixed periods differ by design and are not gated |
 
-Implemented in `stats_assess_fairness()` (`src/tests/utils/stats.c`): `test_fairness` and `test_auto_read` fail when a tag is more than 1 op from the median of its connection; CV and min/max are printed only. A strict max − min ≤ 1 failed healthy simulator runs (ControlLogix and Omron: 50, 51 and 52 reads per tag, because tags start at different points in the first period), so the rule is ±1 of the median, as TODO §3 words it. Simulator suite with the gate: 410 of 410. With several connections `test_fairness` gates each connection, not the total.
+Implemented in `stats_assess_fairness()` (`src/tests/utils/stats.c`): `test_fairness` and `test_auto_read` fail when a tag is more than 1 op from the median of its connection; CV and min/max are printed only. A strict max − min ≤ 1 failed healthy simulator runs (ControlLogix and Omron: 50, 51 and 52 reads per tag, because tags start at different points in the first period; and the test counted from each tag's creation, see 2026-11-29), so the rule is ±1 of the median, as TODO §3 words it. Simulator suite with the gate: 410 of 410 at the time; 442 of 442 on 2026-11-28. With several connections `test_fairness` gates each connection, not the total.
 
 ## Problems found, not fixed
 
@@ -212,3 +212,22 @@ code (2026-11-28); CIP is from the earlier run (the Modbus fixes do not touch CI
 An earlier TSan run failed Omron fairness test 280 by one operation (5x timeout scale); it passed on rerun.
 `modbus_server` leaked its listener contexts at shutdown (60 ASan logs, 608 bytes each, also in v2.7.2). Fixed
 with `UTIL_ESHUTDOWN` and `coro_drain()` in `src/poc`; no leak reports remain.
+
+## Fairness after the stagger and count-from-start (2026-11-29)
+
+Two changes, one gate (±1 of the median, ±2 under ASan/TSan):
+- Modbus `add_tag` starts each auto-read tag at a random point in its period (`8896938c`), so tags created together do not run in bunches.
+- `test_fairness` counts reads from the test start, not from each tag's creation (`6b9b9ba2`). Earlier tags had more reads, a slope with creation order that was large under TSan.
+
+Local, Release, 200 tags, `auto_sync_read_ms=200`, 10 s, against the simulators (spread is min to max reads per tag):
+
+| Server | Delay | Runs | Spread |
+|---|---|---|---|
+| modbus_server | 0 ms | 1 | 49 to 51 |
+| modbus_server | 1.1 ms | 1 | 31 to 33 |
+| ab_server ControlLogix | none | 3 | within ±1 of the median (50) |
+| ab_server Omron | none | 3 | within ±1 of the median (50) |
+
+CI: runs `46232717564` (`6b9b9ba2`) and `46233197031` (`8d9112e1`, `fail-fast: false`) passed on every platform. That includes the macOS arm64 tests 280 and 391 and the macOS x86_64 TSan test 67, which failed on `8896938c`.
+
+Not done: Micro800 and a clustered start for CIP (the CIP scheduler likely has the same skip-a-period cliff, hidden by the stagger); the local runs are not deep-idle-blocked measurements; no Modbus unit test for the stagger.

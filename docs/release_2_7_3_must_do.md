@@ -26,10 +26,10 @@ Consolidated 2026-11-08 from `ephemeral_docs/deferred_fixes.md` (DF),
 | 8 | Modbus tag ramp, 50 to 50000 tags | SP 2.3 | New ramp test, stop at 100% server CPU | Linux 2026-11-24: fails at 50000 tags, 1 connection (PENDING); stop rule not reached |
 | 9 | Machine-total and per-thread CPU monitoring | SP 3.4 | Added to `run_perf_compare.py`; macOS path untested | Done (Linux) |
 | 10 | v2.7.2 vs HEAD: no regressions | SP 3.5 | Keep the pairwise comparison; no 2.7.0/2.7.1 table | Linux 2026-11-24: WORSE cells, Modbus 14 of 192, Logix 368 of 444 (CPU per op); see SUMMARY.md |
-| 11 | Fairness gate thresholds | SP 3A | Functional on M1, final on Linux | Linux 2026-11-24: gate agreed: one thread, every tag within 1 op of the median per connection; in `stats.c` |
+| 11 | Fairness gate thresholds | SP 3A | Functional on M1, final on Linux | Linux 2026-11-24: gate agreed: one thread, every tag within 1 op of the median per connection; in `stats.c`. 2026-11-29: Modbus tags start at a random point in the period, and `test_fairness` counts from test start, so the gate holds at 1 on CI (all platforms green) |
 | 12 | Release regression gate | SP 4 | Covered by 5-11 | Follows from them |
 | 13 | Allocation counting by interposing | SP 5 | macOS and Linux | Linux 2026-11-24: no counts, runner reports alloc_count not loaded |
-| 14 | Re-run Linux fairness and Modbus scale matrices, deep idle blocked | PF | User runs | Linux 2026-11-24: Modbus scale and fairness spot check run; CIP fairness at 200 tags run |
+| 14 | Re-run Linux fairness and Modbus scale matrices, deep idle blocked | PF | User runs | Linux 2026-11-24: Modbus scale and fairness spot check run; CIP fairness at 200 tags run. 2026-11-29: ControlLogix and Omron fairness rerun against `ab_server`, Modbus fairness at 0 and 1.1 ms delay, all within 1 of the median |
 | 15 | Final performance numbers | PF | Linux machine | Linux 2026-11-24: Logix scale and release run; see SUMMARY.md |
 | 16 | Tag list insert and remove cost | PF | Array, list and treap trialled | Treap committed (c4753f13) |
 | 17 | Small first packet of an async cycle | PF | Deferred: only a tight poll loop shows it | Deferred 2026-11-08 |
