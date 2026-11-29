@@ -281,7 +281,15 @@ int main(int argc, char **argv) {
     }
 
     fprintf(stderr, "\nRunning test for %d seconds...\n", test_duration_secs);
+    /* Count from here: tags are created one after another, and a tag created earlier would otherwise have more reads. */
+    compat_mutex_lock(&stats_mutex);
+    for(int i = 0; i < num_tags; i++) {
+        compat_atomic_store_int32(&stats[i].read_started_count, 0);
+        compat_atomic_store_int32(&stats[i].read_completed_count, 0);
+        compat_atomic_store_int32(&stats[i].read_failed_count, 0);
+    }
     start_time = compat_time_ms();
+    compat_mutex_unlock(&stats_mutex);
 
     /* Wait for test duration */
     compat_sleep_ms((uint32_t)test_duration_ms, NULL);
