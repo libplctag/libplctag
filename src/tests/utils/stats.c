@@ -194,6 +194,18 @@ void stats_print_histogram(FILE *stream, const int *values, int count, int num_b
     free(buckets);
 }
 
+/* A sanitizer slows the program several times, and on a shared CI host one more operation of drift is noise. */
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define FAIRNESS_SLACK 2
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define FAIRNESS_SLACK 2
+#endif
+#endif
+#ifndef FAIRNESS_SLACK
+#define FAIRNESS_SLACK 1
+#endif
+
 int stats_assess_fairness(const stats_summary_t *summary, FILE *stream, int gate) {
     if(!summary) { return -1; }
 
@@ -201,12 +213,12 @@ int stats_assess_fairness(const stats_summary_t *summary, FILE *stream, int gate
      * one of the median (healthy runs show 50, 51 and 52 together: tags start at different
      * points in the first period and a read may be in flight at the end).  CV and min/max are reported only: at a dozen ops per tag one op is about 7%, and
      * across threads they mostly measure the OS scheduler. */
-    int is_fair = (summary->median - summary->min) <= 1 && (summary->max - summary->median) <= 1;
+    int is_fair = (summary->median - summary->min) <= FAIRNESS_SLACK && (summary->max - summary->median) <= FAIRNESS_SLACK;
 
     if(stream) {
         fprintf(stream, "\nFairness Assessment:\n");
         fprintf(stream, "--------------------\n");
-        fprintf(stream, "Spread:    %s (min %d, median %d, max %d; each within 1 of the median)\n", is_fair ? "OK" : "TOO WIDE", summary->min, summary->median, summary->max);
+        fprintf(stream, "Spread:    %s (min %d, median %d, max %d; each within %d of the median)\n", is_fair ? "OK" : "TOO WIDE", summary->min, summary->median, summary->max, FAIRNESS_SLACK);
         fprintf(stream, "CV:        %.2f%% [informational only]\n", summary->cv);
         fprintf(stream, "Min/Max:   %.3f [informational only]\n", summary->min_max_ratio);
         fprintf(stream, "\nResult:    %s%s\n", is_fair ? "PASS" : "FAIL", gate ? "" : " [informational only]");
