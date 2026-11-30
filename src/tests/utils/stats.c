@@ -194,11 +194,17 @@ void stats_print_histogram(FILE *stream, const int *values, int count, int num_b
     free(buckets);
 }
 
-/* A sanitizer slows the program several times, and on a shared CI host one more operation of drift is noise. */
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+/* A sanitizer slows the program several times, and on a shared CI host one more operation of drift is noise.
+ * ThreadSanitizer is slower still: on the macOS Intel runner the tags of one packed request fall a cycle
+ * behind together, so it gets one more. */
+#if defined(__SANITIZE_THREAD__)
+#define FAIRNESS_SLACK 3
+#elif defined(__SANITIZE_ADDRESS__)
 #define FAIRNESS_SLACK 2
 #elif defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#if __has_feature(thread_sanitizer)
+#define FAIRNESS_SLACK 3
+#elif __has_feature(address_sanitizer)
 #define FAIRNESS_SLACK 2
 #endif
 #endif
