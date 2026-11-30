@@ -50,6 +50,12 @@
  *              error_responses grows.
  *   timeout    the server leaves the first request unanswered (ab_server --no_reply=1):
  *              request_timeouts grows and the request goes through after a reconnect.
+ *   separate   --tag is an lgx-pccc tag and --conn-tag an @connection tag without plc at the
+ *              same address: they never share a connection, so each tag_count counts only its
+ *              own tags.  --other-first creates the @connection tag first.
+ *   separate-cip  --tag is an lgx-pccc tag and --cip-tag a ControlLogix data tag on the same
+ *              CPU: each reads, and each connection holds only the tag and the @connection tag
+ *              made from it.  --other-first creates the ControlLogix tag first.
  *
  * --forward-open (connected AB only) adds the Forward Open attributes: in basic,
  * forward_open_size, connection_id_ot and connection_id_to are set; in idle, they are 0 while
@@ -58,6 +64,7 @@
  * Usage:
  *   test_conn_stats --mode=<mode> --tag=<data tag string> [--forward-open]
  *                   [--conn-tag=<@connection tag string>] [--error-attrs=<attributes>]
+ *                   [--cip-tag=<ControlLogix tag string>] [--other-first]
  */
 
 #include "compat_utils.h"
@@ -306,6 +313,102 @@ static int32_t run_idle(int32_t data_tag) {
 }
 
 
+/* a tag without plc gets what Identify finds, a ControlLogix, so it must not join an lgx-pccc connection. */
+static int32_t run_separate(const char *tag_string, const char *conn_string, bool other_first) {
+    int32_t data_tag = 0;
+    int32_t other = 0;
+    int32_t conn = 0;
+
+    if(!conn_string) {
+        printf("FAIL: --mode=separate needs --conn-tag.\n");
+        return 1;
+    }
+
+    printf("An lgx-pccc tag and a tag without plc at the same address, %s first.\n", other_first ? "@connection" : "lgx-pccc");
+
+    if(other_first) { other = plc_tag_create(conn_string, DATA_TIMEOUT); }
+    data_tag = plc_tag_create(tag_string, DATA_TIMEOUT);
+    if(!other_first) { other = plc_tag_create(conn_string, DATA_TIMEOUT); }
+
+    if(data_tag < 0 || other < 0) {
+        printf("FAIL: create returned %s (lgx-pccc) and %s (@connection).\n", plc_tag_decode_error(data_tag),
+               plc_tag_decode_error(other));
+        if(data_tag >= 0) { plc_tag_destroy(data_tag); }
+        if(other >= 0) { plc_tag_destroy(other); }
+        return 1;
+    }
+
+    conn = open_conn_from(data_tag);
+    if(conn >= 0) {
+        check(wait_for32(conn, "tag_count", 2, DATA_TIMEOUT), "the lgx-pccc connection has only its 2 tags");
+        show(conn);
+        plc_tag_destroy(conn);
+    } else {
+        failures++;
+    }
+
+    check(wait_for32(other, "tag_count", 1, DATA_TIMEOUT), "the @connection tag without plc is alone on its connection");
+    check(plc_tag_read(data_tag, DATA_TIMEOUT) == PLCTAG_STATUS_OK, "the lgx-pccc tag reads");
+    show(other);
+
+    plc_tag_destroy(other);
+    plc_tag_destroy(data_tag);
+
+    return 0;
+}
+
+
+/* the connection a data tag is on holds that tag and the @connection tag made from it, no other. */
+static void check_alone(int32_t data_tag, const char *what) {
+    int32_t conn = open_conn_from(data_tag);
+
+    if(conn < 0) {
+        failures++;
+        return;
+    }
+
+    check(wait_for32(conn, "tag_count", 2, DATA_TIMEOUT), what);
+    show(conn);
+    plc_tag_destroy(conn);
+}
+
+
+/* the same CPU reached as a ControlLogix and through its PCCC mapping: two connections, both work. */
+static int32_t run_separate_cip(const char *tag_string, const char *cip_string, bool other_first) {
+    int32_t pccc_tag = 0;
+    int32_t cip_tag = 0;
+
+    if(!cip_string) {
+        printf("FAIL: --mode=separate-cip needs --cip-tag.\n");
+        return 1;
+    }
+
+    printf("An lgx-pccc tag and a ControlLogix tag on the same CPU, %s first.\n", other_first ? "ControlLogix" : "lgx-pccc");
+
+    if(other_first) { cip_tag = plc_tag_create(cip_string, DATA_TIMEOUT); }
+    pccc_tag = plc_tag_create(tag_string, DATA_TIMEOUT);
+    if(!other_first) { cip_tag = plc_tag_create(cip_string, DATA_TIMEOUT); }
+
+    if(pccc_tag < 0 || cip_tag < 0) {
+        printf("FAIL: create returned %s (lgx-pccc) and %s (ControlLogix).\n", plc_tag_decode_error(pccc_tag),
+               plc_tag_decode_error(cip_tag));
+        if(pccc_tag >= 0) { plc_tag_destroy(pccc_tag); }
+        if(cip_tag >= 0) { plc_tag_destroy(cip_tag); }
+        return 1;
+    }
+
+    check(plc_tag_read(pccc_tag, DATA_TIMEOUT) == PLCTAG_STATUS_OK, "the lgx-pccc tag reads");
+    check(plc_tag_read(cip_tag, DATA_TIMEOUT) == PLCTAG_STATUS_OK, "the ControlLogix tag reads");
+    check_alone(pccc_tag, "the lgx-pccc connection has only its 2 tags");
+    check_alone(cip_tag, "the ControlLogix connection has only its 2 tags");
+
+    plc_tag_destroy(cip_tag);
+    plc_tag_destroy(pccc_tag);
+
+    return 0;
+}
+
+
 static int32_t run_dead(const char *conn_string) {
     int32_t conn = 0;
     int32_t delay = 0;
@@ -451,6 +554,8 @@ int main(int argc, char **argv) {
     const char *conn_string = NULL;
     const char *error_attrs = NULL;
     int32_t data_tag = 0;
+    const char *cip_string = NULL;
+    bool other_first = false;
     int32_t rc = 0;
 
     for(int i = 1; i < argc; i++) {
@@ -464,12 +569,17 @@ int main(int argc, char **argv) {
             error_attrs = argv[i] + 14;
         } else if(strcmp(argv[i], "--forward-open") == 0) {
             forward_open = true;
+        } else if(strncmp(argv[i], "--cip-tag=", 10) == 0) {
+            cip_string = argv[i] + 10;
+        } else if(strcmp(argv[i], "--other-first") == 0) {
+            other_first = true;
         }
     }
 
     if(!mode || (!tag_string && strcmp(mode, "dead") != 0)) {
-        printf("Usage: test_conn_stats --mode=<basic|idle|dead|in-flight|errors|timeout> --tag=<data tag string>\n"
-               "                       [--forward-open] [--conn-tag=<@connection tag string>] [--error-attrs=<attributes>]\n");
+        printf("Usage: test_conn_stats --mode=<basic|idle|dead|in-flight|errors|timeout|separate|separate-cip> --tag=<data tag string>\n"
+               "                       [--forward-open] [--conn-tag=<@connection tag string>] [--error-attrs=<attributes>]\n"
+               "                       [--cip-tag=<ControlLogix tag string>] [--other-first]\n");
         return 1;
     }
 
@@ -480,6 +590,10 @@ int main(int argc, char **argv) {
 
     if(strcmp(mode, "dead") == 0) {
         rc = run_dead(conn_string);
+    } else if(strcmp(mode, "separate") == 0) {
+        rc = run_separate(tag_string, conn_string, other_first);
+    } else if(strcmp(mode, "separate-cip") == 0) {
+        rc = run_separate_cip(tag_string, cip_string, other_first);
     } else {
         /* timeout mode: the server's first unanswered request costs a 2 s wait and a reconnect. */
         data_tag = plc_tag_create(tag_string, (strcmp(mode, "timeout") == 0) ? DATA_TIMEOUT * 2 : DATA_TIMEOUT);
