@@ -96,6 +96,7 @@
 #define UDT_MEMBER_SIZE (8)
 
 #define LOGIX_TYPE_STRUCT ((uint16_t)0x8000)
+#define LOGIX_TYPE_SYSTEM ((uint16_t)0x1000)
 #define LOGIX_TYPE_ARRAY ((uint16_t)0x2000)
 #define LOGIX_TYPE_ID_MASK ((uint16_t)0x0FFF)
 
@@ -442,6 +443,9 @@ static int decode_instance_list(ab_tag_p tag, uint8_t *data, int32_t data_size) 
         mem_copy(entry, cur + 8, 4); /* the variable's instance. */
         entry[LIST_ENTRY_NAME_LEN_OFFSET] = (uint8_t)name_len;
 
+        /* a system variable carries the Logix system bit; decode_variable_attributes() keeps it. */
+        if(tag->udt_get_fields == OMRON_LIST_SYSTEM) { entry[LIST_ENTRY_TYPE_OFFSET + 1] = (uint8_t)(LOGIX_TYPE_SYSTEM >> 8); }
+
         rc = append_bytes(tag, entry, LIST_ENTRY_SIZE);
         if(rc == PLCTAG_STATUS_OK) { rc = append_bytes(tag, cur + 13, name_len); }
         if(rc != PLCTAG_STATUS_OK) { return rc; }
@@ -502,6 +506,7 @@ static int decode_variable_attributes(ab_tag_p tag, uint8_t *data, int32_t data_
     }
 
     symbol_type = (uint16_t)(symbol_type | ((uint16_t)dims << 13));
+    symbol_type = (uint16_t)(symbol_type | ((uint16_t)(entry[LIST_ENTRY_TYPE_OFFSET + 1] << 8) & LOGIX_TYPE_SYSTEM));
 
     entry[LIST_ENTRY_TYPE_OFFSET] = (uint8_t)(symbol_type & 0xFF);
     entry[LIST_ENTRY_TYPE_OFFSET + 1] = (uint8_t)(symbol_type >> 8);

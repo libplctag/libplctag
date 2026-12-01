@@ -53,7 +53,7 @@ fi
 # Test for the executables.  Only the ones this script actually runs are listed: a missing
 # entry aborts the whole run, so requiring binaries we never invoke just breaks the script
 # whenever an unrelated test is renamed.
-EXECUTABLES="get_identity list_tags_logix string_non_standard_udt string_standard tag_rw2 test_callback_ex_async test_connection_tag test_idle_disconnect test_raw_cip test_shutdown test_special test_string test_tag_attributes test_tag_type_attribute"
+EXECUTABLES="get_identity list_tags_cip string_non_standard_udt string_standard tag_rw2 test_callback_ex_async test_connection_tag test_idle_disconnect test_raw_cip test_shutdown test_special test_string test_tag_attributes test_tag_type_attribute"
 # echo -n "  Checking for executables..."
 for EXECUTABLE in $EXECUTABLES
 do
@@ -408,7 +408,7 @@ fi
 
 let TEST++
 echo -n "Test $TEST: tag listing... "
-$VALGRIND$TEST_DIR/list_tags_logix "10.206.1.40" "1,4" > "$LOG_DIR/${TEST}_list_tags_test.log" 2>&1
+$VALGRIND$TEST_DIR/list_tags_cip "--tag=protocol=ab-eip&gateway=10.206.1.40&path=1,4" > "$LOG_DIR/${TEST}_list_tags_test.log" 2>&1
 if [ $? != 0 ]; then
     echo "FAILURE"
     let FAILURES++

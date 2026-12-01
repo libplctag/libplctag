@@ -35,13 +35,14 @@
  * data_format=json for @tags and @udt/N: the encoders turn the listing and UDT bytes, laid out
  * the Logix way for Logix and Omron alike, into JSON.  Hand-built buffers cover escaping,
  * dimensions, system and unknown types, BOOL bits, arrays, missing names, the ';' in a Logix
- * UDT name, and data that runs short.
+ * UDT name, data that runs short, tag strings, and the renaming and dropping of program entries.
+ *
+ * special_tags.c is compiled in to reach its static program-listing helpers.
  */
 
 #include "mini_mock.h"
 
 #include <libplctag/lib/libplctag.h>
-#include <libplctag/protocols/ab/special_tags.h>
 #include <libplctag/protocols/ab/special_udt.h>
 #include <libplctag/protocols/ab/tag.h>
 #include <platform.h>
@@ -49,6 +50,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+#include "../../libplctag/protocols/ab/special_tags.c"
 
 
 #define BUF_SIZE (512)
@@ -78,13 +81,113 @@ static void test_tags_json(void **state) {
     size = put_entry(raw, size, 70000, 0x00E0, 1, no_dims, "Odd", 3);
 
     set_data(&tag, raw, size, AB_DATA_FORMAT_JSON);
+    tag.tag_string_base = (char *)"p=1&g=\"x";
 
     assert_int_equal(special_tags_to_json(&tag), PLCTAG_STATUS_OK);
     assert_data(&tag, "{\"format\":\"libplctag.tags\",\"version\":1,\"tags\":["
-                      "{\"name\":\"a\\\"b\\\\\\u0001\",\"instance_id\":7,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[]},"
-                      "{\"name\":\"Arr\",\"instance_id\":8,\"type\":{\"kind\":\"atomic\",\"code\":195,\"name\":\"INT\"},\"elem_size\":2,\"dims\":[2,3]},"
-                      "{\"name\":\"Sys\",\"instance_id\":9,\"type\":{\"kind\":\"system\",\"udt_id\":4046},\"elem_size\":88,\"dims\":[]},"
-                      "{\"name\":\"Odd\",\"instance_id\":70000,\"type\":{\"kind\":\"atomic\",\"code\":224,\"name\":null},\"elem_size\":1,\"dims\":[]}"
+                      "{\"name\":\"a\\\"b\\\\\\u0001\",\"instance_id\":7,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[],"
+                      "\"tag_string\":\"p=1&g=\\\"x&elem_count=1&name=a\\\"b\\\\\\u0001\"},"
+                      "{\"name\":\"Arr\",\"instance_id\":8,\"type\":{\"kind\":\"atomic\",\"code\":195,\"name\":\"INT\"},\"elem_size\":2,\"dims\":[2,3],"
+                      "\"tag_string\":\"p=1&g=\\\"x&elem_count=6&name=Arr\"},"
+                      "{\"name\":\"Sys\",\"instance_id\":9,\"type\":{\"kind\":\"system\",\"udt_id\":4046},\"elem_size\":88,\"dims\":[],"
+                      "\"tag_string\":\"p=1&g=\\\"x&elem_count=1&name=Sys\"},"
+                      "{\"name\":\"Odd\",\"instance_id\":70000,\"type\":{\"kind\":\"atomic\",\"code\":224,\"name\":null},\"elem_size\":1,\"dims\":[],"
+                      "\"tag_string\":\"p=1&g=\\\"x&elem_count=1&name=Odd\"}"
+                      "]}");
+}
+
+
+/* a program's entries, listed after the controller's, are renamed Program:X.Tag. */
+static void test_program_entries_are_prefixed(void **state) {
+    static const uint32_t no_dims[3] = {0, 0, 0};
+    static const uint32_t three[3] = {3, 0, 0};
+    struct ab_tag_t tag;
+    uint8_t raw[BUF_SIZE];
+    int32_t program = 0;
+    int32_t size = 0;
+
+    (void)state;
+
+    size = put_entry(raw, size, 1, 0x00C4, 4, no_dims, "A", 1);
+    program = size;
+    size = put_entry(raw, size, 2, 0x1068, 0, no_dims, "Program:Main", 12);
+    size = put_entry(raw, size, 3, 0x00C4, 4, no_dims, "B", 1);
+
+    set_data(&tag, raw, size, AB_DATA_FORMAT_JSON);
+    tag.tag_string_base = (char *)"base";
+    tag.controller_end = size;
+
+    assert_int_equal(find_program_entry(&tag, 0), program);
+    assert_int_equal(find_program_entry(&tag, program + entry_size(tag.data + program)), tag.controller_end);
+
+    /* the program's listing came in after the controller's. */
+    size = put_entry(raw, size, 1, 0x20C4, 4, three, "x", 1);
+    size = put_entry(raw, size, 2, 0x00CA, 4, no_dims, "yy", 2);
+    mem_free(tag.data);
+    tag.data = (uint8_t *)mem_alloc(size);
+    memcpy(tag.data, raw, (size_t)size);
+    tag.program_start = tag.size;
+    tag.size = size;
+    tag.program_entry = program;
+
+    assert_int_equal(prefix_program_entries(&tag), PLCTAG_STATUS_OK);
+    assert_int_equal(tag.offset, tag.size);
+    assert_int_equal(special_tags_to_json(&tag), PLCTAG_STATUS_OK);
+    assert_data(&tag, "{\"format\":\"libplctag.tags\",\"version\":1,\"tags\":["
+                      "{\"name\":\"A\",\"instance_id\":1,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[],"
+                      "\"tag_string\":\"base&elem_count=1&name=A\"},"
+                      "{\"name\":\"Program:Main\",\"instance_id\":2,\"type\":{\"kind\":\"system\",\"code\":104,\"name\":null},\"elem_size\":0,\"dims\":[],"
+                      "\"tag_string\":\"base&elem_count=1&name=Program:Main\"},"
+                      "{\"name\":\"B\",\"instance_id\":3,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[],"
+                      "\"tag_string\":\"base&elem_count=1&name=B\"},"
+                      "{\"name\":\"Program:Main.x\",\"instance_id\":1,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[3],"
+                      "\"tag_string\":\"base&elem_count=3&name=Program:Main.x\"},"
+                      "{\"name\":\"Program:Main.yy\",\"instance_id\":2,\"type\":{\"kind\":\"atomic\",\"code\":202,\"name\":\"REAL\"},\"elem_size\":4,\"dims\":[],"
+                      "\"tag_string\":\"base&elem_count=1&name=Program:Main.yy\"}"
+                      "]}");
+}
+
+
+/* a program whose listing fails is dropped: its entries and their count go, the controller's stay. */
+static void test_failed_program_is_dropped(void **state) {
+    static const uint32_t no_dims[3] = {0, 0, 0};
+    struct ab_tag_t tag;
+    uint8_t raw[BUF_SIZE];
+    int32_t program = 0;
+    int32_t controller_end = 0;
+    int32_t size = 0;
+
+    (void)state;
+
+    size = put_entry(raw, size, 1, 0x00C4, 4, no_dims, "A", 1);
+    program = size;
+    size = put_entry(raw, size, 2, 0x1068, 0, no_dims, "Program:Bad", 11);
+    controller_end = size;
+    size = put_entry(raw, size, 3, 0x00C4, 4, no_dims, "partial", 7);
+
+    set_data(&tag, raw, size, AB_DATA_FORMAT_JSON);
+    tag.tag_string_base = (char *)"base";
+    tag.controller_end = controller_end;
+    tag.program_entry = program;
+    tag.program_start = controller_end;
+    tag.program_elem_count = 2;
+    tag.elem_count = 3;
+    tag.offset = size;
+
+    assert_int_equal(drop_program_entries(&tag, PLCTAG_ERR_NOT_FOUND), PLCTAG_STATUS_OK);
+    assert_int_equal(tag.size, controller_end);
+    assert_int_equal(tag.offset, controller_end);
+    assert_int_equal(tag.elem_count, 2);
+
+    /* nothing is left to rename, and the next search starts after the dropped program. */
+    assert_int_equal(prefix_program_entries(&tag), PLCTAG_STATUS_OK);
+    assert_int_equal(find_program_entry(&tag, program + entry_size(tag.data + program)), controller_end);
+    assert_int_equal(special_tags_to_json(&tag), PLCTAG_STATUS_OK);
+    assert_data(&tag, "{\"format\":\"libplctag.tags\",\"version\":1,\"tags\":["
+                      "{\"name\":\"A\",\"instance_id\":1,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[],"
+                      "\"tag_string\":\"base&elem_count=1&name=A\"},"
+                      "{\"name\":\"Program:Bad\",\"instance_id\":2,\"type\":{\"kind\":\"system\",\"code\":104,\"name\":null},\"elem_size\":0,\"dims\":[],"
+                      "\"tag_string\":\"base&elem_count=1&name=Program:Bad\"}"
                       "]}");
 }
 
@@ -190,6 +293,8 @@ static void test_udt_too_short_for_its_members(void **state) {
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_tags_json),
+        cmocka_unit_test(test_program_entries_are_prefixed),
+        cmocka_unit_test(test_failed_program_is_dropped),
         cmocka_unit_test(test_tags_entry_past_the_end),
         cmocka_unit_test(test_tags_raw_is_untouched),
         cmocka_unit_test(test_udt_json),

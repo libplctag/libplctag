@@ -44,6 +44,8 @@
 #    include <libplctag/protocols/ab/ab_common.h>
 #    include <libplctag/protocols/ab/pccc.h>
 #    include <libplctag/protocols/ab/session.h>
+#    include <stdbool.h>
+#    include <stdint.h>
 
 typedef enum {
     AB_TYPE_BOOL,
@@ -121,6 +123,21 @@ struct ab_tag_t {
 
     /* data_format, set at create. */
     ab_data_format_t data_format;
+
+    /* JSON @tags: protocol, gateway, path and plc, the start of every entry's tag string. */
+    char *tag_string_base;
+
+    /*
+     * JSON controller @tags also lists each program's tags.  Offsets into the listing data:
+     * where the controller entries end (-1 until they are in), the program entry being listed
+     * (-1 before the first) and where that program's entries start; and the entry count before
+     * them, so a program that cannot be listed can be dropped.
+     */
+    bool list_programs;
+    int32_t controller_end;
+    int32_t program_entry;
+    int32_t program_start;
+    int program_elem_count;
 
     /*
      * Consecutive fragment responses that carried no payload.

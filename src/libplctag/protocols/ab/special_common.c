@@ -100,10 +100,14 @@ extern void json_append_text(json_buf_t *buf, const char *text) {
 /* a quoted JSON string.  Names are passed through as UTF-8; quotes, backslashes and control bytes are escaped. */
 extern void json_append_string(json_buf_t *buf, const uint8_t *str, int32_t len) {
     json_append_text(buf, "\"");
-
-    for(int32_t i = 0; i < len; i++) { json_append_escaped_byte(buf, str[i]); }
-
+    json_append_escaped(buf, str, len);
     json_append_text(buf, "\"");
+}
+
+
+/* the inside of a JSON string, for one built from several pieces. */
+extern void json_append_escaped(json_buf_t *buf, const uint8_t *str, int32_t len) {
+    for(int32_t i = 0; i < len; i++) { json_append_escaped_byte(buf, str[i]); }
 }
 
 

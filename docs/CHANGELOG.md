@@ -15,8 +15,9 @@
 - Attribute names ignore case and `_`, in tag strings and in the attribute functions: `elem_count`, `ElemCount` and `ELEM_COUNT` are the same.
 - `plc` is optional for CIP devices: without it the library reads the Identity object and picks the PLC type from the product name.
 - `@identity` tag works on all CIP PLC types.
-- `@tags` and `@udt/N` listing on Omron NJ/NX.
-- `data_format=json` on `@tags` and `@udt/N` tags (ControlLogix, CompactLogix, Micro800 and Omron NJ/NX) returns the tag listing or UDT definition as JSON, in one schema for all of them.  `raw`, the default, is the layout the tags have always had.  Every other tag refuses `data_format`.
+- `@tags` and `@udt/N` listing on Omron NJ/NX, in the Logix layout.  `@tags` lists user and system variables; system ones carry the Logix system bit (0x1000).
+- `data_format=json` on `@tags` and `@udt/N` tags (ControlLogix, CompactLogix, Micro800 and Omron NJ/NX) returns the tag listing or UDT definition as JSON, in one schema for all of them.  Each `@tags` entry carries a `tag_string` that creates a handle to that tag, and a controller `@tags` also lists every program's tags as `Program:X.Tag`, leaving out with a warning any program the PLC will not list.  `raw`, the default, is the layout the tags have always had.  Every other tag refuses `data_format`.
+- `list_tags_cip --tag="protocol=ab-eip&gateway=...&path=..."` prints every tag and UDT in a ControlLogix, CompactLogix, Micro800 or Omron NJ/NX PLC as one JSON document.  The PLC type is found with Identity.
 - `plc_tag_create_from_tag()` copies the source tag's data encoding (`str_*`, byte orders, `write_pad_alignment_bytes`); the new tag's string can override any of it.
 - `write_pad_alignment_bytes` replaces `str_pad_to_multiple_bytes_EXPERIMENTAL`. It pads any write that fits in one request, not just strings.
 
@@ -47,6 +48,7 @@
 
 ### Removed
 
+- `list_tags_logix`, `list_tags_micro8x0` and the `list_tags_omron` proof of concept: use `list_tags_cip`.
 - `str_pad_to_multiple_bytes_EXPERIMENTAL`: use `write_pad_alignment_bytes`.
 - MinGW x86 (32-bit) build.
 

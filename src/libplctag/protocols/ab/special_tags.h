@@ -34,10 +34,14 @@
  ***************************************************************************/
 
 #include <libplctag/protocols/ab/tag.h>
+#include <utils/attr.h>
 
 extern tag_byte_order_t listing_tag_logix_byte_order;
 
 extern int setup_tag_listing_tag(ab_tag_p tag, const char *name);
+
+/* with data_format=json, save the protocol, gateway, path and plc that start each entry's tag string. */
+extern int special_tags_set_tag_string_base(ab_tag_p tag, attr attribs);
 
 /* with data_format=json, rewrite a finished @tags read as JSON; nothing to do otherwise. */
 extern int special_tags_to_json(ab_tag_p tag);

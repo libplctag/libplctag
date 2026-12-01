@@ -33,6 +33,7 @@
 
 /* @tags and PROGRAM:x.@tags: the Logix and Micro800 tag listing. */
 
+#include <ctype.h>
 #include <inttypes.h>
 #include <libplctag/lib/libplctag.h>
 #include <libplctag/lib/tag.h>
@@ -45,6 +46,10 @@
 #include <libplctag/protocols/ab/special_tags.h>
 #include <libplctag/protocols/ab/tag.h>
 #include <platform.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <utils/attr.h>
 #include <utils/debug.h>
 
 
@@ -134,7 +139,16 @@ static int listing_tag_tickler(plc_tag_p tag_arg);
 // static int listing_tag_write_start(ab_tag_p tag);
 static int listing_tag_check_read_status(ab_tag_p tag);
 static int listing_tag_build_read_request(ab_tag_p tag);
-static int32_t append_tag_entry(json_buf_t *buf, const uint8_t *data, int32_t size, int32_t offset);
+static int list_next_program(ab_tag_p tag);
+static int32_t find_program_entry(ab_tag_p tag, int32_t offset);
+static bool is_program_name(const uint8_t *name, int32_t name_len);
+static int start_program_listing(ab_tag_p tag, int32_t entry_offset);
+static int prefix_program_entries(ab_tag_p tag);
+static int drop_program_entries(ab_tag_p tag, int error);
+static int32_t entry_size(const uint8_t *entry);
+static int32_t append_tag_entry(json_buf_t *buf, const char *tag_string_base, const uint8_t *data, int32_t size,
+                                int32_t offset);
+static void append_tag_string(json_buf_t *buf, const char *tag_string_base, const uint8_t *entry, uint16_t num_dims);
 static void append_dims(json_buf_t *buf, const uint8_t *dims, uint16_t num_dims);
 
 
@@ -201,6 +215,7 @@ int setup_tag_listing_tag(ab_tag_p tag, const char *name) {
         /* is it a bare tag listing? */
         if(str_cmp_i(name, "@tags") == 0) {
             pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "Tag is a bare tag listing tag.");
+            tag->list_programs = true; /* only with data_format=json. */
             break;
         }
 
@@ -318,6 +333,11 @@ int listing_tag_read_start(plc_tag_p tag_arg) {
     tag->size = 0;
     tag->offset = 0;
     tag->next_id = 0;
+
+    /* a program walk starts back at the controller, whose request has no name. */
+    tag->controller_end = -1;
+    tag->program_entry = -1;
+    if(tag->list_programs) { tag->encoded_name_size = 0; }
 
     /* build the new request */
     rc = listing_tag_build_read_request(tag);
@@ -520,6 +540,12 @@ int listing_tag_check_read_status(ab_tag_p tag) {
     /* clean up the request as we are done with it. */
     ab_tag_abort_request_only(tag);
 
+    /* a program that cannot be listed is left out with a warning, and the walk goes on. */
+    if(rc_is_error(rc) && tag->program_entry >= 0) {
+        rc = drop_program_entries(tag, rc);
+        partial_data = false;
+    }
+
     /* are we actually done? */
     if(rc == PLCTAG_STATUS_OK) {
         /* keep going if we are not done yet, unless we are getting nowhere. */
@@ -533,7 +559,10 @@ int listing_tag_check_read_status(ab_tag_p tag) {
             pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id,
                    "calling listing_tag_build_read_request() to get the next chunk.");
             rc = listing_tag_build_read_request(tag);
-        } else {
+        } else if((rc = list_next_program(tag)) == PLCTAG_STATUS_PENDING) {
+            /* the next program's tags are on their way. */
+            rc = PLCTAG_STATUS_OK;
+        } else if(rc == PLCTAG_STATUS_OK) {
             /* done!  Start the next transfer with a clean progress counter. */
             tag->fragment_retry_count = 0;
 
@@ -705,6 +734,198 @@ int listing_tag_build_read_request(ab_tag_p tag) {
 
 
 /*
+ * A JSON @tags lists each program's tags after the controller's, named Program:X.Tag.  Called
+ * when a listing is in.  PENDING means the next program's listing was requested; OK means there
+ * is nothing more to list.  The raw listing never does this.
+ */
+static int list_next_program(ab_tag_p tag) {
+    int32_t search_from = 0;
+    int32_t found = 0;
+    int rc = PLCTAG_STATUS_OK;
+
+    if(!tag->list_programs || tag->data_format != AB_DATA_FORMAT_JSON) { return PLCTAG_STATUS_OK; }
+
+    if(tag->controller_end < 0) { tag->controller_end = tag->size; }
+
+    if(tag->program_entry >= 0) {
+        rc = prefix_program_entries(tag);
+        search_from = tag->program_entry + entry_size(tag->data + tag->program_entry);
+    }
+
+    if(rc != PLCTAG_STATUS_OK) { return rc; }
+
+    found = find_program_entry(tag, search_from);
+
+    if(found >= tag->controller_end) { return PLCTAG_STATUS_OK; }
+
+    return start_program_listing(tag, found);
+}
+
+
+/* the offset of the first controller entry at or after offset named Program:..., or controller_end. */
+static int32_t find_program_entry(ab_tag_p tag, int32_t offset) {
+    while(offset + ENTRY_HEADER_SIZE <= tag->controller_end) {
+        const uint8_t *entry = tag->data + offset;
+        int32_t name_len = special_get_u16(entry + ENTRY_NAME_LEN_OFFSET);
+
+        if(is_program_name(entry + ENTRY_HEADER_SIZE, name_len)) { return offset; }
+
+        offset += entry_size(entry);
+    }
+
+    return tag->controller_end;
+}
+
+
+/* Program:X, in any case.  Listing names are not zero-terminated. */
+static bool is_program_name(const uint8_t *name, int32_t name_len) {
+    static const char prefix[] = "program:";
+    int32_t prefix_len = (int32_t)sizeof(prefix) - 1;
+
+    if(name_len <= prefix_len) { return false; }
+
+    for(int32_t i = 0; i < prefix_len; i++) {
+        if(tolower(name[i]) != prefix[i]) { return false; }
+    }
+
+    return true;
+}
+
+
+/* ask for the tags of the program whose controller entry is at entry_offset. */
+static int start_program_listing(ab_tag_p tag, int32_t entry_offset) {
+    uint8_t *entry = tag->data + entry_offset;
+    int32_t name_len = special_get_u16(entry + ENTRY_NAME_LEN_OFFSET);
+    char name[MAX_TAG_NAME] = {0};
+    int rc = PLCTAG_STATUS_OK;
+
+    if(name_len >= MAX_TAG_NAME) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Program name of %d bytes is too long!", name_len);
+        return PLCTAG_ERR_TOO_LARGE;
+    }
+
+    mem_copy(name, entry + ENTRY_HEADER_SIZE, name_len);
+
+    pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "Listing the tags of %s.", name);
+
+    rc = cip_encode_tag_name(tag, name);
+    if(rc != PLCTAG_STATUS_OK) { return rc; }
+
+    tag->program_entry = entry_offset;
+    tag->program_start = tag->size;
+    tag->program_elem_count = tag->elem_count;
+    tag->next_id = 0;
+    tag->fragment_retry_count = 0;
+
+    rc = listing_tag_build_read_request(tag);
+
+    return (rc == PLCTAG_STATUS_OK) ? PLCTAG_STATUS_PENDING : rc;
+}
+
+
+/*
+ * Rename the entries of the program just listed, from program_start to the end, to
+ * Program:X.Tag.  They are copied into a new buffer with room for the prefixes.
+ */
+static int prefix_program_entries(ab_tag_p tag) {
+    uint8_t *program = tag->data + tag->program_entry;
+    int32_t prefix_len = special_get_u16(program + ENTRY_NAME_LEN_OFFSET) + 1; /* Program:X. */
+    int32_t count = 0;
+    int32_t new_size = 0;
+    int32_t in = tag->program_start;
+    int32_t out = tag->program_start;
+    uint8_t *new_data = NULL;
+
+    for(int32_t offset = tag->program_start; offset < tag->size; offset += entry_size(tag->data + offset)) { count++; }
+
+    if(count == 0) { return PLCTAG_STATUS_OK; }
+
+    new_size = tag->size + (count * prefix_len);
+
+    if(new_size > AB_MAX_TAG_DATA_SIZE) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Tag list data of %d bytes is larger than the maximum of %d bytes!",
+               new_size, AB_MAX_TAG_DATA_SIZE);
+        return PLCTAG_ERR_TOO_LARGE;
+    }
+
+    new_data = (uint8_t *)mem_alloc(new_size);
+    if(!new_data) { return PLCTAG_ERR_NO_MEM; }
+
+    mem_copy(new_data, tag->data, tag->program_start);
+
+    while(in < tag->size) {
+        int32_t name_len = special_get_u16(tag->data + in + ENTRY_NAME_LEN_OFFSET);
+        int32_t full_len = prefix_len + name_len;
+
+        mem_copy(new_data + out, tag->data + in, ENTRY_NAME_LEN_OFFSET);
+        new_data[out + ENTRY_NAME_LEN_OFFSET] = (uint8_t)(full_len & 0xFF);
+        new_data[out + ENTRY_NAME_LEN_OFFSET + 1] = (uint8_t)(full_len >> 8);
+        mem_copy(new_data + out + ENTRY_HEADER_SIZE, program + ENTRY_HEADER_SIZE, prefix_len - 1);
+        new_data[out + ENTRY_HEADER_SIZE + prefix_len - 1] = '.';
+        mem_copy(new_data + out + ENTRY_HEADER_SIZE + prefix_len, tag->data + in + ENTRY_HEADER_SIZE, name_len);
+
+        in += ENTRY_HEADER_SIZE + name_len;
+        out += ENTRY_HEADER_SIZE + full_len;
+    }
+
+    mem_free(tag->data);
+    tag->data = new_data;
+    tag->size = new_size;
+    tag->offset = new_size; /* the next program's entries go on the end. */
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/* forget what came in for the program being listed. */
+static int drop_program_entries(ab_tag_p tag, int error) {
+    const uint8_t *program = tag->data + tag->program_entry;
+
+    pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Unable to list the tags of %.*s, error %s!  Leaving them out.",
+           (int)special_get_u16(program + ENTRY_NAME_LEN_OFFSET), (const char *)program + ENTRY_HEADER_SIZE,
+           plc_tag_decode_error(error));
+
+    tag->size = tag->program_start;
+    tag->offset = tag->program_start;
+    tag->elem_count = tag->program_elem_count;
+    tag->next_id = 0;
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/* the header and the name; the listing reply was checked against its bounds when it came in. */
+static int32_t entry_size(const uint8_t *entry) { return ENTRY_HEADER_SIZE + special_get_u16(entry + ENTRY_NAME_LEN_OFFSET); }
+
+
+extern int special_tags_set_tag_string_base(ab_tag_p tag, attr attribs) {
+    const cip_plc_type_t *plc = ab_plc_type_get(tag->plc_type);
+    const char *protocol = attr_get_str(attribs, "protocol", "ab-eip");
+    const char *gateway = attr_get_str(attribs, "gateway", "");
+    const char *path = attr_get_str(attribs, "path", "");
+    const char *path_attr = (str_length(path) > 0) ? "&path=" : "";
+    int32_t size = 0;
+
+    if(!plc) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "No PLC type for the tag strings!");
+        return PLCTAG_ERR_BAD_CONFIG;
+    }
+
+    size = str_length("protocol=&gateway=&plc=") + str_length(protocol) + str_length(gateway) + str_length(path_attr)
+           + str_length(path) + str_length(plc->aliases[0]) + 1;
+
+    tag->tag_string_base = (char *)mem_alloc(size);
+    if(!tag->tag_string_base) { return PLCTAG_ERR_NO_MEM; }
+
+    /* the first alias is how plc= reads back. */
+    snprintf_platform(tag->tag_string_base, (size_t)size, "protocol=%s&gateway=%s%s%s&plc=%s", protocol, gateway, path_attr, path,
+                      plc->aliases[0]);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/*
  * With data_format=json, rewrite a finished listing as
  * {"format":"libplctag.tags","version":1,"tags":[{"name":...,"instance_id":...,"type":{...},
  * "elem_size":...,"dims":[...]},...]}.  elem_count stays the number of entries.  The Omron
@@ -720,7 +941,7 @@ extern int special_tags_to_json(ab_tag_p tag) {
 
     while(offset < tag->size && buf.rc == PLCTAG_STATUS_OK) {
         json_append_text(&buf, (offset > 0) ? "," : "");
-        offset = append_tag_entry(&buf, tag->data, tag->size, offset);
+        offset = append_tag_entry(&buf, tag->tag_string_base, tag->data, tag->size, offset);
     }
 
     json_append_text(&buf, "]}");
@@ -735,10 +956,12 @@ extern int special_tags_to_json(ab_tag_p tag) {
 
 
 /* one entry; returns the offset of the next.  An entry that runs past the end is BAD_DATA. */
-static int32_t append_tag_entry(json_buf_t *buf, const uint8_t *data, int32_t size, int32_t offset) {
+static int32_t append_tag_entry(json_buf_t *buf, const char *tag_string_base, const uint8_t *data, int32_t size,
+                                int32_t offset) {
     const uint8_t *entry = data + offset;
     int32_t name_len = 0;
     uint16_t type = 0;
+    uint16_t num_dims = 0;
 
     if(size - offset < ENTRY_HEADER_SIZE) {
         buf->rc = PLCTAG_ERR_BAD_DATA;
@@ -747,6 +970,7 @@ static int32_t append_tag_entry(json_buf_t *buf, const uint8_t *data, int32_t si
 
     name_len = special_get_u16(entry + ENTRY_NAME_LEN_OFFSET);
     type = special_get_u16(entry + ENTRY_TYPE_OFFSET);
+    num_dims = (uint16_t)((type >> TYPE_DIMS_SHIFT) & TYPE_DIMS_MASK);
 
     if(size - offset - ENTRY_HEADER_SIZE < name_len) {
         buf->rc = PLCTAG_ERR_BAD_DATA;
@@ -762,10 +986,30 @@ static int32_t append_tag_entry(json_buf_t *buf, const uint8_t *data, int32_t si
     json_append_text(buf, ",\"elem_size\":");
     json_append_uint(buf, special_get_u16(entry + ENTRY_ELEM_SIZE_OFFSET));
     json_append_text(buf, ",\"dims\":");
-    append_dims(buf, entry + ENTRY_DIMS_OFFSET, (uint16_t)((type >> TYPE_DIMS_SHIFT) & TYPE_DIMS_MASK));
+    append_dims(buf, entry + ENTRY_DIMS_OFFSET, num_dims);
+    append_tag_string(buf, tag_string_base, entry, num_dims);
     json_append_text(buf, "}");
 
     return offset + ENTRY_HEADER_SIZE + name_len;
+}
+
+
+/*
+ * ,"tag_string":"<base>&elem_count=N&name=<name>".  N is the product of the dimensions, 1 for a
+ * scalar.  ponytail: a BOOL array's N is its bit count until hardware shows what reads it whole.
+ */
+static void append_tag_string(json_buf_t *buf, const char *tag_string_base, const uint8_t *entry, uint16_t num_dims) {
+    uint64_t elem_count = 1;
+
+    for(uint16_t i = 0; i < num_dims; i++) { elem_count *= special_get_u32(entry + ENTRY_DIMS_OFFSET + (4 * i)); }
+
+    json_append_text(buf, ",\"tag_string\":\"");
+    json_append_escaped(buf, (const uint8_t *)tag_string_base, str_length(tag_string_base));
+    json_append_text(buf, "&elem_count=");
+    json_append_uint(buf, elem_count);
+    json_append_text(buf, "&name=");
+    json_append_escaped(buf, entry + ENTRY_HEADER_SIZE, special_get_u16(entry + ENTRY_NAME_LEN_OFFSET));
+    json_append_text(buf, "\"");
 }
 
 

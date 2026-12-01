@@ -666,7 +666,7 @@ static int set_data_format(ab_tag_p tag, attr attribs) {
 
     if(str_cmp_i(format, "json") == 0) {
         tag->data_format = AB_DATA_FORMAT_JSON;
-        return PLCTAG_STATUS_OK;
+        return (tag->elem_type == AB_TYPE_TAG_ENTRY) ? special_tags_set_tag_string_base(tag, attribs) : PLCTAG_STATUS_OK;
     }
 
     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "data_format must be raw or json, not \"%s\"!", format);
@@ -1104,6 +1104,11 @@ void ab_tag_destroy(ab_tag_p tag) {
     if(tag->deferred_attribs) {
         attr_destroy(tag->deferred_attribs);
         tag->deferred_attribs = NULL;
+    }
+
+    if(tag->tag_string_base) {
+        mem_free(tag->tag_string_base);
+        tag->tag_string_base = NULL;
     }
 
     if(tag->data) {
