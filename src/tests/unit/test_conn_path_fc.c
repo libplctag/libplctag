@@ -220,7 +220,8 @@ static void test_session_lock_outlives_shutdown(void **state) {
 }
 
 
-/* a connection that messages one way does not match a tag that asks for the other; DH+ matches either. */
+/* a connection that messages one way does not match a tag that asks for the other; DH+ matches either.
+ * lgx-pccc tags and connections match only each other. */
 static void test_find_matches_messaging(void **state) {
     static char host[] = "10.1.2.3";
     static char path[] = "1,0";
@@ -237,21 +238,34 @@ static void test_find_matches_messaging(void **state) {
     conn->use_connected_msg = 1;
     sessions = conn;
 
-    found = find_session_by_host_unsafe(host, path, 0, 1);
+    found = find_session_by_host_unsafe(host, path, 0, 1, AB_PLC_NONE);
     assert_true(found == conn);
     rc_dec(found);
 
-    assert_null(find_session_by_host_unsafe(host, path, 0, 0));
+    assert_null(find_session_by_host_unsafe(host, path, 0, 0, AB_PLC_NONE));
 
     /* a tag that names no PLC matches either. */
-    found = find_session_by_host_unsafe(host, path, 0, -1);
+    found = find_session_by_host_unsafe(host, path, 0, -1, AB_PLC_NONE);
     assert_true(found == conn);
     rc_dec(found);
 
     conn->is_dhp = 1;
-    found = find_session_by_host_unsafe(host, path, 0, 0);
+    found = find_session_by_host_unsafe(host, path, 0, 0, AB_PLC_NONE);
     assert_true(found == conn);
     rc_dec(found);
+
+    /* lgx-pccc shares only with lgx-pccc, whatever the messaging. */
+    conn->is_dhp = 0;
+    conn->use_connected_msg = 0;
+    conn->plc_type = AB_PLC_LGX_PCCC;
+    found = find_session_by_host_unsafe(host, path, 0, 0, AB_PLC_LGX_PCCC);
+    assert_true(found == conn);
+    rc_dec(found);
+    assert_null(find_session_by_host_unsafe(host, path, 0, -1, AB_PLC_NONE));
+    assert_null(find_session_by_host_unsafe(host, path, 0, 0, AB_PLC_LGX));
+
+    conn->plc_type = AB_PLC_LGX;
+    assert_null(find_session_by_host_unsafe(host, path, 0, 0, AB_PLC_LGX_PCCC));
 
     sessions = NULL;
     mutex_destroy(&conn->session_mutex);

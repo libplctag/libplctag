@@ -154,8 +154,10 @@ static cip_conn_p session_create_unsafe(int max_payload_capacity, const char *ho
                                           const char *path, plc_type_t plc_type, int *use_connected_msg, int connection_group_id);
 static int add_session_unsafe(cip_conn_p n);
 static int remove_session_unsafe(cip_conn_p n);
-static cip_conn_p find_session_by_host_unsafe(const char *gateway, const char *path, int connection_group_id, int use_connected_msg);
+static cip_conn_p find_session_by_host_unsafe(const char *gateway, const char *path, int connection_group_id, int use_connected_msg,
+                                              plc_type_t plc_type);
 static int session_match_valid(const char *host, const char *path, cip_conn_p session);
+static bool session_plc_type_matches(cip_conn_p session, plc_type_t plc_type);
 // static int session_add_request_unsafe(cip_conn_p session, ab_request_p req);
 static int session_open_socket(cip_conn_p session);
 static void session_destroy(void *session);
@@ -415,7 +417,8 @@ int session_find_or_create(cip_conn_p *tag_session, attr attribs, int *is_new_se
             /* a tag that names its PLC says how it messages; one that does not takes whatever identify finds.
              * Generic CIP (@identity only) works either way, so it shares any connection. */
             session = find_session_by_host_unsafe(session_gw, session_path, connection_group_id,
-                                                  (plc && plc->id != AB_PLC_GENERIC) ? use_connected_msg : -1);
+                                                  (plc && plc->id != AB_PLC_GENERIC) ? use_connected_msg : -1,
+                                                  plc ? plc->id : AB_PLC_NONE);
         } else {
             /* no sharing, create a new one */
             session = CIP_CONN_NULL;
@@ -604,8 +607,10 @@ int session_match_valid(const char *host, const char *path, cip_conn_p session) 
 /*
  * use_connected_msg is 0 or 1 to match only a connection that messages the same way, or -1 for any.
  * A connection is either connected or not, so a connected tag does not match an unconnected one.
+ * plc_type is the tag's PLC type, AB_PLC_NONE if the tag string does not name one.
  */
-cip_conn_p find_session_by_host_unsafe(const char *host, const char *path, int connection_group_id, int use_connected_msg) {
+cip_conn_p find_session_by_host_unsafe(const char *host, const char *path, int connection_group_id, int use_connected_msg,
+                                       plc_type_t plc_type) {
     for(cip_conn_p entry = sessions; entry; entry = entry->next) {
         /* is this session in the process of destruction? */
         pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_DETAIL, 0, "rc_inc: Acquiring session reference.");
@@ -621,7 +626,7 @@ cip_conn_p find_session_by_host_unsafe(const char *host, const char *path, int c
             }
 
             if(session->connection_group_id == connection_group_id && session_match_valid(host, path, session)
-               && messaging_matches) {
+               && messaging_matches && session_plc_type_matches(session, plc_type)) {
                 return session;
             }
 
@@ -630,6 +635,21 @@ cip_conn_p find_session_by_host_unsafe(const char *host, const char *path, int c
     }
 
     return NULL;
+}
+
+
+/*
+ * Whether a tag of plc_type may share this connection.  An lgx-pccc tag matches only an lgx-pccc
+ * connection, and only an lgx-pccc tag matches one: lgx-pccc is chosen by hand, and Identify of
+ * the same controller finds a ControlLogix.  Identify can change the connection's type, so it is
+ * read under the mutex.
+ */
+static bool session_plc_type_matches(cip_conn_p session, plc_type_t plc_type) {
+    plc_type_t session_plc_type = AB_PLC_NONE;
+
+    critical_block(&session->session_mutex) { session_plc_type = session->plc_type; }
+
+    return (session_plc_type == AB_PLC_LGX_PCCC) == (plc_type == AB_PLC_LGX_PCCC);
 }
 
 

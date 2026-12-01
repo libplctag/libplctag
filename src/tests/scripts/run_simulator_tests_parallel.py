@@ -1795,6 +1795,12 @@ def build_manifest() -> Manifest:
               [exe("tag_rw2"), "--type=sint32", f"--tag={lgx_pccc_tag}&name=L19:0", "--write=7", "--check", "--debug=4"], F)
     sec.test("F data file PCCC-mapped Logix tag read/write",
               [exe("tag_rw2"), "--type=real32", f"--tag={lgx_pccc_tag}&name=F8:0", "--write=3.5", "--check", "--debug=4"], F)
+    # lgx-pccc is only chosen by hand; a tag without plc gets Identify's ControlLogix, so the two
+    # never share a connection, whichever is created first.
+    lgx_pccc_no_plc_conn = f"--conn-tag=protocol=ab-eip&gateway={lgw}&path=1,0&name=@connection"
+    for first in ([], ["--other-first"]):
+        sec.test("lgx-pccc and no-plc tags get separate connections" + (", @connection first" if first else ""),
+                  [exe("test_conn_stats"), "--mode=separate", f"--tag={lgx_pccc_tag}&name=N7:0", lgx_pccc_no_plc_conn] + first, F)
 
     # PCCC-mapped Logix has no masked write of its own: eip_lgx_pccc.c never looks at
     # tag->is_bit, so a bit write is a whole-word typed write of the buffer the tag last read.

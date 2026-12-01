@@ -421,6 +421,22 @@ def build_manifest() -> list[Test]:
              [exe("test_bit_write"), "--bit=10", "--debug=4",
               f"--word-tag=protocol=ab_eip&gateway={logix_gw}&path=1,5&plc=lgxpccc&elem_count=1&name=N7:0",
               f"--bit-tag=protocol=ab_eip&gateway={logix_gw}&path=1,5&plc=lgxpccc&elem_count=1&name=N7:0/10"]),
+        # lgx-pccc is only chosen by hand: a tag without plc gets Identify's ControlLogix, and a
+        # ControlLogix tag talks CIP, so neither shares a connection with an lgx-pccc tag on the
+        # same CPU, in either creation order.  Unconnected CIP messages the same way lgx-pccc does,
+        # so only the PLC type keeps those two apart; connected CIP is apart by messaging too.
+        *[test("PCCC-mapped Logix and no-plc tags get separate connections (slot 5)" + (", @connection first" if first else ""),
+               [exe("test_conn_stats"), "--mode=separate",
+                f"--tag=protocol=ab_eip&gateway={logix_gw}&path=1,5&plc=lgxpccc&elem_count=1&name=N7:0",
+                f"--conn-tag=protocol=ab_eip&gateway={logix_gw}&path=1,5&name=@connection"] + first)
+          for first in ([], ["--other-first"])],
+        *[test(f"PCCC-mapped Logix and {kind} ControlLogix tags on one CPU get separate connections (slot 5)"
+               + (", ControlLogix first" if first else ""),
+               [exe("test_conn_stats"), "--mode=separate-cip",
+                f"--tag=protocol=ab_eip&gateway={logix_gw}&path=1,5&plc=lgxpccc&elem_count=1&name=N7:0",
+                f"--cip-tag=protocol=ab_eip&gateway={logix_gw}&path=1,5&plc=ControlLogix&use_connected_msg={connected}&elem_count=1&name=TestBigArray"]
+               + first)
+          for kind, connected in (("unconnected", 0), ("connected", 1)) for first in ([], ["--other-first"])],
         test("basic DH+ bridging",
              [exe("tag_rw2"), "--type=uint8",
               f"--tag=protocol=ab_eip&gateway={dhp_bridge_gw}&path=1,2,A:27:1&cpu=plc5&elem_count=1&elem_size=2&name=N7:0",

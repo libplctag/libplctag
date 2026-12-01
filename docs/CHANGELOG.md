@@ -25,6 +25,7 @@
 - Lowering `max_requests_in_flight` at runtime lets requests already in flight finish.
 - `allow_packing` (the tag's own flag: 0 sends its requests alone), `io_events` (on `@connection` tags) and `conn_only_use_old_forward_open` can be set at any time. `conn_only_use_old_forward_open` is a connection setting like the ones above, used from the next reconnect from scratch.
 - `use_connected_msg` is part of shared connection matching when `plc` is given: connected and unconnected tags no longer share a connection.
+- `plc=lgx-pccc` tags share a connection only with other `lgx-pccc` tags.  Before, a tag without `plc` at the same address could join an `lgx-pccc` connection and become a PCCC tag, or an `lgx-pccc` tag could join a connection that Identify then made a ControlLogix one; which happened depended on which tag was created first.
 - `allow_packing` works on unconnected sessions.
 - Forward Open negotiates its size: it accepts a size the PLC offers and steps down on refusal or "out of connections".
 - A permanent Forward Open failure fails the tags waiting on that connection instead of retrying forever.
