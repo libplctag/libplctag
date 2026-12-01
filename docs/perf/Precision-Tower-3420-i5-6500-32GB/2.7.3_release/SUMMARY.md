@@ -2,67 +2,75 @@
 
 Dell Precision Tower 3420, i5-6500, 4 cores, 32 GB, Debian, Linux 7.1.3. Release builds, no sanitizers.
 HEAD `9cd4630f` (`v2.7.2-227-g9cd4630f`, branch `ready_next_release_v2_7_3`); v2.7.2 `7712ed7f`.
-Every run: `deep_idle_before=blocked` and `deep_idle_after=blocked` (each `perf_env.txt`).
+Every run: deep idle blocked before and after.
 
 ## Items
 
 | Item | Result | Note |
 |---|---|---|
-| 6 L81 connection ramp | not run | optional; 10.206.1.40 answers ping |
-| 7 CIP ramp | run | HEAD only; table below |
-| 8 Modbus ramp | **fail at 50000, 1 connection** | stop rule not reached |
-| 10 v2.7.2 vs HEAD | **WORSE cells** | Modbus 14 of 192; Logix 368 of 444 |
+| 6 L81 connection ramp | pass 2026-11-29 | 1 to 8 connections, 24.0k to 25.3k ops/s, 0 errors; Forward Close warnings at teardown (Open problems) |
+| 7 CIP ramp | pass 2026-11-29 | HEAD only; 426 ms median at 200000 tags; table below |
+| 8 Modbus ramp | pass 2026-11-29 | 1 and 8 connections, 50 to 50000 tags, no failures; stop rule not reached (server peak 92.1%). The 2026-11-24 failure at 50000 is fixed |
+| 10 v2.7.2 vs HEAD | **WORSE cells** | Modbus 0 of 192 (2026-11-29, HEAD `25d734f1`); Logix scale 158 of 192 (2026-11-29); Logix release 212 of 252, fairness-matrix Logix 70 of 84 and Micro800 70 of 84 (all 2026-11-29 to 30); CIP CPU per op +15 to +25%, open |
 | 11 Fairness thresholds | gate agreed 2026-11-24 | every tag within 1 op of the median; HEAD meets it in Modbus and CIP (200 tags) single-thread cells; see Fairness |
 | 13 Allocation counts | **no numbers** | all steps `rc=1`, columns blank |
-| 14 Fairness and Modbus scale | partial | Modbus scale; Modbus fairness spot check (2 runs); CIP fairness at 200 tags; rerun after the stagger 2026-11-29 (below); Micro800 not run |
-| 15 Final numbers | run | Logix scale and release; many WORSE |
-| 18 Windows and ARM CI | not verified | user: mostly passing, a few timing failures on slow CI machines; `gh` is not installed here |
+| 14 Fairness and Modbus scale | run | Modbus scale rerun 2026-11-29: 0 WORSE of 192; fairness matrix 2026-11-30 (Logix, Micro800, Modbus at 200 tags, 5 rounds); Modbus scale (old); Modbus fairness spot check (2 runs); CIP fairness at 200 tags; rerun after the stagger 2026-11-29 (below); Micro800 not run |
+| 15 Final numbers | run | Logix scale 158 and release 212 WORSE (2026-11-29 to 30) |
+| 18 Windows and ARM CI | done | CI green on all platforms 2026-11-29 (runs 46232717564, 46233197031) |
 
 ## Ramps (HEAD only), median read pass
 
 | Tags | CIP ms | CIP client % | Modbus 1 conn ms | Modbus 8 conn ms |
 |---|---|---|---|---|
-| 50 / 200 | 0.40 | 167 | 2.18 | 1.19 |
-| 500 / 2000 | 3.46 | 245 | 16.8 | 6.2 |
-| 5000 / 20000 | 41.6 | 240 | 144 | 68.6 |
-| 50000 / 200000 | 427 | 225 | 4966, **1 failure** | 3489 |
+| 50 / 200 | 0.39 | 187 | 2.18 | 1.17 |
+| 500 / 2000 | 3.35 | 251 | 12.05 | 5.84 |
+| 5000 / 20000 | 40.8 | 241 | 121.6 | 50.6 |
+| 50000 / 200000 | 426 | 241 | 1457 | 509 |
 
-- Columns: CIP 200, 2000, 20000, 200000 tags; Modbus 50, 500, 5000, 50000.
-- Modbus 1 connection, 50000 tags: `FAIL tag …: read: PLCTAG_STATUS_PENDING` from `ramp_modbus_g1/ramp.log:1586`; slowest pass 64.9 s.
-- Item 8 stop rule (`modbus_server` at 95% of a core): not reached; peak 75.6% (8 connections, 500 and 5000 tags).
+- Columns: CIP 200, 2000, 20000, 200000 tags; Modbus 50, 500, 5000, 50000. Both run 2026-11-29 on HEAD `25d734f1` plus doc edits, deep idle blocked before and after.
+- CIP, 1 connection, no server delay: 0 failures. Median tags/s 515k, 597k, 491k, 470k (200000 tags); server 22% of a core at 200000. Client peak RSS about 1 GB at 200000 tags (5.1 KB per tag). Near linear: 20000 to 200000 tags is 10.4 times the time. Same as 2026-11-24 (427 ms at 200000).
+- Modbus 50000 tags, 1 connection: 2026-11-24 gave `PLCTAG_STATUS_PENDING` failures, a 4966 ms median and a 64.9 s slowest pass. On 2026-11-29 (after the Modbus fixes): 0 failures, 1457 ms median, 1485 ms slowest.
+- Item 8 stop rule (`modbus_server` at 95% of a core): not reached. 2026-11-29 peaks: 57% at 1 connection, 92.1% at 8 connections (5000 and 50000 tags), so 8 connections is near the server's ceiling.
+- Modbus 8 connections, median tags/s: 42.7k (50 tags), 85.6k, 98.7k, 98.3k (50000); client 214%, server 92% at 50000. 1 connection: 22.9k, 41.5k, 41.1k, 34.3k.
 - No v2.7.2 baseline exists for the ramps.
 
 ## Matrices, v2.7.2 (A) vs HEAD (B)
 
 | Run | Cells | WORSE | better | same | Median ops/s change in WORSE | Median us/op | Worst us/op |
 |---|---|---|---|---|---|---|---|
-| Modbus scale | 192 | 14 | 67 | 111 | -1.6% | +7.8% | +24.5% |
-| Logix scale | 192 | 154 | 28 | 10 | -0.6% | +19% | +75% |
-| Logix release | 252 | 214 | 29 | 9 | -2.0% | +25% | +106% |
+| Modbus scale (2026-11-29) | 192 | 0 | 192 | 0 | n/a | -34% | -7.3% |
+| Logix scale (2026-11-29) | 192 | 158 | 26 | 8 | -0.8% | +19.8% | +73.6% |
+| Logix release (2026-11-29) | 252 | 212 | 34 | 6 | -2.0% | +24.6% | +107.3% |
+| Fairness matrix, Logix (2026-11-30) | 84 | 70 | 10 | 4 | -1.1% (all 140 WORSE of 252) | +19% | +97.4% |
+| Fairness matrix, Micro800 (2026-11-30) | 84 | 70 | 3 | 11 | | +16% | |
+| Fairness matrix, Modbus (2026-11-30) | 84 | 0 | 84 | 0 | n/a | -32% | n/a |
 
-- Modbus: no WORSE cell loses more than 2.6% ops/s.
-- Logix scale: 11 WORSE cells lose more than 5% ops/s, all async on 4 or 8 connections at 1000 tags. Worst: async write 1000x2, 8 connections, -14.7% ops/s, +45.6% us/op.
-- Logix release: 31 cells lose more than 5% ops/s. Worst: async read 200x1, 5 connections, -17.3% ops/s, +105.5% us/op.
-- Not separated: the async poll-phase effect (TODO §3). No cell was rerun with `--poll-ms=0`.
-- Every WORSE cell, with medians and ranges: `WORSE_cells.md`. Raw: `*/compare.csv`, `*/summary.csv`, `*/run.log`.
+- Modbus (2026-11-29, HEAD `25d734f1`, deep idle blocked before and after): all 192 cells better. ops/s within -3.8% to +4.1% of v2.7.2 (median +0.4%, "same" everywhere); us/op -7% to -63% (median -34%); memory same except 1 cell better. The 1 ms server delay caps throughput, so this matrix shows CPU cost, not capacity. The 2026-11-24 run (14 WORSE) predates the Modbus fixes.
+- Logix scale (2026-11-29, HEAD `25d734f1`, deep idle blocked before and after): 158 WORSE (88 sync, 70 async), 26 better, 8 same; the 2026-11-24 run gave 154/28/10. 14 WORSE cells lose more than 5% ops/s, 3 more than 10%, mostly 1000-tag async on 8 connections. Worst: async write 1000x2, 8 connections, -15.0% ops/s, +51.2% us/op; async write 1000x1, 8 connections, -13.1%, +70.5%. Better cells: median -15.5% us/op. The 88 sync WORSE cells are not explained by the poll phase.
+- Logix release (2026-11-29 to 30, `--release-matrix=logix`, 3 rounds, 0.3 ms delay): 212 WORSE (121 sync), 34 better, 6 same. 27 cells lose more than 5% ops/s, 1 more than 10%. Worst: async read 250x1, 5 connections, -10.7% ops/s, +75.9% us/op; worst CPU +107%.
+- Fairness matrix (`--fairness-matrix`, 200 tags, 1 ms delay, 5 rounds, 2026-11-29 to 30; 252 cells = 84 per protocol): Modbus all 84 better (-32% us/op); Logix 70 of 84 WORSE, Micro800 70 of 84 WORSE. 6 cells lose more than 5% ops/s, none more than 10%; worst async read 200x1, 8 connections, -8.4%, +97.4% us/op. 0 errors on either side in all runs.
+- **CIP CPU per op, all three matrices:** +15 to +25% (median), ops/s within about 2%. It grows with connections: c +8% at 1 connection, +12% at 2, +26% at 3, +30% at 4, +35% at 5; d (Logix) -1% at 1 and +35 to +39% at 3 to 8. Async worse than sync (b +27/+11, c +36/+17, d +46/+10). Sync cells are WORSE too (b 88, c 121, d 38), so it is not the poll phase. Not yet profiled at the time of writing.
+- Fairness matrix, HEAD side, worst `tag_cv`: Logix 2.13%, Micro800 1.10%, Modbus 1.73% (v2.7.2 worst 10.6%); lowest `conn_window_min_max` 0.897, 0.897, 0.898. Counts per tag are in the hundreds to thousands, so the ±1 rule is judged by `test_fairness`, not here.
+- Not separated: the async poll-phase effect. No cell was rerun with `--poll-ms=0`.
+- Every WORSE cell, with medians and ranges: `WORSE_cells.md`. Medians per cell: `*/summary*.csv`.
 
 ## Fairness spot check, Modbus only
 
-84 configurations, 3 rounds, `fairness_modbus/` (2026-11-24, deep idle blocked before and after). HEAD vs v2.7.2: 50 better, 28 same, 6 WORSE.
+84 configurations, 3 rounds (2026-11-24, deep idle blocked before and after). HEAD vs v2.7.2: 50 better, 28 same, 6 WORSE.
 The WORSE cells are async 1000x4 and a few more; ops/s within about 2%, client us/op +22%, as in the scale matrix.
 
-| Measure | A (v2.7.2) | B (HEAD) | Proposed |
-|---|---|---|---|
-| `tag_cv` worst, 1 thread (%) | 3.47 | 3.71 | ≤ 1 |
-| `tag_cv` worst, several threads (%) | 3.20 | 3.71 | ≤ 1 |
-| `window_min_max` lowest | 0.800 | 0.800 | ≥ 0.80 |
-| `conn_window_min_max` lowest | 0.940 | 0.960 | none |
+| Measure | A (v2.7.2) | B (HEAD) |
+|---|---|---|
+| `tag_cv` worst, 1 thread (%) | 3.47 | 3.71 |
+| `tag_cv` worst, several threads (%) | 3.20 | 3.71 |
+| `window_min_max` lowest | 0.800 | 0.800 |
+| `conn_window_min_max` lowest | 0.940 | 0.960 |
 
-- Cells with `tag_cv` over 1%: 52 of 84 on A, 58 on B. The 1% gate does not fit this grid.
+- Cells with `tag_cv` over 1%: 52 of 84 on A, 58 on B, so a 1% CV gate does not fit this grid.
 - `window_min_max` is exactly 0.800 on both, at async read 1000x4, 1 connection: no margin. Probably quantisation at 4 threads; not verified.
 - Micro800 fairness not run.
 
-### Repeat of the spot check (`fairness_modbus2/`, 2026-11-24 to 25)
+### Repeat of the spot check (2026-11-24 to 25)
 
 Same 84 configurations and 3 rounds, run after the test gate changed (`perf_benchmark` does not use the gate). Deep idle blocked before and after.
 HEAD vs v2.7.2: 49 better, 29 same, 6 WORSE (run 1: 50, 28, 6); 4 of the 6 WORSE cells are the same in both runs (async 1000x4 and 1000x8).
@@ -77,24 +85,9 @@ HEAD vs v2.7.2: 49 better, 29 same, 6 WORSE (run 1: 50, 28, 6); 4 of the 6 WORSE
 
 - Only `conn_window_min_max` on HEAD moved by more than a few hundredths (0.960 to 0.914); report-only, cell not examined.
 
-### CIP (Logix) fairness spot check (`fairness_logix/`, 2026-11-25)
+### CIP (Logix) fairness at 200 tags (2026-11-26)
 
-84 configurations, 3 rounds, 10000 tags per cell, deep idle blocked before and after. HEAD vs v2.7.2: 26 better, 1 same, 57 WORSE.
-
-| WORSE on | Cells |
-|---|---|
-| peak RSS | 52 |
-| ops/s | 12 |
-| client us/op | 12 |
-
-- Worst throughput losses: async at 10000x1 on 16 connections (ops/s -43.6%, us/op +94%) and on 8 connections (about -23%, about +40%). Async poll-phase effect not separated.
-- Superseded by the 200-tag run below. Not a usable fairness result: with 10000 tags and a 1 ms server delay, 36 of 72 single-thread HEAD rows give under 5 ops per tag (minimum 0.47, median 55), so the ±1 op rule cannot be judged. `tag_std_dev` max is 0.50 on both versions; no errors.
-- Report-only values are not meaningful here: worst `tag_cv` 107% (B) and 112% (A); lowest `window_min_max` 0.750 (B) and 0.000 (A).
-- A CIP gate needs fewer tags per cell or longer runs, so each tag gets about 13 ops or more. The 200-tag `test_fairness` simulator test covers CIP under the new gate.
-
-### CIP (Logix) fairness at 200 tags (`fairness_logix200/`, 2026-11-26)
-
-Replaces the 10000-tag run above for fairness. 84 configurations, 3 rounds, `--fairness-tags=200`, build `f0ba6b58` (merged HEAD plus the uncommitted test edits), deep idle blocked before and after. A partial earlier attempt on `9cd4630f` was stopped for the merge and is kept in `fairness_logix200_partial_9cd4630f/`, not used.
+An earlier 10000-tag run is dropped: at 1 ms server delay most cells gave under 5 ops per tag, so the ±1 rule could not be judged. 84 configurations, 3 rounds, `--fairness-tags=200`, build `f0ba6b58` (merged HEAD plus the uncommitted test edits), deep idle blocked before and after.
 
 | Measure, 72 single-thread rows | A (v2.7.2) | B (HEAD) |
 |---|---|---|
@@ -121,17 +114,15 @@ Cross-thread ratios mostly measure the OS scheduler, so the gate uses one thread
 | Not a gate: `window_min_max` across threads (report only) | both versions are exactly 0.800 at async read 1000x4, 1 connection; likely scheduler quantisation, not verified |
 | Mixed-tag auto-read, per-tag counts within one thread | `test_auto_read` with one period uses the same rule; mixed periods differ by design and are not gated |
 
-Implemented in `stats_assess_fairness()` (`src/tests/utils/stats.c`): `test_fairness` and `test_auto_read` fail when a tag is more than 1 op from the median of its connection; CV and min/max are printed only. A strict max − min ≤ 1 failed healthy simulator runs (ControlLogix and Omron: 50, 51 and 52 reads per tag, because tags start at different points in the first period; and the test counted from each tag's creation, see 2026-11-29), so the rule is ±1 of the median, as TODO §3 words it. Simulator suite with the gate: 410 of 410 at the time; 442 of 442 on 2026-11-28. With several connections `test_fairness` gates each connection, not the total.
+Implemented in `stats_assess_fairness()` (`src/tests/utils/stats.c`): `test_fairness` and `test_auto_read` fail when a tag is more than 1 op from the median of its connection; CV and min/max are printed only. A strict max − min ≤ 1 failed healthy simulator runs (ControlLogix and Omron: 50, 51 and 52 reads per tag, because tags start at different points in the first period; and the test counted from each tag's creation, see 2026-11-29), so the rule is ±1 of the median. Simulator suite with the gate: 442 of 442 on 2026-11-28. With several connections `test_fairness` gates each connection, not the total.
 
-## Problems found, not fixed
+## Open problems
 
 | Where | Problem |
 |---|---|
-| `docs/TODO.md` §0 | `perf_benchmark` compile fails: `libplctag/lib/libplctag.h` not found. Needs `-I src`. Built with it. |
-| `docs/TODO.md` | Names `ephemeral_docs/release_2_7_3_plan.md`; that file is `docs/release_2_7_3_plan.md`. Says the simulator suite is 410/410. |
-| `run_tag_ramp.py` alloc step | Prints `# alloc_count did not load: a -static test binary, or a sanitizer build` (`alloc_cip/ramp.log:4526`) although `alloc_count exit: … allocs` totals print and `ldd test_many_tags` shows a dynamic libc. Every step returns 1. |
+| `run_tag_ramp.py` alloc step | Prints `# alloc_count did not load: a -static test binary, or a sanitizer build` although `alloc_count exit: … allocs` totals print and `ldd test_many_tags` shows a dynamic libc. Every step returns 1. |
+| (fixed 2026-11-30) `session_forward_close` on the L81 | At teardown the PLC answered the unconnected Forward Close with a connected-data packet (EIP 0x70 for 0x6f), a reply to a tag request still in flight: "Forward Close exchange failed PLCTAG_ERR_BAD_DATA", 24 per connection step. Fix: new exchange state `EX_DRAIN` in `exchange_step()` reads past 0x70 packets while an unconnected request waits. Rerun of #6 on the L81: no Forward Close warnings, 25.1k ops/s peak. No unit test: `ab_server` cannot send the stray packet. |
 | `CMakeLists.txt:72` | `USE_MEM_SANITIZERS` defaults to 1. Release binaries have no ASan symbols (checked with `nm`), but the default is easy to trip over. |
-| Host | `gh` is not installed, so item 18 could not be read. |
 
 ## Maximum sustainable load (`run_max_load.py`, HEAD vs v2.7.2)
 
@@ -153,24 +144,25 @@ Bisection stops within 10%, so one step is about 5-10%. CIP 250 and 1000 ms stop
 Result: no loss beyond search resolution. Modbus 1000 ms (900 vs 1000) sits at the server limit; first late
 was 950 vs 1100, one trial each, not repeated.
 
-### Zero server delay (client limit), HEAD `743ffca9` plus uncommitted fixes
+### Zero server delay (client limit)
 
 Same method, `--delay-ms=0`. One trial per cell, bisection stops within 10%. Modbus was rerun on the final
-code (2026-11-28); CIP is from the earlier run (the Modbus fixes do not touch CIP).
+code on 2026-11-29 (HEAD `25d734f1` plus doc edits, deep idle blocked before and after); CIP is from the
+earlier run on HEAD `743ffca9` plus uncommitted fixes (the Modbus fixes do not touch CIP).
 
 | protocol | period ms | v2.7.2 tags | HEAD tags | client CPU % (v2.7.2 / HEAD) |
 |---|---|---|---|---|
-| Modbus | 50 | 1900 | 1900 | 161 / 62 |
-| Modbus | 100 | 2800 | 3200 | 123 / 57 |
-| Modbus | 250 | 9600 | 9600 | 174 / 71 |
-| Modbus | 1000 | 28800 | 38400 | 171 / 80 |
+| Modbus | 50 | 2200 | 2200 | 174 / 73 |
+| Modbus | 100 | 4000 | 4400 | 171 / 73 |
+| Modbus | 250 | 9600 | 10400 | 176 / 75 |
+| Modbus | 1000 | 27200 | 35200 | 163 / 80 |
 | CIP | 50 | 14400 | 12000 | 218 / 182 |
 | CIP | 100 | 25600 | 27200 | 216 / 183 |
 | CIP | 250 | 60800 | 70400-89600 (3 repeats; first run 35200) | 216 / 180 |
 | CIP | 1000 | 96000 | 96000 | 185 / 175 |
 
-- Modbus: HEAD equal or better everywhere, about 2.5x less client CPU.
-- CIP 250 ms: the first run gave HEAD 35200. Three repeats on HEAD (`max_load0_after/cip250/`, start 25600) gave
+- Modbus: HEAD equal or better everywhere, about 2.3x less client CPU. v2.7.2's 250 and 1000 ms limits were set by timeouts (`rc -1`), the known v2.7.2 hang at high tag counts. HEAD at 1000 ms gave 38400 on 2026-11-28 and 35200 on 2026-11-29, so run-to-run spread is about 9% there.
+- CIP 250 ms: the first run gave HEAD 35200. Three repeats on HEAD (start 25600) gave
   89600, 89600 and 70400, so the low value did not reproduce and no regression is claimed. v2.7.2 was not repeated
   (one trial, 60800). Run-to-run spread is up to 21%.
 - CIP 50 ms: HEAD 12000 vs 14400 (-17%), one trial each, not repeated.
@@ -231,3 +223,24 @@ Local, Release, 200 tags, `auto_sync_read_ms=200`, 10 s, against the simulators 
 CI: runs `46232717564` (`6b9b9ba2`) and `46233197031` (`8d9112e1`, `fail-fast: false`) passed on every platform. That includes the macOS arm64 tests 280 and 391 and the macOS x86_64 TSan test 67, which failed on `8896938c`.
 
 Not done: Micro800 and a clustered start for CIP (the CIP scheduler likely has the same skip-a-period cliff, hidden by the stagger); the local runs are not deep-idle-blocked measurements; no Modbus unit test for the stagger.
+
+## CPU per op, CIP, profile (2026-11-30)
+
+Cell: Logix, async read, 200 tags, 8 connections (`--group-by=tag`), 1 ms server delay, 10 s, deep idle blocked before and after. `perf record` plus an `LD_PRELOAD` call counter, v2.7.2 (A) vs HEAD `25d734f1` plus the Forward Close drain (B).
+
+| Per op | A | B |
+|---|---|---|
+| us/op | 7.5 to 9.2 | 16.2 to 16.3 |
+| client CPU | 58 to 66% | 110% |
+| `send` | 0.08 | 0.99 |
+| `read` | 0.24 | 2.9 |
+| `poll` | 0 | 1.15 |
+| `recv` | 0 | 0.16 |
+| `clock_gettime` | 2.0 | 22.9 |
+| `pthread_mutex_lock` | 45 | 53 |
+
+- First reading, wrong: the `send` count looked like one packet per read. It is not. Logging `take_batch()` (temporary, removed) shows HEAD packs correctly: batches alternate 1 tag, then 24 (7291 of size 1 and 7279 of size 24 in 3 s), about 12.5 reads per packet, the same as v2.7.2. All requests allow packing, 3984 bytes of space, no stop on size or reply budget.
+- The extra `send`, `read` and `poll` calls are the wake channel. `session_add_request()` calls `socket_wake()` for every queued request. While an exchange is in flight the handler still polls the wake pipe, so each add ends the wait, drains the pipe (2 reads), clears `wake_pending`, runs a whole handler pass (mutex, purge, step, clock) and polls again. That is about one pass per tag read. `socket_wake()` already skips the write while a wake is unread, but the handler clears the flag every time.
+- Not yet fixed. Waking only on the empty to non-empty transition needs a second change, because the handler relies on those wakes to start the next batch after an exchange completes: it waits when its step makes no state change.
+- Sync read, 200 tags, 1 connection: 114 vs 101 us/op (+13%), same ops/s. B did 634 `clock_gettime` per op against 2: `tag_tickler_func` (`lib.c`) read the clock once per tag on every pass for the idle check, and every connection event wakes the tickler (about 2 passes per op), so each op cost 200 tags x 2 reads. Fix 2026-11-30: one `time_ms()` per pass. Calls per op 420 to 38 (sync), 23 to 7 (async). The matrix cell (`run_perf_compare.py`, 5 rounds) went from +8.5% WORSE to same: 96.5 vs 96.0 us/op. The async cell is unchanged (+73.5% us/op, -4.2% ops/s): packing is the cause there.
+- Still open: B does 2 sends, 2 recvs and about 4 `poll` calls per sync op against A's 1 send and 1 `select`, and the tickler scans every tag about twice per op because every connection event wakes it. CIP has no random start offset (Modbus only, `modbus.c`); `perf_benchmark` async does not use auto-read.

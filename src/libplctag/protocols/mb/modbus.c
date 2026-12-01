@@ -375,6 +375,10 @@ static void modbus_tag_destructor(void *tag_arg);
 static void modbus_plc_destructor(void *plc_arg);
 static THREAD_FUNC(modbus_plc_handler);
 static void wake_plc_thread(modbus_plc_p plc);
+
+/* the PLC whose handler runs on this thread: it needs no wake byte, it computes its next wait after every pass. */
+static THREAD_LOCAL modbus_plc_p handler_plc = NULL;
+
 static int32_t mb_clamp(int32_t tag_id, const char *name, int32_t value, int32_t min_value, int32_t max_value, int32_t *result);
 static int32_t mb_plc_set_inactivity_timeout_ms(modbus_plc_p plc, int32_t tag_id, int32_t value);
 static int32_t mb_plc_set_retry_max_delay_ms(modbus_plc_p plc, int32_t tag_id, int32_t value);
@@ -1053,9 +1057,6 @@ static int reset_plc(modbus_plc_p plc) {
 
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0, "Done.");
 
-    /* Wake the PLC handler thread to process the reset state immediately */
-    wake_plc_thread(plc);
-
     return PLCTAG_STATUS_OK;
 }
 
@@ -1101,6 +1102,8 @@ THREAD_FUNC(modbus_plc_handler) {
     }
 
     backoff_init(&retry_backoff, RETRY_WAIT_INITIAL_MS, atomic_get_int32(&plc->connection_retry_max_delay_ms));
+
+    handler_plc = plc;
 
     while(!atomic_get_bool(&plc->flags.terminate) && atomic_get_bool(&lib_active)) {
         int64_t wait_time_ms = MODBUS_IDLE_WAIT_TIMEOUT;
@@ -1465,6 +1468,9 @@ void wake_plc_thread(modbus_plc_p plc) {
     modbus_plc_p plc_ref = NULL;
 
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Starting.");
+
+    /* the handler waking itself: its wait time comes from active_tags after this pass, so skip the pipe write. */
+    if(plc && plc == handler_plc) { return; }
 
     if(plc) {
         /* Take a reference to the PLC to safely access it */

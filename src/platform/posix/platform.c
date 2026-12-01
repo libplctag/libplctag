@@ -1074,11 +1074,11 @@ int socket_wait_event(sock_p sock, int events, int timeout_ms) {
 
         /* was there a wake up? */
         if(pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
-            char buf[32];
+            char buf[128];
             int32_t bytes_read = 0;
 
-            /* empty the channel. */
-            do { bytes_read = (int32_t)read(sock->wake_read_fd, &buf[0], sizeof(buf)); } while(bytes_read > 0);
+            /* empty the channel: a read that does not fill the buffer has taken everything. */
+            do { bytes_read = (int32_t)read(sock->wake_read_fd, &buf[0], sizeof(buf)); } while(bytes_read == (int32_t)sizeof(buf));
 
             /* cleared after the drain, so a byte written from here on stays for the next poll. */
             atomic_set_bool(&sock->wake_pending, false);
@@ -1095,7 +1095,7 @@ int socket_wait_event(sock_p sock, int events, int timeout_ms) {
             if(bytes_read == 0) {
                 pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Wake channel closed (read returned 0)!");
                 result |= (events & SOCK_EVENT_DISCONNECT);
-            } else if(errno != EAGAIN && errno != EWOULDBLOCK) {
+            } else if(bytes_read < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
                 pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Wake channel read error %d!", errno);
                 result |= (events & SOCK_EVENT_DISCONNECT);
             }

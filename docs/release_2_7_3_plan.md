@@ -4,8 +4,8 @@ Planned 2026-11-10.  No code written.
 
 Sources:
 
-- `docs/architecture_review_2026_11.md` (the review): defect IDs (C, P, R, M, U) and the
-  target design in its sections 1 and 2.
+- The architecture review, 2026-11-10 (removed from the tree; git history): defect IDs
+  (C, P, R, M, U) and the target design in its sections 1 and 2.
 - `docs/release_2_7_3_must_do.md` (must-do): the release gate items, by number.
 
 ## Order and why
@@ -41,7 +41,6 @@ No library code changes.
 | 0.1 | Audit the 20 `mutex_create` / `mutex_destroy` sites: can any lock a legitimately NULL mutex? | **Done.** See "0.1 result" below.  **Q1 decided 2026-11-10: Option C, remove the wrapper.** |
 | 0.2 | Test for R1: read `@tags` twice on one handle, compare size, `elem_count` and bytes | **Done; R1 confirmed.** `src/tests/test_tag_listing_reread`, in the Logix matrix of `run_hardware_tests.py` (hardware only; `ab_server` has no tag listing).  Hardware run 2026-11-10: fails on all four Logix cells, `elem_count` 1 + N then 1 + 2N; size and bytes match.  No other hardware test failed. |
 | 0.3 | Shutdown test | **Done; fails today as intended.** `src/tests/test_shutdown_drain`, in the simulator suite (timing group).  See "0.3 result" below. |
-| 0.4 | Fix the stale must-do #16 entry: the treap is committed (c4753f13) | **Done.** |
 
 ### 0.1 result
 
@@ -125,7 +124,6 @@ Hardware: only the four R1 listing tests fail, as expected until 3.5.
 | 2.1 | U1 | **Done.** Two paths only: MSVC uses Interlocked calls for every operation, loads included; every other compiler uses C11 `<stdatomic.h>`.  Found on the way: MSVC builds (`/std:c11` without `/experimental:c11atomics`) took the fallback, whose bool compare-and-set returned "swapped" instead of the original value.  So `socket_wake()` skipped the first wake, and `debug.c` ran its one-time setup on the wrong branch. |
 | 2.2 | U5, U6 | **Done.** `mutex_t` is embedded by value (`pthread_mutex_t` / `CRITICAL_SECTION`, both recursive) with an `initialized` flag, so destroying a zeroed, never-initialized mutex is a no-op.  `mutex_lock()` returns nothing; `mutex_try_lock()` and `mutex_unlock()` keep an `int` for `plc_tag_lock()` / `plc_tag_unlock()` (unlock by a non-owner is an error, checked through `OwningThread` on Windows).  `critical_block` and `spin_block` use per-line names (`LINE_ID`).  Module locks (`mb_mutex`, the CIP list mutex) are initialized once and never destroyed: a late destructor still finds them, and `CRITICAL_SECTION_NO_DEBUG_INFO` keeps them free of allocations across an unload.  That replaces the planned static non-recursive locks: one lock type, all recursive. |
 | 2.3 | U3 | **Done.** Only `standard_tag.c` assigned the realloc result straight to `tag->data`, after changing `tag->size`.  Fixed.  The other callers already used a temporary. |
-| 2.4 | U4 | **Done, partly.** `str_dup()` moved out of `reuse_lock`.  Left, with `ponytail:` comments: `hashtable_put()` can grow the table under the spinlock, and `publish_tag()` probes long only when the table is nearly full.  Measure before moving either. |
 | 2.5 | — | **Done.** `mem_*` sizes are `int32_t`; `find_entry()` is `static`. |
 
 Exit: suites green, plus a Windows CI build.
@@ -253,13 +251,13 @@ Runs on the code from Phase 8.  Items are from the must-do list.
 
 | Item | Work | Who |
 | --- | --- | --- |
-| #6 | Connection-count ramp on the L81, 1 to 8 connections | Built 2026-11-18 (`run_connection_ramp.py`, in `run_hardware_tests.py`); not run on Linux 2026-11-24 |
-| #8 | Modbus tag ramp, 50 to 50000 tags | Built 2026-11-18 (`run_tag_ramp.py --protocol=modbus`); Linux 2026-11-24: fails at 50000 tags, 1 connection |
+| #6 | Connection-count ramp on the L81, 1 to 8 connections | Linux 2026-11-29: pass, 1 to 8 connections, 24.0k to 25.3k ops/s, 0 errors; Forward Close warnings at teardown, being fixed |
+| #8 | Modbus tag ramp, 50 to 50000 tags | Built 2026-11-18 (`run_tag_ramp.py --protocol=modbus`); Linux 2026-11-29: pass at 1 and 8 connections, no failures at 50000 tags |
 | #13 | Allocation counting by interposing, macOS and Linux | Built 2026-11-18 (`liballoc_count`, `run_tag_ramp.py --alloc-count`); macOS checked; Linux 2026-11-24: no counts |
 | #10 | v2.7.2 vs HEAD, no regressions | Linux 2026-11-24: WORSE cells (Modbus 14, Logix 368) |
 | #11 | Fairness gate thresholds, final on Linux | Linux 2026-11-24: gate agreed (single thread, every tag within 1 op of the median); in `stats.c`. 2026-11-29: Modbus start stagger and count-from-start fix; CI green at 1 |
-| #14, #15 | Linux fairness and Modbus scale matrices; final performance numbers | Linux 2026-11-24: Modbus and Logix scale, Logix release run; Modbus fairness spot check; CIP fairness at 200 tags; 2026-11-29 fairness rerun after the stagger (Modbus, ControlLogix, Omron) |
-| #18 | Backoff unit tests in Windows and ARM CI | User: mostly passing, a few timing failures (2026-11-24) |
+| #14, #15 | Linux fairness and Modbus scale matrices; final performance numbers | Linux 2026-11-29 to 30: Modbus scale 0 WORSE of 192; Logix scale 158 of 192 and release 212 of 252 WORSE (CIP CPU per op +15 to +25%, being profiled); fairness matrix 5 rounds (Modbus all better; Logix and Micro800 70 of 84 WORSE). Earlier: Modbus fairness spot check; CIP fairness at 200 tags; 2026-11-29 fairness rerun after the stagger (Modbus, ControlLogix, Omron) |
+| #18 | Backoff unit tests in Windows and ARM CI | Done: CI green on all platforms 2026-11-29 |
 
 Release when all of Phase 9 passes.
 

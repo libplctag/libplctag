@@ -716,7 +716,10 @@ THREAD_FUNC(tag_tickler_func) {
         int64_t timeout_wait_ms = TAG_TICKLER_TIMEOUT_MS;
 
         /* what is the maximum time we will wait until */
-        tag_tickler_wait_timeout_end = time_ms() + timeout_wait_ms;
+        /* one clock read per pass: the idle check below runs once per tag, thousands of times. */
+        int64_t pass_start_ms = time_ms();
+
+        tag_tickler_wait_timeout_end = pass_start_ms + timeout_wait_ms;
 
         critical_block(&inst->tag_lookup_mutex) {
             max_index = hashtable_capacity(inst->tags);
@@ -789,7 +792,7 @@ THREAD_FUNC(tag_tickler_func) {
                     tag_tickler_wait_timeout_end = tag->auto_sync_next_read;
                 }
 
-                idle_expired = tag_idle_expired_unsafe(tag, time_ms());
+                idle_expired = tag_idle_expired_unsafe(tag, pass_start_ms);
 
                 /* we are done with the tag API mutex now. */
                 mutex_unlock(&tag->api_mutex);

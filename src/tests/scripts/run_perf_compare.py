@@ -62,7 +62,7 @@ from pathlib import Path
 
 THRESHOLD = 0.05
 SERVER_BOUND_PCT = 90.0
-# B must beat or match A on all three client measures (docs/performance.md): (column, higher is
+# B must beat or match A on all three client measures (docs/perf/performance.md): (column, higher is
 # better, divisor for display).  peak_rss_kb is shown in MB.
 VERDICT_METRICS = (("ops_per_sec", True, 1), ("cpu_us_per_op", False, 1), ("peak_rss_kb", False, 1024))
 LOGIX_PORT = 45100
