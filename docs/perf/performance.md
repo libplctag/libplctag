@@ -457,6 +457,28 @@ Release results are in `docs/perf/<host>/2.7.3_release/SUMMARY.md`. Results take
 `docs/perf/<host>/` keeps only high-level data: `host_info.txt`, each run's verdict summary and
 its `--summary` CSVs. Raw CSVs (`--out`) and `perf_env.txt` files stay out of the repository.
 
+### Spot check, 2026-12-01
+
+v2.7.2 (A) against HEAD `8b3815d6` (B) on the Linux machine, deep idle blocked. Each version
+ran twice, A and B alternating; the figures are the means. Both benchmarks are built from HEAD
+source and linked to each library's shared build. The servers are HEAD's, with no server delay.
+One connection, 100 DINT tags, 10 s per run:
+
+- Idle: `--mode=auto --auto-ms=1000`.
+- Busy: `--mode=async --threads=4 --poll-ms=1`.
+
+| Case | v2.7.2 µs/op | HEAD µs/op | Change | v2.7.2 CPU | HEAD CPU | ops/s v2.7.2 → HEAD |
+|---|---|---|---|---|---|---|
+| Modbus busy | 43.8 | 19.1 | −56% | 148% | 79.5% | 33,700 → 41,540 (+23%) |
+| Modbus idle | 42.3 | 28.8 | −32% | 0.38% | 0.26% | same |
+| ControlLogix busy | 8.75 | 7.26 | −17% | 78.9% | 66.0% | 90,170 → 90,950 (+1%) |
+| ControlLogix idle | 66.1 | 64.7 | noise | 0.66% | 0.65% | same |
+
+Neither version had errors. Most of the ControlLogix gain came from `f7688774`, which reduces
+wake-pipe system calls. Against its parent, `25d734f1`, ControlLogix busy dropped from 8.11 to
+7.19 µs/op, and Modbus busy changed by about 1%, within noise. This spot check is not a release
+gate run. It has no server CPU and only two rounds.
+
 ## Known limits
 
 - Client and server share one machine. With enough connections, client plus server CPU passes the
