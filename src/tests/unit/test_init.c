@@ -46,9 +46,7 @@
  * the linker must pull that member from the archive and the real *_init comes
  * with it, colliding with the mock.
  *
- * tag_registry_init() is deliberately NOT mocked, so the registry that
- * initialize_modules() builds, then either discards or publishes, is the real
- * one.  The teardown functions are not mocked either; they resolve to the real
+ * The teardown functions are not mocked; they resolve to the real
  * implementations in the library.
  */
 

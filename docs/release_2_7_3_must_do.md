@@ -1,14 +1,13 @@
 # Must do for the 2.7.3 release
 
-Consolidated 2026-11-08 from `ephemeral_docs/deferred_fixes.md` (DF),
-`docs/scale_and_performance_plan.md` (SP), `docs/performance.md` (PF) and
-`ephemeral_docs/static_tag_table_plan.md` (ST). Items already fixed and tested are left out.
+Consolidated 2026-11-08. The Source column (DF, SP, PF, ST) names planning documents that are no
+longer in the tree (git history). Items already fixed and tested are left out.
 
 ## Machines
 
 | Machine | Use |
 |---|---|
-| MacBook Air M1 (`docs/perf/MacBook-Air-M1-16GB`) | **Functional checks only.** Is the test correct, does it finish, are the logs right. macOS cannot block deep idle and the machine has no fan, so its numbers are not release numbers. |
+| MacBook Air M1 | **Functional checks only.** Is the test correct, does it finish, are the logs right. macOS cannot block deep idle and the machine has no fan, so its numbers are not release numbers. |
 | Linux, Precision Tower 3420 (`docs/perf/Precision-Tower-3420-i5-6500-32GB`) | **All final measurements**, with deep idle blocked. |
 | ControlLogix chassis (L81 at 10.206.1.40, `path=1,4`) | Hardware tests through `run_hardware_tests.py`. |
 
@@ -18,24 +17,21 @@ Consolidated 2026-11-08 from `ephemeral_docs/deferred_fixes.md` (DF),
 |---|---|---|---|---|
 | 1 | MicroLogix `L19:0` test writes 4 values to a 1-element tag | DF | Write one value | Done |
 | 2 | `test_auto_read` passes with zero reads | DF | Fail when reads fall short of the expected count | Done |
-| 3 | `PLCTAG_MAX_TAGS` default | ST §7 | 262144 | Done in code; record only |
-| 4 | Pad slot table entries to 64 bytes | ST §7 | Keep unpadded; revisit if cache effects show in testing | Decided |
 | 5 | Idle CPU phase in `test_many_tags` | SP 1.1 | Add it, off by default (`--idle-s`) | Done |
-| 6 | Connection count ramp on the L81, 1-8 connections | SP 1.2 | Short hardware test | Built 2026-11-18; not run on Linux 2026-11-24 (optional) |
-| 7 | CIP tag ramp, 200 to 200000 tags, zero delay | SP 1.3/1.4 | `run_tag_ramp.py` + `test_many_tags --passes --read-s` | Linux 2026-11-24 run: 427 ms median at 200000, HEAD only; see SUMMARY.md |
-| 8 | Modbus tag ramp, 50 to 50000 tags | SP 2.3 | New ramp test, stop at 100% server CPU | Linux 2026-11-24: fails at 50000 tags, 1 connection (PENDING); stop rule not reached |
+| 6 | Connection count ramp on the L81, 1-8 connections | SP 1.2 | Short hardware test | Linux 2026-11-29: pass, 1 to 8 connections, 24.0k to 25.3k ops/s, 0 errors. Forward Close warnings at teardown (see SUMMARY.md) |
+| 7 | CIP tag ramp, 200 to 200000 tags, zero delay | SP 1.3/1.4 | `run_tag_ramp.py` + `test_many_tags --passes --read-s` | Linux 2026-11-29: pass, 426 ms median at 200000 tags, HEAD only; see SUMMARY.md |
+| 8 | Modbus tag ramp, 50 to 50000 tags | SP 2.3 | New ramp test, stop at 100% server CPU | Linux 2026-11-29: pass at 1 and 8 connections, no failures at 50000 tags, stop rule not reached (server peak 92.1% at 8 connections); see SUMMARY.md |
 | 9 | Machine-total and per-thread CPU monitoring | SP 3.4 | Added to `run_perf_compare.py`; macOS path untested | Done (Linux) |
-| 10 | v2.7.2 vs HEAD: no regressions | SP 3.5 | Keep the pairwise comparison; no 2.7.0/2.7.1 table | Linux 2026-11-24: WORSE cells, Modbus 14 of 192, Logix 368 of 444 (CPU per op); see SUMMARY.md |
-| 11 | Fairness gate thresholds | SP 3A | Functional on M1, final on Linux | Linux 2026-11-24: gate agreed: one thread, every tag within 1 op of the median per connection; in `stats.c` |
+| 10 | v2.7.2 vs HEAD: no regressions | SP 3.5 | Keep the pairwise comparison; no 2.7.0/2.7.1 table | Linux 2026-11-29: Modbus 0 WORSE of 192 (all better). Logix scale 158 of 192 WORSE (2026-11-29), Logix release 212 of 252; fairness matrix Logix 70 of 84, Micro800 70 of 84 (2026-11-29 to 30). CIP CPU per op +15 to +25%, grows with connections; open; see SUMMARY.md |
+| 11 | Fairness gate thresholds | SP 3A | Functional on M1, final on Linux | Linux 2026-11-24: gate agreed: one thread, every tag within 1 op of the median per connection; in `stats.c`. 2026-11-29: Modbus tags start at a random point in the period, and `test_fairness` counts from test start, so the gate holds at 1 on CI (all platforms green) |
 | 12 | Release regression gate | SP 4 | Covered by 5-11 | Follows from them |
 | 13 | Allocation counting by interposing | SP 5 | macOS and Linux | Linux 2026-11-24: no counts, runner reports alloc_count not loaded |
-| 14 | Re-run Linux fairness and Modbus scale matrices, deep idle blocked | PF | User runs | Linux 2026-11-24: Modbus scale and fairness spot check run; CIP fairness at 200 tags run |
-| 15 | Final performance numbers | PF | Linux machine | Linux 2026-11-24: Logix scale and release run; see SUMMARY.md |
-| 16 | Tag list insert and remove cost | PF | Array, list and treap trialled | Treap committed (c4753f13) |
+| 14 | Re-run Linux fairness and Modbus scale matrices, deep idle blocked | PF | User runs | Linux 2026-11-29 to 30: Modbus scale 0 WORSE of 192; fairness matrix (200 tags, 5 rounds): Modbus 84 of 84 better, Logix and Micro800 70 of 84 WORSE on CPU per op, tag cv under 2.2%. Linux 2026-11-24: Modbus fairness spot check run; CIP fairness at 200 tags run. 2026-11-29: ControlLogix and Omron fairness rerun against `ab_server`, Modbus fairness at 0 and 1.1 ms delay, all within 1 of the median |
+| 15 | Final performance numbers | PF | Linux machine | Linux 2026-11-29 to 30: Logix scale 158 of 192 WORSE, Logix release 212 of 252 WORSE; see SUMMARY.md |
 | 17 | Small first packet of an async cycle | PF | Deferred: only a tight poll loop shows it | Deferred 2026-11-08 |
-| 18 | Backoff unit tests on Windows and ARM in CI | DF | Not reviewed | User: mostly passing, a few timing failures; not verified here (2026-11-24) |
+| 18 | Backoff unit tests on Windows and ARM in CI | DF | Not reviewed | CI green on all platforms 2026-11-29 (runs 46232717564, 46233197031) |
 
-Deferred or closed are listed at the end.
+Items 3, 4 and 16 are not part of this release. Numbers are kept so other docs still match.
 
 ---
 
@@ -61,40 +57,6 @@ Deferred or closed are listed at the end.
   and fail if a tag's count is far below the expected count. Set the floor loose (for example half
   the expected count) so CI stalls do not trip it; the point is to catch a tag that stopped, not
   to measure the rate.
-
-## 3. `PLCTAG_MAX_TAGS` default
-
-- **Decision:** 262144. This is already the value in `src/libplctag/lib/tag_registry.c:63`.
-- Cost: 16 bytes per entry on 64-bit (12 on 32-bit), so 4 MB (3 MB) of BSS. BSS costs no pages
-  until touched on a system with virtual memory. On a target without it, all of it is real RAM;
-  such targets override the define.
-- The 2026-11-07 benchmarks in `docs/performance.md` ran with 65536 slots. The final Linux runs
-  (item 15) must use 262144 so the release numbers match the release code.
-
-## 4. Pad slot table entries to 64 bytes
-
-**Which entry:** `tag_entry_t` in `src/libplctag/lib/tag_registry.c`, the element of the static
-`tag_table[PLCTAG_MAX_TAGS]`:
-
-```c
-typedef struct {
-    lock_t lock;    /* guards tag_id and tag */
-    int32_t tag_id; /* == tag->tag_id while tag is set */
-    plc_tag_p tag;  /* holds the registry's reference; NULL when free */
-} tag_entry_t;
-```
-
-- Unpadded it is 16 bytes on 64-bit, so four entries share one 64-byte cache line.
-- Tag ids are handed out in order, and the slot is `tag_id % PLCTAG_MAX_TAGS`, so tags created
-  one after another sit in neighbouring entries. Two threads looking up neighbouring tags take
-  different spin locks on the same cache line, and the line moves between cores (false sharing).
-- Padding each entry to 64 bytes removes that, at 16 MB of BSS at 262144 entries instead of 4 MB.
-- Evidence so far: the unpadded table already cut `lookup_tag` from 41.6% to 6.4% of client CPU
-  (async read 1000 × 8) and was the same or better than the hashtable in all 384 cells.
-- **Decision (2026-11-08):** keep unpadded, as now. Revisit if cache effects show in testing,
-  for example `lookup_tag` cache misses as a hot spot with many threads on neighbouring tags.
-  One A/B run on Linux (8 threads, async, 1000 tags per thread, padded vs unpadded) would then
-  settle it.
 
 ## 5. Idle CPU phase in `test_many_tags`
 
@@ -167,34 +129,6 @@ typedef struct {
   seconds), logs every pass, then fastest/median/slowest pass, rates, client CPU%, and peak RSS
   before create, after create (bytes per tag) and after reads. The runner samples `ab_server`
   CPU, busiest thread and RSS, and the machine total, over the read passes, and ends with a table.
-- **First run 2026-11-08** (Linux, Release HEAD + this work, 1 connection, 1 thread, no
-  delay, at least 10 passes and 3 s per step):
-
-  | Tags | Median pass | Median tags/s | Client CPU | Server CPU | Client B/tag | Create |
-  |---|---|---|---|---|---|---|
-  | 200 | 1.2 ms | 167k | 22% | 7% | (page noise) | 2 ms |
-  | 2000 | 2.3 ms | 874k | 79% | 24% | 1100 | 15 ms |
-  | 20000 | 20.5 ms | 977k | 121% | 25% | 1003 | 147 ms |
-  | 200000 | 1870 ms | 107k | 103% | 3% | 997 | 1500 ms |
-
-  20000 to 200000 tags is 10 times the tags and 91 times the pass time, with the client CPU
-  bound and the server idle: something in the client is O(N) per tag.
-- **Profiled 2026-11-08:** not the search (`vector_find_index` under 0.5%). 27% `memmove` (sorted
-  vector insert and remove) and 32% two walks per packet, `tag_driver_tickle_due_unsafe` and
-  `tag_driver_expire_due_unsafe`. Both walked the whole due prefix, which after 200000 async
-  `plc_tag_read` calls is 200000 queued, not yet sent, requests, looking for non-request
-  entries. One packet takes about 165.
-- **Fixed 2026-11-08:** the tickle walk stops after 512 queued requests (no packet holds more;
-  a due tag behind them would queue behind them anyway), and the expire walk is skipped in
-  `SESSION_IDLE`, where the tickle walk already takes due DESTROY tags.
-
-  | Tags | Median pass before | After | Median tags/s after |
-  |---|---|---|---|
-  | 20000 | 20.5 ms | 16.8 ms | 1.19 M |
-  | 200000 | 1870 ms | 457 ms | 438 k |
-
-  `memmove` is now 44% of client CPU at 200000 tags and is what is left of the O(N) per tag
-  (item 16).
 
 ## 8. Modbus tag ramp, 50 to 50000 tags
 
@@ -212,10 +146,6 @@ typedef struct {
   [--groups=8]`.  `test_many_tags --registers` names tag i `hr<i>`, one 16-bit register.  The
   server gets `--holding-registers` = the largest step.  The ramp stops when the server's CPU over
   a step's read passes reaches `--server-limit-pct` (default 95) of one core.
-- **Functional check 2026-11-18** (M1, Release, 1 connection): 50 to 50000 all pass.  At 50000,
-  median pass 2398 ms (20850 tags/s), client 126% of a core, server 20%: client bound at one
-  connection, the stop rule did not trigger.
-
 ## 9. Machine-total and per-thread CPU monitoring
 
 - **Today:** `run_perf_compare.py` samples client and server CPU with `ps -o time=` and RSS with
@@ -241,14 +171,15 @@ typedef struct {
 - **Decision:** the release criterion is no regression from v2.7.2 to HEAD. The table of every
   release from 2.7.0 (SP 3.5) is dropped.
 - "Better" needs higher ops/s, and lower or equal CPU per op and memory (see
-  `docs/performance.md`, Metrics). A cell is worse on throughput if B is more than 5% lower and
+  `docs/perf/performance.md`, Metrics). A cell is worse on throughput if B is more than 5% lower and
   the ranges do not overlap.
 - Async throughput depends on the phase between the 1 ms poll sleep and the server delay, ±20%
   either way. An async loss that comes with lower CPU and a longer p95 is that effect until a
   `--poll-ms=0` run says otherwise.
-- **State:** on Linux with deep idle blocked, the ControlLogix scale matrix shows no loss that is
-  not the poll effect (2026-11-07). The fairness and Modbus matrices still need that run
-  (item 14).
+- **State:** 2026-11-29, deep idle blocked: Modbus 0 WORSE of 192. ControlLogix scale 158 of 192
+  WORSE, 88 of them sync, so not the poll effect (2026-11-07 conclusion no longer holds). Release
+  matrix 212 of 252; fairness matrix Logix and Micro800 70 of 84 each. CPU per op +15 to +25%,
+  growing with connections; ops/s within about 2%. Profile 2026-11-30 (SUMMARY.md): CIP async packs as well as v2.7.2 (about 12 reads per packet); the cost is one handler pass per queued request, from `socket_wake()` in `session_add_request()`. Sync: extra send/recv/poll and clock_gettime per op, cause not found. Open.
 
 ## 11. Fairness gate thresholds
 
@@ -264,7 +195,7 @@ typedef struct {
   1. Functional check on the M1: the matrix runs, the columns fill, the summary prints a
      verdict.
   2. Final on Linux with deep idle blocked: 5 HEAD runs, then write the thresholds for tag CV and
-     thread min/max into `docs/performance.md`.
+     thread min/max into `docs/perf/performance.md`.
 - Not in CI: CI hardware is overcommitted and stalls.
 
 ## 12. Release regression gate
@@ -312,128 +243,8 @@ gives throughput, CPU per op and memory, item 11 gives fairness. Nothing extra t
 
 ## 15. Final performance numbers
 
-- From the Linux machine, with the release code (262144 slots, item 3).
+- From the Linux machine, with the release code.
 - The M1 is not a reliable platform for large-scale performance; it is for functional checks.
-
-## 16. Tag list insert and remove cost
-
-- **Background (PF):** the tag list on each connection is a vector, and `vector_find_index` is a
-  linear search. At auto-sync with 10000 tags it is what is left of the per-exchange cost
-  (248 µs per exchange in a scratchpad benchmark against 9 µs for a red-black tree). Polling
-  is cheaper with the vector (6 against 16 µs).
-- **Decision:** before changing the structure, measure how long it takes to insert a tag into
-  the list, remove it, and delete it, at the tag counts of the ramps (items 7, 8).
-- The M1 can show where time goes (profiles, call counts). The Linux machine gives the numbers.
-- The red-black tree stays optional and depends on this measurement.
-
-### Result (2026-11-09): sorted doubly linked list
-
-The vector became a sorted doubly linked list through the tags (`tag_list_t`: head, tail,
-`due_tail`). Remove is O(1). An insert at or after the tail appends, and a due insert goes
-after `due_tail`, the last due tag inserted. Only a future time before the tail walks.
-
-Ramp (item 7), Linux, deep idle blocked, median of 10+ passes, two runs each:
-
-| Tags | Array ms | List ms | Change |
-|---|---|---|---|
-| 200 | 1.20 | 1.20 | same |
-| 2000 | 2.27 | 2.25 | same |
-| 20000 | 16.8 | 13.8 | -18% |
-| 200000 | 465 / 524 | 137 | -71% |
-
-- The list scales linearly: 20000 to 200000 tags is 10× the time.
-- 200000 tags: 1.46 M tags/s against 0.43 M. The client uses 133% CPU against 112%.
-- Memory: 16 more bytes per tag (two pointers).
-
-### Mixed auto-sync periods (2026-11-09): the list is worse than the array
-
-`test_auto_read --periods=50,100,250,500,1000,2000,5000`, tags spread evenly, 10 s, Linux,
-deep idle blocked. Each re-arm lands in the middle of the list, so the insert walks.
-
-| Tags | Array CPU | List CPU | Array result | List result |
-|---|---|---|---|---|
-| 7000 | 11% | 99.5% | pass | 50 ms tags read 49 of 200 |
-| 35000 | 98% | 99.9% | 50 ms tags read 69 of 200 | almost no reads |
-| 70000 | 99% | 100% | about 10 reads per tag | creates time out |
-
-- Profile at 7000 tags: 94% in `tag_schedule_insert` (the walk in `find_prev`).
-- The array saturates too, at 35000 tags: its middle insert is a memmove.
-- Status: needs an index for middle inserts before the list can replace the array.
-
-### Treap trial (2026-11-09)
-
-A treap on op_time with a random 64-bit heap priority (splitmix64), linked through the tags:
-left, right, parent and priority, 32 bytes per tag. Equal times keep insertion order (an
-equal key goes right). Same runs as above, two of each, Linux, deep idle blocked.
-
-Ramp, median pass:
-
-| Tags | Array ms | List ms | Treap ms |
-|---|---|---|---|
-| 200 | 1.20 | 1.20 | 1.20 |
-| 2000 | 2.27 | 2.25 | 2.30 |
-| 20000 | 16.8 | 13.7 | 14.7 |
-| 200000 | 459 | 137 | 152 |
-
-Mixed periods, client CPU and 50 ms tag reads of 200:
-
-| Tags | Array | List | Treap |
-|---|---|---|---|
-| 7000 | 11%, 200 | 99%, 63 | 6%, 200 |
-| 35000 | 98%, 69 | 100%, 0 | 26%, 200 |
-| 70000 | 99%, 10 | 100%, 0 | 52%, 199 |
-
-- The treap passes every mixed run, and its CPU grows linearly with the read rate.
-- On the ramp it is 11% slower than the list and 3× faster than the array.
-- Memory: 32 more bytes per tag than the array (1029 against 997).
-
-### Every tag on the treap (2026-11-09)
-
-New op state `TAG_OP_SYNC_WAIT`. A tag with no op is re-armed instead of taken off: SYNC_WAIT
-at its next auto-sync time, DESTROY at its idle destroy time, otherwise IDLE an hour out. Only
-destroy takes a tag off. The
-handler notifies only tags with events. One run, deep idle blocked:
-
-| Test | Treap before | Every tag on treap |
-|---|---|---|
-| Ramp 2000, median ms | 2.30 | 1.54 |
-| Ramp 20000, median ms | 14.7 | 18.0 |
-| Ramp 200000, median ms | 152 | 185 |
-| Mixed 7000, CPU | 6% | 6% |
-| Mixed 35000, CPU | 26% | 24% |
-| Mixed 70000, CPU | 52% | 49% |
-
-- The ramp cost is the re-arm: a finished read goes back in an hour out instead of coming off.
-- Then `TAG_OP_READ_RESPONSE` and `TAG_OP_WRITE_RESPONSE`: a packed tag stays on the treap in
-  place. Same runs: ramp 200000 184 ms, 20000 18.0 ms; mixed 70000 49% CPU, all reads on time.
-
-### Mixed periods at 200000 tags (2026-11-09)
-
-| Periods, ms | Asked reads/s | Client CPU | Result |
-|---|---|---|---|
-| 50 to 5000 (7 groups), 10 s | 1.08 M | 85% | saturated: 50 ms tags 87 of 200, 100 ms 76 of 100, the rest on time |
-| 250 to 10000 (6 groups), 30 s | 0.26 M | 35% | all on time, worst gap 3 ms late |
-
-- Saturated, the client delivered about 0.69 M reads/s, against 1.1 M on the ramp: each
-  auto-sync read also costs a tickle and a re-arm.
-- Overload falls on the shortest periods only; longer periods keep their schedule.
-
-### Reply matching without slots (2026-11-09)
-
-The tickle stops after one packet of queued requests (200), the notify list drains by index, and
-`tickle_tag()` takes the caller's time. Then the exchange slots went: a packed CIP tag keeps its
-request's index (`reply_index`) and stays in RESPONSE at the front of the list, so the reply walk
-reads each tag's sub-reply directly. Modbus keeps a count of requests in flight and matches a
-reply to the due RESPONSE tag with its transaction id. Two runs each, deep idle blocked:
-
-| Test | Before these changes | After |
-|---|---|---|
-| Ramp 200000, median ms | 182 | 186 |
-| Mixed 70000, client CPU | 49% | 44% |
-| Mixed 200000, 50 to 5000 ms, CPU | 85% | 82% |
-| … 50 ms tags, reads of 200 | 87 | 103 (passes) |
-| … delivered reads/s | 0.69 M | 0.80 M |
-| Mixed 200000, 250 to 10000 ms, CPU | 35% | 31% |
 
 ## 17. Small first packet of an async cycle
 
@@ -486,15 +297,3 @@ jobs (1089-1093). Whether those jobs pass has not been seen yet. Check the next 
 | Several network modules to one CPU | SP 3D | Covered by the hardware tests |
 | M1 ControlLogix async 5-15% loss, timing runs | PF | Answered by the Linux runs with deep idle blocked |
 | Re-check M1 losses with `--poll-ms=0` | PF | Dropped; the M1 is functional only |
-| Modbus lost reply fills the in-flight table | 2026-11-09 | Deferred; see below |
-
-### Modbus lost reply fills the in-flight table (deferred 2026-11-09)
-
-Each Modbus request on the wire holds an entry in `plc->in_flight` (16 at most) until its reply
-comes or its tag is aborted. A reply that never comes keeps the entry. Today only an abort frees
-it: a `plc_tag_read`/`plc_tag_write` timeout aborts its op, but an auto-sync op has no timeout.
-Enough lost replies fill the table and the PLC sends nothing more; a filled entry also keeps the
-inactivity disconnect from firing (`modbus.c`, "continuing to wait"). The same held with the old
-slots. A lost reply means the device or network is at fault. Options when it is taken up: a send
-time per entry and a reply deadline, or a reconnect once the oldest request is older than the
-inactivity timeout.

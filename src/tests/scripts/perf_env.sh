@@ -40,7 +40,7 @@ thermal_ok() {
 }
 
 # Deep idle states add 50-200 us to every wake.  That favors a client that spins over one
-# that blocks, so Linux runs need them blocked (docs/performance.md, "Deep idle states").
+# that blocks, so Linux runs need them blocked (docs/perf/performance.md, "Machine").
 IDLE_HOLD_CMD="sudo sh -c 'exec 3>/dev/cpu_dma_latency; printf \"\\0\\0\\0\\0\" >&3; exec sleep 86400' &"
 
 deep_idle_entries() {

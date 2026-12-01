@@ -242,18 +242,6 @@ target_link_libraries(test_special_json PRIVATE plctag_static ${EXTRA_LINKER_LIB
 
 # target_link_libraries(test_tag_schedule PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
 
-# test_tag_registry: the tag registry (id lookup, reuse map, id assignment).
-# add_executable(test_tag_registry test_tag_registry.c)
-
-# target_include_directories(test_tag_registry PRIVATE
-#     ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag
-#     ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag/modules
-#     ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
-#     ${PLATFORM_SHIM_PATH}
-# )
-
-# target_link_libraries(test_tag_registry PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
-
 # test_debug_limit: the per call site log limit in pdebug().  Pure computation.
 add_executable(test_debug_limit test_debug_limit.c)
 
@@ -422,12 +410,11 @@ add_test(NAME unit_test_byte_buffer COMMAND test_byte_buffer)
 add_test(NAME unit_test_udt_size COMMAND test_udt_size)
 add_test(NAME unit_test_special_json COMMAND test_special_json)
 # add_test(NAME unit_test_tag_schedule COMMAND test_tag_schedule)
-# add_test(NAME unit_test_tag_registry COMMAND test_tag_registry)
 add_test(NAME unit_test_debug_limit COMMAND test_debug_limit)
 
 # Create a convenient `make unit_tests` target
 add_custom_target(unit_tests
-# DISABLED until rolled-back code returns: DEPENDS test_init test_platform_str test_tag_name_bounds test_backoff test_byte_slice test_byte_buffer test_udt_size test_tag_schedule test_tag_registry test_debug_limit test_cip_status ${EXTRA_UNIT_TESTS}
+# DISABLED until rolled-back code returns: DEPENDS test_init test_platform_str test_tag_name_bounds test_backoff test_byte_slice test_byte_buffer test_udt_size test_tag_schedule test_debug_limit test_cip_status ${EXTRA_UNIT_TESTS}
     DEPENDS test_platform_str test_fo_classify test_tag_name_bounds test_backoff test_byte_slice test_byte_buffer test_debug_limit test_bounded_copy test_conn_path_fc test_cip_build_leak test_cip_special_build_leak test_udt_size test_lib_safety test_modbus_safety ${EXTRA_UNIT_TESTS}
     COMMAND ${CMAKE_CTEST_COMMAND} -R "unit_test" --output-on-failure
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}

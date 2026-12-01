@@ -1,6 +1,0 @@
-perf_benchmark: mode=auto op=read groups=1 threads=1 tags=38400 duration=10s tag=protocol=modbus-tcp&gateway=127.0.0.1:50210&path=1&name=hr10
-Creating 38400 tags...
-2026-11-28 09:19:12.960165 thread(1) tag(0) [MODBUS] WARN reset_plc:974 Starting reset_plc() - connection will be closed.
-2026-11-28 09:19:12.960240 thread(1) tag(0) [MODBUS] WARN reset_plc:986 MUTEX: Acquire. Resetting PLC.
-2026-11-28 09:19:12.960248 thread(1) tag(0) [MODBUS] WARN reset_plc:1038 MUTEX: Release. PLC reset.
-All 38400 tags created in 364492 ms.

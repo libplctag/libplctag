@@ -108,7 +108,8 @@ static uint8_t cip_router_path[] = {0x20, 0x02, 0x24, 0x01};
  * waits: the handler waits on the socket between passes, for the events exchange_wait_events()
  * names, until the deadline.
  */
-typedef enum { EX_IDLE = 0, EX_SEND, EX_READ } ex_state_t;
+/* EX_DRAIN: reading past connected replies (0x70) that were in flight when an unconnected request went out. */
+typedef enum { EX_IDLE = 0, EX_SEND, EX_READ, EX_DRAIN } ex_state_t;
 
 typedef enum { EX_PENDING, EX_DONE, EX_FAILED } ex_result_t;
 
@@ -1202,7 +1203,11 @@ int session_add_request(cip_conn_p session, ab_request_p req) {
         return PLCTAG_ERR_NULL_PTR;
     }
 
+    bool was_empty = false;
+
     critical_block(&session->session_mutex) {
+        was_empty = (vector_length(session->requests) == 0);
+
         /* without the fragmented services an unbudgeted reply could overflow the packed reply. */
         {
             const cip_plc_type_t *plc = ab_plc_type_get(session->plc_type);
@@ -1215,8 +1220,12 @@ int session_add_request(cip_conn_p session, ab_request_p req) {
         vector_set(session->requests, vector_length(session->requests), req);
     }
 
-    /* wake up the session thread because we added something to process. */
-    socket_wake(session->sock);
+    /*
+     * Wake the session thread only for the first request of an empty queue.  A queue that already
+     * holds requests has been woken for, or the handler is in an exchange and comes back for
+     * the rest (more_queued, set at the end of the SESSION_IDLE step).  One wake per request cost a whole handler pass each.
+     */
+    if(was_empty) { socket_wake(session->sock); }
 
     pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_INFO, req->tag_id, "Done.");
 
@@ -1256,6 +1265,7 @@ typedef struct session_sm_s {
     backoff_t retry_backoff;
     bool auto_disconnect;
     bool peer_closed;  /* the PLC closed the socket while nothing was in flight */
+    bool more_queued;  /* requests are waiting: run another pass without waiting */
     exchange_t ex; /* the exchange in flight, if any */
     fo_neg_t fo;   /* the Forward Open negotiation */
     req_batch_t batch; /* the requests in flight */
@@ -1753,9 +1763,9 @@ static phase_t idle_phase(cip_conn_p session, session_sm_t *sm) {
         return PHASE_DONE;
     }
 
-    /* more queued: come straight back. */
+    /* more queued: come straight back, without waiting and without a wake byte. */
     critical_block(&session->session_mutex) { num_reqs = vector_length(session->requests); }
-    if(num_reqs > 0) { socket_wake(session->sock); }
+    sm->more_queued = (num_reqs > 0);
 
     return PHASE_PENDING;
 }
@@ -1981,6 +1991,11 @@ THREAD_FUNC(session_handler) {
 
             /* a new state runs at once. */
             if(sm.state != prev_state || session->step != prev_step) { continue; }
+        }
+
+        if(sm.more_queued) {
+            sm.more_queued = false;
+            continue;
         }
 
         {
@@ -3043,8 +3058,20 @@ ex_result_t exchange_step(cip_conn_p session, exchange_t *ex) {
     }
 
     /* a reply may well be in already; try for it at once. */
-    if(rc == PLCTAG_STATUS_OK && ex->state == EX_READ) {
+    if(rc == PLCTAG_STATUS_OK && (ex->state == EX_READ || ex->state == EX_DRAIN)) {
         rc = recv_some(session, 0);
+
+        /*
+         * A connected reply (0x70) can never answer an unconnected request (0x6f).  It is a reply
+         * to a tag request that was in flight when we began to close, so drain it and read on.
+         */
+        while(rc == PLCTAG_STATUS_OK && session->req_encap_command == AB_EIP_UNCONNECTED_SEND &&
+              le2h16(((eip_encap *)(session->data))->encap_command) == AB_EIP_CONNECTED_SEND) {
+            pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_DETAIL, 0, "Discarding a connected reply while waiting for an unconnected one.");
+            ex->state = EX_DRAIN;
+            recv_begin(session);
+            rc = recv_some(session, 0);
+        }
 
         if(rc == PLCTAG_STATUS_OK) {
             ex->state = EX_IDLE;
@@ -3086,7 +3113,8 @@ ex_result_t exchange_step(cip_conn_p session, exchange_t *ex) {
 int exchange_wait_events(const exchange_t *ex) {
     switch(ex->state) {
         case EX_SEND: return SOCK_EVENT_CAN_WRITE;
-        case EX_READ: return SOCK_EVENT_CAN_READ;
+        case EX_READ:
+        case EX_DRAIN: return SOCK_EVENT_CAN_READ;
         default: return SOCK_EVENT_NONE;
     }
 }
