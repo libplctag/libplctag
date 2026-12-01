@@ -36,9 +36,9 @@
  * Known issue 12: a request builder that fails after it got its request must free it.  Each
  * builder error path runs once here; the request's destructor counts the frees.  The builders'
  * file is compiled in with the three session calls they make replaced, so no session is needed.
- * eip_cip.c and eip_cip_special.c cannot share a translation unit, so this file builds twice:
+ * eip_cip.c and the special tag files cannot share a translation unit, so this file builds twice:
  * test_cip_build_leak for eip_cip.c, and test_cip_special_build_leak, with SPECIAL_BUILDERS
- * defined, for eip_cip_special.c.
+ * defined, for special_tags.c and special_udt.c.
  */
 
 #include "mini_mock.h"
@@ -87,7 +87,8 @@ static int test_available_payload(cip_conn_p session) {
 #define session_get_available_cip_payload_space(session) test_available_payload(session)
 
 #if defined(SPECIAL_BUILDERS)
-#    include "../../libplctag/protocols/ab/eip_cip_special.c"
+#    include "../../libplctag/protocols/ab/special_tags.c"
+#    include "../../libplctag/protocols/ab/special_udt.c"
 #else
 #    include "../../libplctag/protocols/ab/eip_cip.c"
 #endif

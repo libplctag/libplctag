@@ -33,7 +33,7 @@
 
 /*
  * Rockwell tag and UDT listing.  The layouts are what the library's @tags and @udt/N tags parse
- * (eip_cip_special.c) and what list_tags_logix decodes.
+ * (special_tags.c and special_udt.c) and what list_tags_logix decodes.
  */
 
 #include "logix.h"

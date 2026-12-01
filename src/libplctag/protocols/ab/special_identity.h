@@ -1,3 +1,5 @@
+#pragma once
+
 /***************************************************************************
  *   Copyright (C) 2026 by Kyle Hayes                                      *
  *   Author Kyle Hayes  kyle.hayes@gmail.com                               *
@@ -31,17 +33,6 @@
  *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
  ***************************************************************************/
 
-#pragma once
+#include <libplctag/protocols/ab/tag.h>
 
-#include <libplctag/lib/tag.h>
-#include <libplctag/protocols/ab/ab_common.h>
-
-extern struct tag_vtable_t eip_cip_raw_tag_vtable;
-extern tag_byte_order_t listing_tag_logix_byte_order;
-
-/* tag creation helpers */
-// extern int setup_special_cip_tag(ab_tag_p tag, const char *name);
-extern int setup_raw_tag(ab_tag_p tag);
-extern int setup_tag_listing_tag(ab_tag_p tag, const char *name);
-extern int setup_udt_tag(ab_tag_p tag, const char *name);
 extern int setup_identity_tag(ab_tag_p tag);

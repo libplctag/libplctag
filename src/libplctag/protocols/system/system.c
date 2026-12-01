@@ -172,6 +172,11 @@ plc_tag_p system_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_
         tag->status = PLCTAG_ERR_BAD_PARAM;
     }
 
+    if(attr_get_str(attribs, "data_format", NULL)) {
+        pdebug(DEBUG_MODULE_SYSTEM, DEBUG_WARN, 0, "data_format is only supported on AB/Omron @tags and @udt/N tags!");
+        tag->status = PLCTAG_ERR_UNSUPPORTED;
+    }
+
     pdebug(DEBUG_MODULE_SYSTEM, DEBUG_INFO, tag->tag_id, "Done");
 
     /* nothing to read from a PLC, so the create ends here. */

@@ -16,6 +16,7 @@
 - `plc` is optional for CIP devices: without it the library reads the Identity object and picks the PLC type from the product name.
 - `@identity` tag works on all CIP PLC types.
 - `@tags` and `@udt/N` listing on Omron NJ/NX.
+- `data_format=json` on `@tags` and `@udt/N` tags (ControlLogix, CompactLogix, Micro800 and Omron NJ/NX) returns the tag listing or UDT definition as JSON, in one schema for all of them.  `raw`, the default, is the layout the tags have always had.  Every other tag refuses `data_format`.
 - `plc_tag_create_from_tag()` copies the source tag's data encoding (`str_*`, byte orders, `write_pad_alignment_bytes`); the new tag's string can override any of it.
 - `write_pad_alignment_bytes` replaces `str_pad_to_multiple_bytes_EXPERIMENTAL`. It pads any write that fits in one request, not just strings.
 
@@ -27,6 +28,10 @@
 - `use_connected_msg` is part of shared connection matching when `plc` is given: connected and unconnected tags no longer share a connection.
 - `plc=lgx-pccc` tags share a connection only with other `lgx-pccc` tags.  Before, a tag without `plc` at the same address could join an `lgx-pccc` connection and become a PCCC tag, or an `lgx-pccc` tag could join a connection that Identify then made a ControlLogix one; which happened depended on which tag was created first.
 - `allow_packing` works on unconnected sessions.
+- EIP session setup uses `connection_inactivity_timeout_ms` instead of a fixed 32 s.
+- `plc_tag_set_size()` returns `PLCTAG_ERR_BUSY` while a read or write is in flight.
+- PCCC L-file bit tags such as `L10:0/23` can be read; a write fails with `PLCTAG_ERR_UNSUPPORTED` because these files are only written as whole words.
+- The callback and threading rules are documented: see "Callbacks" and "Controlling Multi-threaded Access to a Tag" on the API wiki page.
 - Forward Open negotiates its size: it accepts a size the PLC offers and steps down on refusal or "out of connections".
 - A permanent Forward Open failure fails the tags waiting on that connection instead of retrying forever.
 - Reconnects use one backoff with jitter for CIP and Modbus.
@@ -67,7 +72,11 @@
 - Race when `plc_tag_shutdown()` runs while a tag is being created.
 - Race between a callback and tag destruction when create fails.
 - Use-after-free and event handling for callbacks called from within callbacks.
-- Modbus: dropped events, request/response payload mismatch, idle tag leak, double free of a request slot.
+- A `READ_STARTED` or `WRITE_STARTED` callback that aborted or destroyed the tag could leave the operation queued; it now ends with `PLCTAG_ERR_ABORT`.
+- A read or write with a timeout could abort the next operation, started by its own completion callback, or return `PLCTAG_ERR_TIMEOUT` for an operation that had completed.
+- Unconnected messages used different timeouts from connected ones.
+- `plc_tag_set_size()` during a read or write could make a fragmented write build a request with a negative length.
+- Modbus: dropped events, request/response payload mismatch, idle tag leak, double free of a request slot, a write reply for another request completed the write with status `PENDING`.
 - Windows: closed sockets were not detected the same way as on POSIX.
 - Reply data is read before a closed socket is handled.
 - musl builds link `libatomic` when needed.

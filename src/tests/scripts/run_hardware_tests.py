@@ -181,7 +181,7 @@ REQUIRED_EXECUTABLES = [
     "test_write_before_read", "thread_stress", "test_bit_write", "test_callback_destroy", "test_request_churn",
     "test_cip_ops", "test_timeout_next", "test_parallel_write", "test_auto_destroy", "test_find_or_create_tag",
     "test_tag_listing_reread", "test_create_fail_callback", "perf_benchmark", "test_reconnect_cycles",
-    "test_conn_stats",
+    "test_conn_stats", "test_data_format",
 ]
 
 
@@ -716,6 +716,12 @@ def build_logix_matrix() -> list[Test]:
         # Review defect R1: a second @tags read on the same handle must describe the same listing.
         tests.append(test(f"{target.label}: tag listing read twice on one handle",
                           [exe("test_tag_listing_reread"), f"--tag={base}&name=@tags"]))
+        # data_format=json: two reads agree, the JSON has no zero byte, one entry per elem_count.
+        tests.append(test(f"{target.label}: tag listing as JSON",
+                          [exe("test_data_format"), f"--tag={base}&name=@tags&data_format=json"]))
+        tests.append(test(f"{target.label}: tag listing as JSON, PLC type from Identity",
+                          [exe("test_data_format"),
+                           f"--tag=protocol=ab-eip&gateway={gw}&path={path}&name=@tags&data_format=json"]))
         # Raw CIP is what exercises the library's own EIP and CPF framing.  List Tag Instances
         # names no tag, so it runs everywhere; both messaging modes, because the framing is
         # the only thing that differs between them.

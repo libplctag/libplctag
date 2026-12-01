@@ -1,0 +1,272 @@
+/***************************************************************************
+ *   Copyright (C) 2026 by Kyle Hayes                                      *
+ *   Author Kyle Hayes  kyle.hayes@gmail.com                               *
+ *                                                                         *
+ * This software is available under either the Mozilla Public License      *
+ * version 2.0 or the GNU LGPL version 2 (or later) license, whichever     *
+ * you choose.                                                             *
+ *                                                                         *
+ * MPL 2.0:                                                                *
+ *                                                                         *
+ *   This Source Code Form is subject to the terms of the Mozilla Public   *
+ *   License, v. 2.0. If a copy of the MPL was not distributed with this   *
+ *   file, You can obtain one at http://mozilla.org/MPL/2.0/.              *
+ *                                                                         *
+ *                                                                         *
+ * LGPL 2:                                                                 *
+ *                                                                         *
+ *   This program is free software; you can redistribute it and/or modify  *
+ *   it under the terms of the GNU Library General Public License as       *
+ *   published by the Free Software Foundation; either version 2 of the    *
+ *   License, or (at your option) any later version.                       *
+ *                                                                         *
+ *   This program is distributed in the hope that it will be useful,       *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+ *   GNU General Public License for more details.                          *
+ *                                                                         *
+ *   You should have received a copy of the GNU Library General Public     *
+ *   License along with this program; if not, write to the                 *
+ *   Free Software Foundation, Inc.,                                       *
+ *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
+ ***************************************************************************/
+
+/*
+ * data_format=json for @tags and @udt/N: the encoders turn the listing and UDT bytes, laid out
+ * the Logix way for Logix and Omron alike, into JSON.  Hand-built buffers cover escaping,
+ * dimensions, system and unknown types, BOOL bits, arrays, missing names, the ';' in a Logix
+ * UDT name, and data that runs short.
+ */
+
+#include "mini_mock.h"
+
+#include <libplctag/lib/libplctag.h>
+#include <libplctag/protocols/ab/special_tags.h>
+#include <libplctag/protocols/ab/special_udt.h>
+#include <libplctag/protocols/ab/tag.h>
+#include <platform.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+
+#define BUF_SIZE (512)
+
+static int32_t put_u16(uint8_t *buf, int32_t offset, uint16_t value);
+static int32_t put_u32(uint8_t *buf, int32_t offset, uint32_t value);
+static int32_t put_entry(uint8_t *buf, int32_t offset, uint32_t instance, uint16_t type, uint16_t elem_size,
+                         const uint32_t dims[3], const char *name, int32_t name_len);
+static int32_t put_member(uint8_t *buf, int32_t offset, uint16_t metadata, uint16_t type, uint32_t member_offset);
+static int32_t put_name(uint8_t *buf, int32_t offset, const char *name);
+static void set_data(struct ab_tag_t *tag, const uint8_t *data, int32_t size, ab_data_format_t format);
+static void assert_data(struct ab_tag_t *tag, const char *expected);
+
+
+static void test_tags_json(void **state) {
+    static const uint32_t no_dims[3] = {0, 0, 0};
+    static const uint32_t grid[3] = {2, 3, 0};
+    struct ab_tag_t tag;
+    uint8_t raw[BUF_SIZE];
+    int32_t size = 0;
+
+    (void)state;
+
+    size = put_entry(raw, size, 7, 0x00C4, 4, no_dims, "a\"b\\\x01", 5);
+    size = put_entry(raw, size, 8, 0x40C3, 2, grid, "Arr", 3);
+    size = put_entry(raw, size, 9, 0x9FCE, 88, no_dims, "Sys", 3);
+    size = put_entry(raw, size, 70000, 0x00E0, 1, no_dims, "Odd", 3);
+
+    set_data(&tag, raw, size, AB_DATA_FORMAT_JSON);
+
+    assert_int_equal(special_tags_to_json(&tag), PLCTAG_STATUS_OK);
+    assert_data(&tag, "{\"format\":\"libplctag.tags\",\"version\":1,\"tags\":["
+                      "{\"name\":\"a\\\"b\\\\\\u0001\",\"instance_id\":7,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[]},"
+                      "{\"name\":\"Arr\",\"instance_id\":8,\"type\":{\"kind\":\"atomic\",\"code\":195,\"name\":\"INT\"},\"elem_size\":2,\"dims\":[2,3]},"
+                      "{\"name\":\"Sys\",\"instance_id\":9,\"type\":{\"kind\":\"system\",\"udt_id\":4046},\"elem_size\":88,\"dims\":[]},"
+                      "{\"name\":\"Odd\",\"instance_id\":70000,\"type\":{\"kind\":\"atomic\",\"code\":224,\"name\":null},\"elem_size\":1,\"dims\":[]}"
+                      "]}");
+}
+
+
+static void test_tags_entry_past_the_end(void **state) {
+    static const uint32_t no_dims[3] = {0, 0, 0};
+    struct ab_tag_t tag;
+    uint8_t raw[BUF_SIZE];
+    int32_t size = put_entry(raw, 0, 1, 0x00C4, 4, no_dims, "Name", 4);
+
+    (void)state;
+
+    /* the name length says 4 bytes, but only 3 are there. */
+    set_data(&tag, raw, size - 1, AB_DATA_FORMAT_JSON);
+
+    assert_int_equal(special_tags_to_json(&tag), PLCTAG_ERR_BAD_DATA);
+    assert_int_equal(tag.size, size - 1);
+    assert_int_equal(memcmp(tag.data, raw, (size_t)(size - 1)), 0);
+
+    mem_free(tag.data);
+}
+
+
+static void test_tags_raw_is_untouched(void **state) {
+    static const uint32_t no_dims[3] = {0, 0, 0};
+    struct ab_tag_t tag;
+    uint8_t raw[BUF_SIZE];
+    int32_t size = put_entry(raw, 0, 1, 0x00C4, 4, no_dims, "Name", 4);
+
+    (void)state;
+
+    set_data(&tag, raw, size, AB_DATA_FORMAT_RAW);
+
+    assert_int_equal(special_tags_to_json(&tag), PLCTAG_STATUS_OK);
+    assert_int_equal(tag.size, size);
+    assert_int_equal(memcmp(tag.data, raw, (size_t)size), 0);
+
+    mem_free(tag.data);
+}
+
+
+static void test_udt_json(void **state) {
+    struct ab_tag_t tag;
+    uint8_t raw[BUF_SIZE] = {0};
+    int32_t size = 0;
+
+    (void)state;
+
+    /* header: ID, member description words, instance size, members, handle. */
+    size = put_u16(raw, size, 9);
+    size = put_u32(raw, size, 0);
+    size = put_u32(raw, size, 24);
+    size = put_u16(raw, size, 4);
+    size = put_u16(raw, size, 0x1234);
+
+    size = put_member(raw, size, 0, 0x00C4, 0);
+    size = put_member(raw, size, 3, 0x00C1, 4);
+    size = put_member(raw, size, 3, 0x20C4, 8);
+    size = put_member(raw, size, 0, 0x8002, 20);
+
+    /* the last member's name is missing. */
+    size = put_name(raw, size, "Thing;n1234");
+    size = put_name(raw, size, "x");
+    size = put_name(raw, size, "flag");
+    size = put_name(raw, size, "arr");
+
+    set_data(&tag, raw, size, AB_DATA_FORMAT_JSON);
+
+    assert_int_equal(special_udt_to_json(&tag), PLCTAG_STATUS_OK);
+    assert_int_equal(tag.elem_size, tag.size);
+    assert_data(&tag, "{\"format\":\"libplctag.udt\",\"version\":1,\"udt_id\":9,\"name\":\"Thing\",\"instance_size\":24,\"fields\":["
+                      "{\"name\":\"x\",\"offset\":0,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"}},"
+                      "{\"name\":\"flag\",\"offset\":4,\"type\":{\"kind\":\"atomic\",\"code\":193,\"name\":\"BOOL\"},\"bit\":3},"
+                      "{\"name\":\"arr\",\"offset\":8,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"array\":3},"
+                      "{\"name\":null,\"offset\":20,\"type\":{\"kind\":\"udt\",\"udt_id\":2}}"
+                      "]}");
+}
+
+
+static void test_udt_too_short_for_its_members(void **state) {
+    struct ab_tag_t tag;
+    uint8_t raw[BUF_SIZE] = {0};
+    int32_t size = 0;
+
+    (void)state;
+
+    size = put_u16(raw, size, 9);
+    size = put_u32(raw, size, 0);
+    size = put_u32(raw, size, 8);
+    size = put_u16(raw, size, 2);
+    size = put_u16(raw, size, 0);
+    size = put_member(raw, size, 0, 0x00C4, 0);
+
+    set_data(&tag, raw, size, AB_DATA_FORMAT_JSON);
+
+    assert_int_equal(special_udt_to_json(&tag), PLCTAG_ERR_BAD_DATA);
+    assert_int_equal(tag.size, size);
+
+    mem_free(tag.data);
+}
+
+
+int main(void) {
+    const struct CMUnitTest tests[] = {
+        cmocka_unit_test(test_tags_json),
+        cmocka_unit_test(test_tags_entry_past_the_end),
+        cmocka_unit_test(test_tags_raw_is_untouched),
+        cmocka_unit_test(test_udt_json),
+        cmocka_unit_test(test_udt_too_short_for_its_members),
+    };
+
+    return cmocka_run_group_tests(tests, NULL, NULL);
+}
+
+
+static int32_t put_u16(uint8_t *buf, int32_t offset, uint16_t value) {
+    buf[offset] = (uint8_t)(value & 0xFF);
+    buf[offset + 1] = (uint8_t)(value >> 8);
+
+    return offset + 2;
+}
+
+
+static int32_t put_u32(uint8_t *buf, int32_t offset, uint32_t value) {
+    offset = put_u16(buf, offset, (uint16_t)(value & 0xFFFF));
+
+    return put_u16(buf, offset, (uint16_t)(value >> 16));
+}
+
+
+/* instance (4), type (2), element size (2), three dimensions (4 each), name length (2), name. */
+static int32_t put_entry(uint8_t *buf, int32_t offset, uint32_t instance, uint16_t type, uint16_t elem_size,
+                         const uint32_t dims[3], const char *name, int32_t name_len) {
+    offset = put_u32(buf, offset, instance);
+    offset = put_u16(buf, offset, type);
+    offset = put_u16(buf, offset, elem_size);
+
+    for(int32_t i = 0; i < 3; i++) { offset = put_u32(buf, offset, dims[i]); }
+
+    offset = put_u16(buf, offset, (uint16_t)name_len);
+    memcpy(buf + offset, name, (size_t)name_len);
+
+    return offset + name_len;
+}
+
+
+static int32_t put_member(uint8_t *buf, int32_t offset, uint16_t metadata, uint16_t type, uint32_t member_offset) {
+    offset = put_u16(buf, offset, metadata);
+    offset = put_u16(buf, offset, type);
+
+    return put_u32(buf, offset, member_offset);
+}
+
+
+/* a zero-terminated name. */
+static int32_t put_name(uint8_t *buf, int32_t offset, const char *name) {
+    size_t len = strlen(name) + 1;
+
+    memcpy(buf + offset, name, len);
+
+    return offset + (int32_t)len;
+}
+
+
+static void set_data(struct ab_tag_t *tag, const uint8_t *data, int32_t size, ab_data_format_t format) {
+    memset(tag, 0, sizeof(*tag));
+
+    tag->data = (uint8_t *)mem_alloc(size);
+    memcpy(tag->data, data, (size_t)size);
+    tag->size = size;
+    tag->data_format = format;
+}
+
+
+/* the tag's data is exactly the expected text; frees it. */
+static void assert_data(struct ab_tag_t *tag, const char *expected) {
+    int32_t len = (int32_t)strlen(expected);
+    bool same = (tag->size == len && memcmp(tag->data, expected, (size_t)len) == 0);
+
+    if(!same) { fprintf(stderr, "got:      %.*s\nexpected: %s\n", (int)tag->size, (const char *)tag->data, expected); }
+
+    mem_free(tag->data);
+
+    assert_true(same);
+}

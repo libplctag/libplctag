@@ -43,13 +43,16 @@
 #include <libplctag/protocols/ab/defs.h>
 #include <libplctag/protocols/ab/connection_tag.h>
 #include <libplctag/protocols/ab/eip_cip.h>
-#include <libplctag/protocols/ab/eip_cip_special.h>
 #include <libplctag/protocols/ab/eip_lgx_pccc.h>
 #include <libplctag/protocols/ab/eip_plc5_pccc.h>
 #include <libplctag/protocols/ab/eip_slc_pccc.h>
 #include <libplctag/protocols/ab/omron_listing.h>
 #include <libplctag/protocols/ab/pccc.h>
 #include <libplctag/protocols/ab/session.h>
+#include <libplctag/protocols/ab/special_identity.h>
+#include <libplctag/protocols/ab/special_raw.h>
+#include <libplctag/protocols/ab/special_tags.h>
+#include <libplctag/protocols/ab/special_udt.h>
 #include <libplctag/protocols/ab/tag.h>
 #include <limits.h>
 #include <platform.h>
@@ -79,6 +82,7 @@ static int pccc_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src);
 static int cip_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src);
 static int generic_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src);
 static int finish_tag_create(ab_tag_p tag, attr attribs, bool sized);
+static int set_data_format(ab_tag_p tag, attr attribs);
 static int finish_identified_tag(ab_tag_p tag, attr attribs, plc_type_t plc_type);
 static int deferred_abort(plc_tag_p tag);
 static int deferred_busy(plc_tag_p tag);
@@ -567,6 +571,10 @@ int generic_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src) {
  * check; and the create read, or CREATED when there is none.
  */
 int finish_tag_create(ab_tag_p tag, attr attribs, bool sized) {
+    int rc = set_data_format(tag, attribs);
+
+    if(rc != PLCTAG_STATUS_OK) { return rc; }
+
     /* pass the connection requirement on, since the PLC type may have set it. */
     attr_set_int(attribs, "use_connected_msg", tag->use_connected_msg);
 
@@ -636,6 +644,34 @@ int finish_tag_create(ab_tag_p tag, attr attribs, bool sized) {
     }
 
     return PLCTAG_STATUS_OK;
+}
+
+
+/* data_format is raw or json, and only @tags and @udt/N take it.  Any other tag refuses it. */
+static int set_data_format(ab_tag_p tag, attr attribs) {
+    const char *format = attr_get_str(attribs, "data_format", NULL);
+    bool is_listing = (tag->elem_type == AB_TYPE_TAG_ENTRY || tag->elem_type == AB_TYPE_TAG_UDT);
+
+    if(!format) { return PLCTAG_STATUS_OK; }
+
+    if(!is_listing) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "data_format is only supported on @tags and @udt/N tags!");
+        return PLCTAG_ERR_UNSUPPORTED;
+    }
+
+    if(str_cmp_i(format, "raw") == 0) {
+        tag->data_format = AB_DATA_FORMAT_RAW;
+        return PLCTAG_STATUS_OK;
+    }
+
+    if(str_cmp_i(format, "json") == 0) {
+        tag->data_format = AB_DATA_FORMAT_JSON;
+        return PLCTAG_STATUS_OK;
+    }
+
+    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "data_format must be raw or json, not \"%s\"!", format);
+
+    return PLCTAG_ERR_BAD_PARAM;
 }
 
 
@@ -1242,6 +1278,25 @@ static int32_t ab_get_plc_size(plc_tag_p raw_tag) {
 }
 
 
+static const char *ab_data_format_name(ab_data_format_t data_format) {
+    return (data_format == AB_DATA_FORMAT_JSON) ? "json" : "raw";
+}
+
+
+static int32_t ab_get_data_format(plc_tag_p raw_tag, uint8_t *buffer, int32_t buffer_length) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    return attr_copy_string(ab_data_format_name(tag->data_format), buffer, buffer_length);
+}
+
+
+static int32_t ab_get_data_format_size(plc_tag_p raw_tag) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    return attr_string_size(ab_data_format_name(tag->data_format));
+}
+
+
 static int32_t ab_get_use_connected_msg(plc_tag_p raw_tag, int32_t *result) {
     ab_tag_p tag = (ab_tag_p)raw_tag;
 
@@ -1401,6 +1456,12 @@ const attr_def_t ab_attribs[] = {
      .description = "The PLC family this tag talks to, as a canonical name.",
      .get_bytes = ab_get_plc,
      .get_bytes_size = ab_get_plc_size},
+
+    {.name = "dataformat",
+     .type = ATTR_TYPE_STRING,
+     .description = "How a @tags or @udt/N tag lays out its data: raw, the PLC's listing bytes, or json.",
+     .get_bytes = ab_get_data_format,
+     .get_bytes_size = ab_get_data_format_size},
 
     {.name = "useconnectedmsg",
      .type = ATTR_TYPE_INT,

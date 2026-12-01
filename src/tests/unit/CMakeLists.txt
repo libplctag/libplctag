@@ -120,7 +120,7 @@ target_include_directories(test_cip_build_leak PRIVATE
 
 target_link_libraries(test_cip_build_leak PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
 
-# the same source for eip_cip_special.c's builders, which cannot share a translation unit with eip_cip.c.
+# the same source for the special_tags.c and special_udt.c builders, which cannot share a translation unit with eip_cip.c.
 add_executable(test_cip_special_build_leak test_cip_build_leak.c)
 
 target_compile_definitions(test_cip_special_build_leak PRIVATE SPECIAL_BUILDERS)
@@ -218,6 +218,18 @@ target_include_directories(test_udt_size PRIVATE
 )
 
 target_link_libraries(test_udt_size PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
+
+# test_special_json: data_format=json, the @tags and @udt/N encoders on hand-built data.
+add_executable(test_special_json test_special_json.c)
+
+target_include_directories(test_special_json PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag/modules
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
+    ${PLATFORM_SHIM_PATH}
+)
+
+target_link_libraries(test_special_json PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
 
 # add_executable(test_tag_schedule test_tag_schedule.c)
 
@@ -408,6 +420,7 @@ add_test(NAME unit_test_backoff COMMAND test_backoff)
 add_test(NAME unit_test_byte_slice COMMAND test_byte_slice)
 add_test(NAME unit_test_byte_buffer COMMAND test_byte_buffer)
 add_test(NAME unit_test_udt_size COMMAND test_udt_size)
+add_test(NAME unit_test_special_json COMMAND test_special_json)
 # add_test(NAME unit_test_tag_schedule COMMAND test_tag_schedule)
 # add_test(NAME unit_test_tag_registry COMMAND test_tag_registry)
 add_test(NAME unit_test_debug_limit COMMAND test_debug_limit)

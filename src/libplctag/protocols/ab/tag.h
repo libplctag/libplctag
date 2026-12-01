@@ -65,6 +65,9 @@ typedef enum {
     AB_TYPE_TAG_IDENTITY /* CIP Identity Object data */
 } elem_type_t;
 
+/* how a @tags or @udt/N tag lays out its data: the PLC's listing bytes, or JSON. */
+typedef enum { AB_DATA_FORMAT_RAW, AB_DATA_FORMAT_JSON } ab_data_format_t;
+
 
 struct ab_tag_t {
     /*struct plc_tag_t p_tag;*/
@@ -115,6 +118,9 @@ struct ab_tag_t {
     /* used for UDT tags. */
     uint8_t udt_get_fields;
     uint16_t udt_id;
+
+    /* data_format, set at create. */
+    ab_data_format_t data_format;
 
     /*
      * Consecutive fragment responses that carried no payload.
