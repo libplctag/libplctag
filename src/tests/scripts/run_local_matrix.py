@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Run the CI matrix from .github/workflows/ci.yml on this host.
 
-Tier 1 = the native x86_64 Linux jobs: clang, musl, 32-bit, ASan/UBSan, TSan, Valgrind.
+On Linux:
+Tier 1 = the native Linux jobs, on this host's architecture: clang, musl, 32-bit (x86_64 only),
+         ASan/UBSan, TSan, Valgrind.
 Tier 2 = static cross builds run under qemu-user via binfmt: s390x, ppc, sparc64, ppc64le,
          riscv64, armv7hf, armv6. Needs qemu-user-binfmt plus each target's gcc and g++.
 Targets whose toolchain is missing are reported as SKIP, not FAIL.
@@ -9,6 +11,12 @@ Targets whose toolchain is missing are reported as SKIP, not FAIL.
 Every test step runs in its own user+network+PID namespace (no root needed), so
 the default EtherNet/IP port 44818 and the runner's `pkill -f ab_server` sweep
 stay private to one job and never hit another job or your own debugging session.
+
+On macOS:
+Tier 1 = the native macOS jobs: Apple clang plain, ASan/UBSan and TSan.  macOS has no
+namespaces, so these run one at a time and share the default port with anything else on the
+Mac: do not run the simulator suite yourself at the same time.  For the Linux jobs on a Mac,
+use run_local_matrix_vm.sh, which runs this script in a Linux VM.
 
 Build dirs are kept between runs for incremental builds; pass --fresh to reconfigure.
 
@@ -19,6 +27,7 @@ Build dirs are kept between runs for incremental builds; pass --fresh to reconfi
 """
 import argparse
 import os
+import platform
 import re
 import shutil
 import signal
@@ -32,6 +41,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[3]
 SIM = REPO / "src/tests/scripts/run_simulator_tests_parallel.py"
 CPUS = os.cpu_count() or 4
+ARCH = platform.machine()
+IS_MAC = sys.platform == "darwin"
 
 # Same option strings as ci.yml; keep in sync.
 ASAN_ENV = {
@@ -61,21 +72,21 @@ class Target:
 
 
 TARGETS = [
-    Target("x86_64-clang", 1, ["-DCMAKE_BUILD_TYPE=MinSizeRel", *CLANG], ["clang", "--version"]),
-    Target("x86_64-musl", 1, ["-DCMAKE_BUILD_TYPE=MinSizeRel", "-DCMAKE_C_COMPILER=musl-gcc",
+    Target(f"{ARCH}-clang", 1, ["-DCMAKE_BUILD_TYPE=MinSizeRel", *CLANG], ["clang", "--version"]),
+    Target(f"{ARCH}-musl", 1, ["-DCMAKE_BUILD_TYPE=MinSizeRel", "-DCMAKE_C_COMPILER=musl-gcc",
                               "-DCMAKE_CXX_COMPILER=musl-gcc"], ["musl-gcc", "--version"],
            env={"CC": "musl-gcc", "CXX": "musl-gcc"}),
     Target("x86-gcc", 1, ["-DCMAKE_BUILD_TYPE=MinSizeRel", "-DBUILD_32_BIT=1", "-DCMAKE_SYSTEM_PROCESSOR=x86"],
            M32_PROBE),
-    Target("x86_64-asan", 1, ["-DCMAKE_BUILD_TYPE=Debug", *CLANG, "-DUSE_MEM_SANITIZERS=1",
+    Target(f"{ARCH}-asan", 1, ["-DCMAKE_BUILD_TYPE=Debug", *CLANG, "-DUSE_MEM_SANITIZERS=1",
                               "-DUSE_THREAD_SANITIZERS=0", "-DUSE_SERVER_MEM_SANITIZERS=0",
                               "-DUSE_SERVER_THREAD_SANITIZERS=0"], ["clang", "--version"],
            env=ASAN_ENV, exclusive=True),
-    Target("x86_64-tsan", 1, ["-DCMAKE_BUILD_TYPE=Debug", *CLANG, "-DUSE_MEM_SANITIZERS=0",
+    Target(f"{ARCH}-tsan", 1, ["-DCMAKE_BUILD_TYPE=Debug", *CLANG, "-DUSE_MEM_SANITIZERS=0",
                               "-DUSE_THREAD_SANITIZERS=1", "-DUSE_SERVER_MEM_SANITIZERS=0",
                               "-DUSE_SERVER_THREAD_SANITIZERS=0"], ["clang", "--version"],
            env=TSAN_ENV, sim_timeout_min=80, exclusive=True),
-    Target("x86_64-valgrind", 1, ["-DCMAKE_BUILD_TYPE=Debug", "-DUSE_VALGRIND=1", *NO_SAN],
+    Target(f"{ARCH}-valgrind", 1, ["-DCMAKE_BUILD_TYPE=Debug", "-DUSE_VALGRIND=1", *NO_SAN],
            ["valgrind", "--version"],
            env={"LIBPLCTAG_TEST_OP_TIMEOUT_MS": "30000", "LIBPLCTAG_TEST_SHUTDOWN_WAIT_MS": "90000"},
            sim_args=["--skip-groups", "stress,timing", "--timeout-scale", "4", "--max-workers", "1"],
@@ -111,8 +122,35 @@ TARGETS += [
 ]
 
 
+# ci.yml's macOS jobs: the default compiler there is Apple clang, and the macOS ASAN_OPTIONS
+# leave out leak detection and pointer-pair checks.
+APPLE_CLANG = ["-DCMAKE_C_COMPILER=/usr/bin/clang", "-DCMAKE_CXX_COMPILER=/usr/bin/clang++"]
+MAC_ASAN_ENV = {
+    "ASAN_OPTIONS": "halt_on_error=1:abort_on_error=1:detect_stack_use_after_return=1:strict_string_checks=1:"
+                    "alloc_dealloc_mismatch=1",
+    "UBSAN_OPTIONS": "halt_on_error=1:abort_on_error=1:print_stacktrace=1",
+}
+MAC_TARGETS = [
+    Target(f"macos-{ARCH}", 1, ["-DCMAKE_BUILD_TYPE=MinSizeRel", f"-DCMAKE_OSX_ARCHITECTURES={ARCH}", *APPLE_CLANG],
+           ["/usr/bin/clang", "--version"], exclusive=True),
+    Target(f"macos-{ARCH}-asan", 1, ["-DCMAKE_BUILD_TYPE=Debug", *APPLE_CLANG, "-DUSE_MEM_SANITIZERS=1",
+                                     "-DUSE_THREAD_SANITIZERS=0", "-DUSE_SERVER_MEM_SANITIZERS=0",
+                                     "-DUSE_SERVER_THREAD_SANITIZERS=0"], ["/usr/bin/clang", "--version"],
+           env=MAC_ASAN_ENV, exclusive=True),
+    Target(f"macos-{ARCH}-tsan", 1, ["-DCMAKE_BUILD_TYPE=Debug", *APPLE_CLANG, "-DUSE_MEM_SANITIZERS=0",
+                                     "-DUSE_THREAD_SANITIZERS=1", "-DUSE_SERVER_MEM_SANITIZERS=0",
+                                     "-DUSE_SERVER_THREAD_SANITIZERS=0"], ["/usr/bin/clang", "--version"],
+           env=TSAN_ENV, sim_timeout_min=80, exclusive=True),
+]
+if IS_MAC:
+    TARGETS = MAC_TARGETS
+
+
 def ns(cmd):
-    """Private user+net+PID namespace with loopback up; --kill-child takes the whole tree down on timeout."""
+    """Private user+net+PID namespace with loopback up; --kill-child takes the whole tree down on timeout.
+    macOS has none, so there the command runs as it is."""
+    if IS_MAC:
+        return list(cmd)
     return ["unshare", "-rn", "--pid", "--fork", "--mount-proc", "--kill-child", "--",
             "sh", "-c", 'ip link set lo up && exec "$@"', "sh", *map(str, cmd)]
 
