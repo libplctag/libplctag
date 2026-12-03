@@ -620,6 +620,23 @@ def build_manifest() -> Manifest:
     sec.test("list_tags_cip refuses a name in --tag",
               [exe("list_tags_cip"), "--tag=protocol=ab-eip&gateway=127.0.0.1&path=1,0&Name=@tags"], F,
               server=None, ports_needed=0, expect_failure=True)
+    # tag_rw2 --type=text prints the JSON on one line as it is, and a string tag's strings one per line.
+    text_json = sec.test("tag_rw2 --type=text prints @tags JSON (AB ControlLogix)",
+              [exe("tag_rw2"), "--type=text",
+               "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&plc=ControlLogix&name=@tags&data_format=json"], F,
+              server=listing_server)
+    sec.test("check: the @tags text is one line of JSON", None, F, depends_on=text_json.id, ports_needed=0,
+             check=CheckSpec(log_file=text_json.log_file, pattern=r'^(?=\{"format":"libplctag\.tags")', expected=1, json=True))
+    text_str = sec.test("tag_rw2 --type=text prints a string tag's strings (AB ControlLogix)",
+              [exe("tag_rw2"), "--type=text",
+               "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&plc=ControlLogix&elem_count=3&name=TestString"], F,
+              server=ServerSpec(exe_path=exe("ab_server"),
+                                args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                                               "--tag=TestString:STRING[3]"],
+                                startup_wait_s=1))
+    # the server's strings start empty, so that is three empty lines.
+    sec.test("check: the string text is three empty lines", None, F, depends_on=text_str.id, ports_needed=0,
+             check=CheckSpec(log_file=text_str.log_file, pattern=r"^$", expected=3))
     sec.test("tag listing read twice, connected (AB ControlLogix)",
               [exe("test_tag_listing_reread"),
                "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&plc=ControlLogix&name=@tags"], F,

@@ -58,7 +58,8 @@ typedef enum {
     TYPE_STRING,
     TYPE_META,
     TYPE_RAW,
-    TYPE_IDENTITY
+    TYPE_IDENTITY,
+    TYPE_TEXT
 } element_type_t;
 
 struct run_args {
@@ -108,6 +109,7 @@ static void parse_args(int argc, char **argv, struct run_args *args);
 static void parse_type(char *type_str, struct run_args *args);
 static void parse_write_vals(char *write_vals, struct run_args *args);
 static void dump_values(struct run_args *args);
+static void dump_text(struct run_args *args);
 static void cleanup(struct run_args *args);
 static void update_values(struct run_args *args);
 static int verify_values(struct run_args *args);
@@ -131,7 +133,7 @@ int main(int argc, char **argv) {
     }
 
     /* output the version we are using. */
-    printf("Library version %d.%d.%d.\n", plc_tag_get_int_attribute(0, "version_major", 0),
+    fprintf(stderr, "Library version %d.%d.%d.\n", plc_tag_get_int_attribute(0, "version_major", 0),
            plc_tag_get_int_attribute(0, "version_minor", 0), plc_tag_get_int_attribute(0, "version_patch", 0));
 
     /* parse the argument list. */
@@ -250,7 +252,7 @@ void usage(void) {
         "\n"
         "  <type>    - type is one of 'bit', 'uint8', 'sint8', 'uint16', 'sint16', \n "
         "              'uint32', 'sint32', 'real32', 'real64', 'string', 'metadata', \n"
-        "              'raw', or 'identity'.  The type is the type of the data to be \n"
+        "              'raw', 'identity', or 'text'.  The type is the type of the data to be \n"
         "              read/written to the named tag.  The types starting with 'u' are \n"
         "              unsigned and with 's' are signed.  For floating point, use \n"
         "              'real32' or 'real64'.  The 'metadata' type returns information \n"
@@ -258,7 +260,9 @@ void usage(void) {
         "              and the number of elements that were requested, not the actual size \n"
         "              of the tag in the device!  The 'identity' type is used with CIP \n"
         "              identity tags (@identity) on generic CIP devices to display device \n"
-        "              information.\n"
+        "              information.  The 'text' type prints the tag's data as plain text: \n"
+        "              the JSON from a tag with data_format=json, such as @tags, or the \n"
+        "              strings of a string tag, one per line.  It is read only.\n"
         "\n"
         "  <tag string> - The path to the device containing the named data.  This value may need to\n"
         "              be quoted.   Use double quotes on Windows and single quotes on Unix-like systems.\n"
@@ -303,7 +307,7 @@ void parse_args(int argc, char **argv, struct run_args *args) {
     for(i = 1; i < argc; i++) {
 
         /* DEBUG */
-        printf("Processing argument %d \"%s\".\n", i, argv[i]);
+        fprintf(stderr, "Processing argument %d \"%s\".\n", i, argv[i]);
 
         if(strncmp(argv[i], "--type=", 7) == 0) {
             /* type argument. */
@@ -450,6 +454,8 @@ void parse_type(char *type_str, struct run_args *args) {
         args->element_type = TYPE_RAW;
     } else if(compat_strcasecmp(type_str, "identity") == 0) {
         args->element_type = TYPE_IDENTITY;
+    } else if(compat_strcasecmp(type_str, "text") == 0) {
+        args->element_type = TYPE_TEXT;
     } else {
         printf("ERROR: Unknown type %s!\n", type_str);
         cleanup(args);
@@ -768,6 +774,13 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
 
             break;
 
+        case TYPE_TEXT:
+            printf("ERROR: Cannot write as text!  Use --type=string to write strings.\n");
+            cleanup(args);
+            exit(1);
+
+            break;
+
         default:
             printf("ERROR: Unknown data type (%d)!\n", args->element_type);
             cleanup(args);
@@ -808,6 +821,8 @@ void dump_values(struct run_args *args) {
         } else {
             printf("bit %d = %d\n", bit_num, rc);
         }
+    } else if(args->element_type == TYPE_TEXT) {
+        dump_text(args);
     } else {
         int len = plc_tag_get_size(tag);
 
@@ -1053,6 +1068,77 @@ void dump_values(struct run_args *args) {
 
             item_index++;
         }
+    }
+}
+
+
+/*
+ * The tag's data as plain text, with nothing around it.  A tag read with data_format=json is
+ * JSON text with no terminating zero, and goes out as it is.  Any other tag is read as strings,
+ * one per line.
+ */
+void dump_text(struct run_args *args) {
+    int32_t tag = args->tag;
+    int32_t len = plc_tag_get_size(tag);
+    int32_t offset = 0;
+    uint8_t data_format[8] = {0};
+    char *text = NULL;
+
+    if(len < 0) {
+        printf("ERROR: error %s getting the tag size!\n", plc_tag_decode_error(len));
+        cleanup(args);
+        exit(1);
+    }
+
+    /* a tag without data_format, like any non-AB tag, fails here and is read as strings. */
+    plc_tag_get_byte_array_attribute(tag, "data_format", data_format, (int)sizeof(data_format) - 1);
+
+    if(compat_strcasecmp((const char *)data_format, "json") == 0) {
+        text = calloc((size_t)len + 1, sizeof(char));
+        if(!text) {
+            printf("ERROR: Unable to allocate %d bytes for the tag text!\n", len);
+            cleanup(args);
+            exit(1);
+        }
+
+        plc_tag_get_raw_bytes(tag, 0, (uint8_t *)text, len);
+        printf("%s\n", text);
+        free(text);
+
+        return;
+    }
+
+    while(offset < len) {
+        int32_t str_len = plc_tag_get_string_length(tag, offset);
+        int32_t total_len = plc_tag_get_string_total_length(tag, offset);
+        int32_t rc = PLCTAG_STATUS_OK;
+
+        if(str_len < 0 || total_len <= 0) {
+            printf("ERROR: error %s getting the string at offset %d!\n", plc_tag_decode_error(str_len < 0 ? str_len : total_len),
+                   offset);
+            cleanup(args);
+            exit(1);
+        }
+
+        text = calloc((size_t)str_len + 1, sizeof(char));
+        if(!text) {
+            printf("ERROR: Unable to allocate %d bytes for the string at offset %d!\n", str_len + 1, offset);
+            cleanup(args);
+            exit(1);
+        }
+
+        rc = plc_tag_get_string(tag, offset, text, str_len);
+        if(rc != PLCTAG_STATUS_OK) {
+            printf("ERROR: error %s getting the string at offset %d!\n", plc_tag_decode_error(rc), offset);
+            free(text);
+            cleanup(args);
+            exit(1);
+        }
+
+        printf("%s\n", text);
+        free(text);
+
+        offset += total_len;
     }
 }
 

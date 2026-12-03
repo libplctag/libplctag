@@ -18,6 +18,7 @@
 - `@tags` and `@udt/N` listing on Omron NJ/NX, in the Logix layout.  `@tags` lists user and system variables; system ones carry the Logix system bit (0x1000).
 - `data_format=json` on `@tags` and `@udt/N` tags (ControlLogix, CompactLogix, Micro800 and Omron NJ/NX) returns the tag listing or UDT definition as JSON, in one schema for all of them.  Each `@tags` entry carries a `tag_string` that creates a handle to that tag, and a controller `@tags` also lists every program's tags as `Program:X.Tag`, leaving out with a warning any program the PLC will not list.  `raw`, the default, is the layout the tags have always had.  Every other tag refuses `data_format`.
 - `list_tags_cip --tag="protocol=ab-eip&gateway=...&path=..."` prints every tag and UDT in a ControlLogix, CompactLogix, Micro800 or Omron NJ/NX PLC as one JSON document.  The PLC type is found with Identity.
+- `tag_rw2 --type=text` prints a tag's data as plain text: the JSON of a tag with `data_format=json`, or a string tag's strings, one per line.
 - `plc_tag_create_from_tag()` copies the source tag's data encoding (`str_*`, byte orders, `write_pad_alignment_bytes`); the new tag's string can override any of it.
 - `write_pad_alignment_bytes` replaces `str_pad_to_multiple_bytes_EXPERIMENTAL`. It pads any write that fits in one request, not just strings.
 

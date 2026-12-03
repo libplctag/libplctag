@@ -219,6 +219,27 @@ def build_manifest() -> list[Test]:
              [exe("tag_rw2"), "--type=sint32",
               f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&elem_count=1000&name=TestBigArray",
               "--debug=4", "--write=1,2,3,4,5,6,7,8,9"]),
+        # TestLargeBoolArray is BOOL[512].  Logix sends a BOOL array as DWORD (0xD3), a 32-bit word
+        # for each BOOL, so it reads whole as 512 words, 2048 bytes in several fragments.
+        test("BOOL[512] array reads whole as 512 32-bit words",
+             [exe("tag_rw2"), "--type=uint32",
+              f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&elem_count=512&name=TestLargeBoolArray",
+              "--debug=4"]),
+        # Random 0s and 1s in all 512 words, so a write that lands at the wrong offset or stops
+        # short fails the check.
+        test("BOOL[512] array writes whole as 512 32-bit words",
+             [exe("tag_rw2"), "--type=uint32",
+              f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&elem_count=512&name=TestLargeBoolArray",
+              "--debug=4", "--write=" + ",".join(str(random.randrange(2)) for _ in range(512)), "--check"]),
+        # One element, in the 16th 32-bit block of BOOLs, set and cleared.
+        test("BOOL[512] array element 500 set",
+             [exe("tag_rw2"), "--type=bit",
+              f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestLargeBoolArray[500]",
+              "--debug=4", "--write=1", "--check=1"]),
+        test("BOOL[512] array element 500 clear",
+             [exe("tag_rw2"), "--type=bit",
+              f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestLargeBoolArray[500]",
+              "--debug=4", "--write=0", "--check=0"]),
         test("test standard strings", [exe("string_standard")]),
         test("idle disconnect and reconnect with runtime timeout change (ControlLogix)",
              [exe("test_idle_disconnect"),
