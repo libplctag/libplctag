@@ -55,8 +55,13 @@
  * and for two auto reads after it, and checks that every split operation raised exactly one
  * STARTED and one COMPLETED event.
  *
+ * --late-set (implies --auto, uses --last as the write size): a set that lands after the first
+ * request of a split auto write went out, inside the part that request carries, must still reach
+ * the server through a follow-up write.  Run it against a server that holds each response
+ * (modbus_server --delay-ms) so the set lands between the two requests of the write.
+ *
  * Usage: test_modbus_split_write --type=<hr|co> --base="<tag string without name or elem_count>"
- *                                [--total=N] [--first=N] [--last=N] [--auto]
+ *                                [--total=N] [--first=N] [--last=N] [--auto] [--late-set]
  */
 
 #include "compat_utils.h"
@@ -79,6 +84,7 @@
 typedef enum { REG_HOLDING, REG_COIL } reg_kind_t;
 
 static int32_t run_test(const char *base, reg_kind_t kind, int32_t total, int32_t first, int32_t last);
+static int32_t run_late_set_test(const char *base, reg_kind_t kind, int32_t total, int32_t count);
 static int32_t write_and_check(int32_t write_id, int32_t read_id, reg_kind_t kind, int32_t total, int32_t count,
                                int32_t value);
 static int32_t create_tag(const char *base, reg_kind_t kind, int32_t count, bool is_read_tag);
@@ -108,6 +114,7 @@ int main(int argc, char **argv) {
     int32_t first = -1;
     int32_t last = -1;
     int32_t failures = 0;
+    bool late_set = false;
 
     for(int32_t i = 1; i < argc; i++) {
         if(strncmp(argv[i], "--type=", 7) == 0) {
@@ -122,6 +129,9 @@ int main(int argc, char **argv) {
             last = (int32_t)atoi(argv[i] + 7);
         } else if(strcmp(argv[i], "--auto") == 0) {
             auto_mode = true;
+        } else if(strcmp(argv[i], "--late-set") == 0) {
+            auto_mode = true;
+            late_set = true;
         }
     }
 
@@ -149,6 +159,12 @@ int main(int argc, char **argv) {
     if(plc_tag_check_lib_version(REQUIRED_VERSION) != PLCTAG_STATUS_OK) {
         printf("Required compatible library version %d.%d.%d not available!\n", REQUIRED_VERSION);
         return 1;
+    }
+
+    if(late_set) {
+        failures = run_late_set_test(base, kind, total, last);
+        if(!failures) { printf("SUCCESS: a set landing between the requests of a split auto write reached the server.\n"); }
+        return failures ? 1 : 0;
     }
 
     failures = run_test(base, kind, total, first, last);
@@ -204,6 +220,63 @@ static int32_t run_test(const char *base, reg_kind_t kind, int32_t total, int32_
         failures += check_balance("auto write", &write_started, &write_completed, 0);
     }
 
+    return failures;
+}
+
+
+/* returns 1 when the late set never reached the server, 0 when it did. */
+static int32_t run_late_set_test(const char *base, reg_kind_t kind, int32_t total, int32_t count) {
+    int32_t failures = 1;
+    int32_t read_id = create_tag(base, kind, total, true);
+    int32_t write_id = -1;
+    int32_t new_value = (kind == REG_HOLDING ? 2 : 0);
+    int32_t late_value = (kind == REG_HOLDING ? 3 : 1);
+    int32_t started_target = 0;
+    int64_t deadline = 0;
+
+    if(read_id < 0) { return 1; }
+    if(read_all(read_id, kind, total, expected) != PLCTAG_STATUS_OK) { goto done; }
+
+    write_id = create_tag(base, kind, count, false);
+    if(write_id < 0) { goto done; }
+
+    /* a known starting value in every register the write covers. */
+    if(write_and_check(write_id, read_id, kind, total, count, late_value)) { goto done; }
+
+    started_target = compat_atomic_load_int32(&write_started) + 1;
+    for(int32_t i = 0; i < count; i++) {
+        if(kind == REG_HOLDING) {
+            plc_tag_set_uint16(write_id, i * 2, (uint16_t)new_value);
+        } else {
+            plc_tag_set_bit(write_id, i, (int)new_value);
+        }
+        expected[i] = new_value;
+    }
+
+    /* STARTED is raised once the first request is built; the server holds its response. */
+    if(wait_for_count(&write_started, started_target, "auto write start") != PLCTAG_STATUS_OK) { goto done; }
+
+    /* element 0 is in the first request, which already went out with new_value. */
+    if(kind == REG_HOLDING) {
+        plc_tag_set_uint16(write_id, 0, (uint16_t)late_value);
+    } else {
+        plc_tag_set_bit(write_id, 0, (int)late_value);
+    }
+    expected[0] = late_value;
+
+    /* the follow-up write is not in flight yet when the first one completes, so poll the server. */
+    deadline = compat_time_ms() + DATA_TIMEOUT;
+    do {
+        if(read_all(read_id, kind, total, actual) != PLCTAG_STATUS_OK) { goto done; }
+        if(memcmp(actual, expected, sizeof(actual[0]) * (size_t)total) == 0) { break; }
+    } while(compat_time_ms() < deadline);
+
+    failures = check_values(kind, total, count, new_value);
+    if(failures) { printf("FAIL: element 0 was set to %" PRId32 " after the first request went out.\n", late_value); }
+
+done:
+    if(write_id >= 0) { plc_tag_destroy(write_id); }
+    plc_tag_destroy(read_id);
     return failures;
 }
 

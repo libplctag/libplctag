@@ -2201,10 +2201,12 @@ static int tag_op_write_request(modbus_plc_p plc, modbus_tag_p tag) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Incremented request count to %" PRId32 "/%d.",
                atomic_get_int32(&plc->pending_request_count), plc->max_requests_in_flight);
 
-        /* Clear dirty flag now that the request captures the current data.
+        /* Clear the dirty flag when the first request of the write captures the data.
          * Any data written by the user after this point will set tag_is_dirty
-         * again and trigger a follow-up write once this one completes. */
-        tag->tag_is_dirty = 0;
+         * again and trigger a follow-up write once this one completes.  Not on later
+         * requests of a split write: they carry only their own part of the buffer, so
+         * a set that landed after the first request went out would otherwise be lost. */
+        if(tag->request_num == 0) { tag->tag_is_dirty = 0; }
 
         /* plc_tag_write() sets write_in_flight. */
         bool auto_write = tag->auto_sync_write_ms > 0 && !tag->write_in_flight;

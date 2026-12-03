@@ -894,6 +894,10 @@ def build_manifest() -> Manifest:
               T, server=None, ports_needed=1)
     sec.test("an async read fills the read cache and hits do not restart its window",
               [exe("test_cip_ops"), "--mode=read-cache", cip_ops_base], F, server=cip_ops_server(0))
+    # The CIP twin of the Modbus late-set test: the held reply keeps the fragmented auto write
+    # between its requests (400 ms) longer than the test waits before its late set (100 ms).
+    sec.test("a set between the requests of a fragmented auto write reaches the PLC (AB ControlLogix)",
+              [exe("test_cip_ops"), "--mode=late-set", cip_ops_base], F, server=cip_ops_server(400))
     sec.test("create-from-tag API (20 permutation tests with AB/EIP)",
               [exe("test_create_from_tag"),
                f"--src-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray[0]",
@@ -2158,6 +2162,14 @@ def build_manifest() -> Manifest:
     sec.test("auto-sync writes and reads split over two requests, 1963-1973 of 2000 coils (Modbus)",
               [exe("test_modbus_split_write"), "--auto", "--type=co", "--total=2000", "--first=1963", "--last=1973", mb_ops_base], F,
               server=mb_fault_server("--coils=2000"))
+    # The held response lets a set land between the two requests of the split auto write; a later
+    # request used to clear the dirty flag, so that set was never written.
+    sec.test("a set between the requests of a split auto write reaches the server, 130 holding registers (Modbus)",
+              [exe("test_modbus_split_write"), "--late-set", "--type=hr", "--total=140", "--last=130", mb_ops_base], F,
+              server=mb_fault_server("--holding-registers=140", "--delay-ms=200"))
+    sec.test("a set between the requests of a split auto write reaches the server, 1973 coils (Modbus)",
+              [exe("test_modbus_split_write"), "--late-set", "--type=co", "--total=2000", "--last=1973", mb_ops_base], F,
+              server=mb_fault_server("--coils=2000", "--delay-ms=200"))
     sec.test("data written during auto-sync reads reaches the server (Modbus)",
               [exe("test_modbus_ops"), "--mode=auto-dirty", mb_ops_base], F, server=mb_fault_server())
     sec.test("auto-sync read and write on one tag (Modbus)",
