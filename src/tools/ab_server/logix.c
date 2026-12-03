@@ -126,7 +126,7 @@ byte_slice_t logix_list_tags(cip_request_t *req, byte_slice_t out, plc_s *plc) {
         if(instance < req->instance) { continue; }
 
         /* a Micro800 leaves its BOOL arrays out of the listing. */
-        if(plc->plc_type == PLC_MICRO800 && tag->tag_type == TAG_CIP_TYPE_BOOL && num_dims(tag) > 0) { continue; }
+        if(plc->plc_type == PLC_MICRO800 && tag->tag_type == TAG_CIP_TYPE_DWORD) { continue; }
 
         trial = byte_slice_write_u32_le(trial, instance);
 

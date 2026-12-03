@@ -266,7 +266,9 @@ void usage(void) {
                     "            REAL   - 4-byte floating point number.  Requires array size(s).\n"
                     "            LREAL  - 8-byte floating point number.  Requires array size(s).\n"
                     "            STRING - 82-byte string.  Requires array size(s).\n"
-                    "            BOOL   - 1-byte boolean value.  Requires array size(s).\n"
+                    "            BOOL   - 1-byte boolean value.  Requires array size(s).  On ControlLogix\n"
+                    "                     and Micro800 an array is DWORD (0xD3), 4 bytes per element; on\n"
+                    "                     Omron the bits are packed into 2-byte words.\n"
                     "\n"
                     "        <sizes> field is one or more (up to 3) numbers separated by commas.\n"
                     "\n"
@@ -1184,6 +1186,21 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
         tag->dimensions[2] = 1;
     }
 
+    /*
+     * On the wire a Rockwell BOOL[N] is type 0xD3 with a full 32-bit word for each BOOL, and it
+     * is listed that way (seen on a ControlLogix, 2026-12-01; Micro800 assumed the same).  An
+     * Omron BOOL[N] is type 0xC1 with the bits packed.  NAME:BOOL[1] stays a scalar BOOL.
+     */
+    if(tag->tag_type == TAG_CIP_TYPE_BOOL && (tag->num_dimensions > 1 || tag->dimensions[0] > 1)) {
+        if(plc->plc_type == PLC_CONTROL_LOGIX || plc->plc_type == PLC_MICRO800) {
+            tag->tag_type = TAG_CIP_TYPE_DWORD;
+            tag->elem_size = 4;
+            tag->type_info[0] = (uint8_t)(TAG_CIP_TYPE_DWORD & 0xFF);
+        } else if(plc->plc_type == PLC_OMRON) {
+            tag->packed_bits = true;
+        }
+    }
+
     /* copy the tag name */
     tag->name = strdup(tag_name);
     if(!tag->name) {
@@ -1243,6 +1260,9 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
             free(tag->name);
             exit(1);
         }
+
+        /* ponytail: the buffer keeps a byte per BOOL; only the packed size is ever used. */
+        if(tag->packed_bits) { tag->data_size = ((tag->elem_count + 15) / 16) * 2; }
     }
 
     log_info("Processed \"%s\" into tag %s of type %x with dimensions (%zu, %zu, %zu).", tag_str, tag->name, tag->tag_type,

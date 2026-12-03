@@ -607,14 +607,15 @@ def build_manifest() -> Manifest:
         args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
                        "--udt=Point:x:DINT,y:REAL,z:INT", f"--udt=Big:{big_members}",
                        "--tag=TestString:STRING[4]", "--tag=P:Point[1]", "--tag=Pts:Point[5]", "--tag=B:Big[1]",
-                       "--tag=Grid:INT[2,3]"]
+                       "--tag=Grid:INT[2,3]", "--tag=Bits:BOOL[64]"]
                       + [f"--tag=Long_Tag_Name_For_Listing_{i:02d}:DINT[1]" for i in range(40)],
         startup_wait_s=1,
     )
     # no plc: Identity names it, and the tag strings carry it.
     list_tags_cip_tests(sec, "AB ControlLogix", "protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0",
                         r'(?=.*"name":"Point","instance_size")(?=.*"name":"Big","instance_size")'
-                        r'(?=.*"name":"STRING","instance_size")(?=.*&path=1,0&plc=ControlLogix&elem_count=6&name=Grid")',
+                        r'(?=.*"name":"STRING","instance_size")(?=.*&path=1,0&plc=ControlLogix&elem_count=6&name=Grid")'
+                        r'(?=.*"name":"Bits","instance_id":\d+,"type":\{"kind":"atomic","code":211,"name":"DWORD"\},"elem_size":4,"dims":\[64\])',
                         server=listing_server)
     sec.test("list_tags_cip refuses a name in --tag",
               [exe("list_tags_cip"), "--tag=protocol=ab-eip&gateway=127.0.0.1&path=1,0&Name=@tags"], F,
@@ -1572,6 +1573,45 @@ def build_manifest() -> Manifest:
                         r'(?=.*"name":"TestDINTArray","instance_id":\d+,"type":\{[^}]*\},"elem_size":4,"dims":\[10\],'
                         r'"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=18,127\.0\.0\.1&plc=omron-njnx&elem_count=10&name=TestDINTArray")'
                         r'(?=.*"name":"Point","instance_size":12,"fields":\[\{"name":"x","offset":0,.*"name":"z","offset":8,)')
+
+    # An Omron packs a BOOL array and replies in whole 2-byte words: 17 BOOLs are 4 bytes.
+    obool = sec.test("Omron BOOL[17] reads as 4 packed bytes",
+                     [exe("tag_rw2"), "--type=uint8",
+                      f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=17&name=B17"], F,
+                     server=ServerSpec(exe_path=exe("ab_server"),
+                                       args_template=["--debug", "--plc=Omron", "--port={PORT}", "--tag=B17:BOOL[17]"],
+                                       startup_wait_s=1))
+    for idx, n in ((3, 1), (4, 0)):
+        sec.test(f"check: the Omron BOOL[17] read has {n} data[{idx}]", None, F, depends_on=obool.id, ports_needed=0,
+                 check=CheckSpec(log_file=obool.log_file, pattern=rf"^data\[{idx}\]=", expected=n))
+    # The whole array is written as the packed bytes it reads as.
+    sec.test("Omron BOOL[17] writes as 4 packed bytes",
+             [exe("tag_rw2"), "--type=uint8",
+              f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=17&name=B17",
+              "--write=165,3,1,0", "--check"], F,
+             server=ServerSpec(exe_path=exe("ab_server"),
+                               args_template=["--debug", "--plc=Omron", "--port={PORT}", "--tag=B17:BOOL[17]"],
+                               startup_wait_s=1))
+    # One element is written as one byte, type BOOL; --check reads that element back.
+    sec.test("Omron BOOL[17] element 5 writes as one byte",
+             [exe("tag_rw2"), "--type=uint8",
+              f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=B17[5]",
+              "--write=1", "--check"], F,
+             server=ServerSpec(exe_path=exe("ab_server"),
+                               args_template=["--debug", "--plc=Omron", "--port={PORT}", "--tag=B17:BOOL[17]"],
+                               startup_wait_s=1))
+    # One element of it is one byte holding that bit, still type BOOL.  --random-fill=7 makes byte 0
+    # 0xE7, so B17[2] is 1 and B17[3] is 0.
+    for idx, val in ((2, 1), (3, 0)):
+        one = sec.test(f"Omron BOOL[17] element {idx} reads as one byte",
+                       [exe("tag_rw2"), "--type=uint8",
+                        f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=B17[{idx}]"], F,
+                       server=ServerSpec(exe_path=exe("ab_server"),
+                                         args_template=["--debug", "--plc=Omron", "--port={PORT}", "--tag=B17:BOOL[17]",
+                                                        "--random-fill=7"],
+                                         startup_wait_s=1))
+        sec.test(f"check: Omron BOOL[17] element {idx} is the one byte {val}", None, F, depends_on=one.id, ports_needed=0,
+                 check=CheckSpec(log_file=one.log_file, pattern=rf"^data\[0\]={val} |^data\[1\]=", expected=1))
 
     # R1 and R2: two reads of one @tags handle agree, and elem_count is the number of entries.
     # ab_server has no Logix listing, so the Rockwell side of this runs on hardware.

@@ -99,7 +99,11 @@ static byte_slice_t multiple_service(cip_request_t *req, byte_slice_t out, plc_s
 static byte_slice_t read_tag(cip_request_t *req, byte_slice_t out, plc_s *plc);
 static byte_slice_t read_tag_data(cip_request_t *req, byte_slice_t out, plc_s *plc, tag_def_s *tag, uint32_t num_indexes,
                                   uint32_t *indexes, uint16_t element_count, uint32_t fragment_offset);
+static byte_slice_t read_packed_bit(cip_request_t *req, byte_slice_t out, tag_def_s *tag, uint32_t num_indexes,
+                                   uint32_t *indexes, uint16_t element_count);
 static byte_slice_t write_tag(cip_request_t *req, byte_slice_t out, plc_s *plc);
+static byte_slice_t write_packed_bit(cip_request_t *req, byte_slice_t out, tag_def_s *tag, uint32_t num_indexes,
+                                    uint32_t *indexes, uint16_t element_count, byte_slice_t data);
 static byte_slice_t read_modify_write(cip_request_t *req, byte_slice_t out, plc_s *plc);
 static void record_latency(tag_def_s *tag, int64_t start_us);
 
@@ -863,6 +867,8 @@ static byte_slice_t read_tag_data(cip_request_t *req, byte_slice_t out, plc_s *p
     bool partial = false;
     bool endless_fragmentation = false;
 
+    if(tag->packed_bits && num_indexes > 0) { return read_packed_bit(req, out, tag, num_indexes, indexes, element_count); }
+
     /* get the starting offset of the request, checks against tag size. */
     if(!calculate_request_start_and_end_offsets(tag, num_indexes, indexes, element_count, &start, &end)) {
         log_info("Unable to calculate the starting offset of the read request!");
@@ -944,6 +950,63 @@ static byte_slice_t read_tag_data(cip_request_t *req, byte_slice_t out, plc_s *p
 }
 
 
+/*
+ * One element of an Omron BOOL array: an Omron replies with type BOOL (0xC1) and one byte.
+ * ponytail: one element of a one-dimensional array; the byte is assumed 0 or 1, as for a scalar BOOL.
+ */
+static byte_slice_t read_packed_bit(cip_request_t *req, byte_slice_t out, tag_def_s *tag, uint32_t num_indexes,
+                                   uint32_t *indexes, uint16_t element_count) {
+    uint8_t value = 0;
+    byte_slice_t data = {0};
+
+    if(num_indexes != 1 || element_count != 1 || indexes[0] >= tag->elem_count) {
+        log_info("Only one element of the packed BOOL array %s can be read by index!", tag->name);
+        return cip_write_reply_header(out, req->service, CIP_ERR_INVALID_PARAM, false, 0);
+    }
+
+    critical_block(tag->data_mutex) { value = (uint8_t)((tag->data[indexes[0] / 8] >> (indexes[0] % 8)) & 1); }
+
+    data = cip_write_reply_header(out, req->service, CIP_OK, false, 0);
+    data = byte_slice_write_bytes(data, tag->type_info, (int32_t)tag->type_info_size);
+    data = byte_slice_write_u8(data, value);
+
+    if(byte_slice_has_error(data)) { return cip_write_reply_header(out, req->service, CIP_ERR_REPLY_TOO_LARGE, false, 0); }
+
+    return data;
+}
+
+
+/*
+ * One element of an Omron BOOL array: type BOOL (0xC1), count 1 and one byte, nonzero for true.
+ * ponytail: as read_packed_bit(), one element of a one-dimensional array; not yet seen on hardware.
+ */
+static byte_slice_t write_packed_bit(cip_request_t *req, byte_slice_t out, tag_def_s *tag, uint32_t num_indexes,
+                                    uint32_t *indexes, uint16_t element_count, byte_slice_t data) {
+    uint8_t value = 0;
+    uint8_t mask = 0;
+
+    data = byte_slice_read_u8(data, &value);
+    data = byte_slice_end(data);
+
+    if(byte_slice_has_error(data) || num_indexes != 1 || element_count != 1 || indexes[0] >= tag->elem_count) {
+        log_info("Only one byte for one element of the packed BOOL array %s can be written by index!", tag->name);
+        return cip_write_reply_header(out, req->service, CIP_ERR_INVALID_PARAM, false, 0);
+    }
+
+    mask = (uint8_t)(1u << (indexes[0] % 8));
+
+    critical_block(tag->data_mutex) {
+        if(value) {
+            tag->data[indexes[0] / 8] |= mask;
+        } else {
+            tag->data[indexes[0] / 8] &= (uint8_t)~mask;
+        }
+    }
+
+    return cip_write_reply_header(out, req->service, CIP_OK, false, 0);
+}
+
+
 /* ponytail: separate atomics, so a concurrent update can be lost; fine for statistics. */
 static void record_latency(tag_def_s *tag, int64_t start_us) {
     int64_t latency = util_time_us() - start_us;
@@ -1008,6 +1071,10 @@ static byte_slice_t write_tag(cip_request_t *req, byte_slice_t out, plc_s *plc) 
     if(byte_slice_compare(type_info, byte_slice_make(tag->type_info, (int32_t)tag->type_info_size), INT32_MAX) != 0) {
         log_info("Request element type does not match tag type!");
         return cip_write_reply_header(out, req->service, CIP_ERR_INVALID_PARAM, false, 0);
+    }
+
+    if(tag->packed_bits && num_indexes > 0) {
+        return write_packed_bit(req, out, tag, num_indexes, indexes, element_count, in);
     }
 
     if(tag->variable_elements) {
@@ -1401,8 +1468,20 @@ bool calculate_request_start_and_end_offsets(tag_def_s *tag, uint32_t num_indexe
      * Note that these are absolute for the whole request.
      * Not for the fragment if there is one.
      */
-    *request_start_byte_offset = element_offset * tag->elem_size;
-    *request_end_byte_offset = *request_start_byte_offset + (request_element_count * tag->elem_size);
+    if(tag->packed_bits) {
+        /* whole-array access only; read_packed_bit() and write_packed_bit() take one element. */
+        if(num_indexes > 0) {
+            log_info("Indexed access to the packed BOOL array %s is not supported here!", tag->name);
+            return false;
+        }
+
+        tag_size = tag->data_size;
+        *request_start_byte_offset = 0;
+        *request_end_byte_offset = (((size_t)request_element_count + 15) / 16) * 2;
+    } else {
+        *request_start_byte_offset = element_offset * tag->elem_size;
+        *request_end_byte_offset = *request_start_byte_offset + (request_element_count * tag->elem_size);
+    }
 
     log_info("Request start byte offset: %d", *request_start_byte_offset);
     log_info("Request end byte offset: %d", *request_end_byte_offset);

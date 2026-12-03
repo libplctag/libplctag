@@ -50,6 +50,7 @@ typedef uint16_t tag_type_t;
 #define TAG_CIP_TYPE_LINT ((tag_type_t)0x00C5)  /* Signed 64–bit integer value */
 #define TAG_CIP_TYPE_REAL ((tag_type_t)0x00CA)  /* 32–bit floating point value, IEEE format */
 #define TAG_CIP_TYPE_LREAL ((tag_type_t)0x00CB) /* 64–bit floating point value, IEEE format */
+#define TAG_CIP_TYPE_DWORD ((tag_type_t)0x00D3) /* 32-bit bit string: what Logix makes a BOOL array of. */
 #define TAG_CIP_TYPE_STRING ((tag_type_t)0x00D0) /* CIP STRING: 2-byte count word + 82 chars = 84 bytes. */
 
 /*
@@ -198,6 +199,12 @@ struct tag_def_s {
      * TAG_CIP_STRING_COUNT_WORD_BYTES above.
      */
     bool variable_elements;
+
+    /*
+     * An Omron BOOL array: the bits are packed into bytes and a read returns them in whole 2-byte
+     * words, 6 BOOLs in 2 bytes, 17 in 4.  data_size is that packed size.
+     */
+    bool packed_bits;
     size_t data_size;
 
     /* width of the count word ahead of each element when variable_elements is set. */

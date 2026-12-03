@@ -924,6 +924,14 @@ static int check_read_status(ab_tag_p tag) {
 
                     tag->encoded_type_info_size = type_length;
                     mem_copy(tag->encoded_type_info, data, tag->encoded_type_info_size);
+
+                    /*
+                     * A BOOL array.  Rockwell sends it as DWORD with a 32-bit word per BOOL; an Omron
+                     * as BOOL with the bits packed, which is the only way more than one BOOL comes back.
+                     */
+                    if(*data == AB_CIP_DATA_DWORD || (*data == AB_CIP_DATA_BIT && tag->elem_count > 1)) {
+                        tag->elem_type = AB_TYPE_BOOL_ARRAY;
+                    }
                 } else {
                     pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "Unsupported data type returned, type byte=0x%02x",
                            *data);
@@ -1181,23 +1189,27 @@ int calculate_write_data_per_packet(ab_tag_p tag) {
 
     int elements_per_packet = 0;
     int element_size = 0;
+    int unit_size = tag->elem_size;
+
+    /* an Omron BOOL array is packed bits, and the write sends those bytes, so the unit is a byte. */
+    if(tag->elem_type == AB_TYPE_BOOL_ARRAY && tag->encoded_type_info[0] == AB_CIP_DATA_BIT) { unit_size = 1; }
 
     /*
-     * elem_size is derived from the PLC's response as tag->size / tag->elem_count, so a PLC
-     * that returns fewer bytes than the tag has elements drives it to zero.  It is the
-     * divisor below, so check it here.
+     * Otherwise elem_size is derived from the PLC's response as tag->size / tag->elem_count, so a
+     * PLC that returns fewer bytes than the tag has elements drives it to zero.  It is the divisor
+     * below, so check it here.
      */
-    if(tag->elem_size <= 0) {
+    if(unit_size <= 0) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "Tag element size of %d bytes is not usable!", tag->elem_size);
         return PLCTAG_ERR_BAD_PARAM;
     }
 
     /* if the tag size is less than 8 bytes, then use a multiple of the tag size.  Otherwise use
     8 bytes as the unit */
-    if(tag->elem_size < 8) {
-        elements_per_packet = data_per_packet / tag->elem_size;
-        data_per_packet = elements_per_packet * tag->elem_size;
-        element_size = tag->elem_size;
+    if(unit_size < 8) {
+        elements_per_packet = data_per_packet / unit_size;
+        data_per_packet = elements_per_packet * unit_size;
+        element_size = unit_size;
         pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_DETAIL, tag->tag_id, "Using tag size %d bytes for element size.", element_size);
     } else {
         /* round down to the nearest multiple of 8 bytes */

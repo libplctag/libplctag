@@ -55,6 +55,7 @@
 ### Fixed
 
 - #672: Omron fragment handling.
+- Writing a whole Omron BOOL array failed with `PLCTAG_ERR_BAD_PARAM`; the packed bits it reads back are now written as they are.
 - #673: session create race.
 - #675: livelock when the peer closes the socket during Forward Open.
 - #677: sockets were inheritable by child processes (Windows `WSA_FLAG_NO_HANDLE_INHERIT`, POSIX `SOCK_CLOEXEC`/`FD_CLOEXEC`), so a destroyed tag's connection stayed open while a child ran.
@@ -91,6 +92,7 @@
 - `--delay-ms` replaces `--delay` and takes fractions of a millisecond.
 - `--random-fill` fills tags with random data.
 - `--reject_fo` is removed.
+- BOOL arrays go on the wire as the PLCs send them: type DWORD (0xD3) with a 32-bit word per BOOL on ControlLogix and Micro800, packed bits in whole 2-byte words on Omron, and one byte for one element.
 
 ### modbus_server
 

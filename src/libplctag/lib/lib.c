@@ -738,7 +738,16 @@ THREAD_FUNC(tag_tickler_func) {
 
         int num_active_tags = vector_length(active_tags);
 
-        for(int tag_index = 0; tag_index < num_active_tags; tag_index++) {
+        /*
+         * Start each pass at a random tag.  The tags first in a pass queue their requests first,
+         * and when a round trip takes longer than a pass those go out a whole exchange ahead of
+         * the rest.  A fixed order gives the same tags that lead on every pass; a random start
+         * spreads it evenly however many tags there are.
+         */
+        int first_index = num_active_tags > 0 ? (int)random_u64((uint64_t)num_active_tags) : 0;
+
+        for(int pass_index = 0; pass_index < num_active_tags; pass_index++) {
+            int tag_index = (first_index + pass_index) % num_active_tags;
             plc_tag_p tag = vector_get(active_tags, tag_index);
             bool idle_expired = false;
 
