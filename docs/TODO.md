@@ -143,3 +143,31 @@ Find them with `perl -ne 'print "$ARGV:$.: $_" if /[^\x00-\x7F]/; close ARGV if 
 
 Every decision, table and format has one implementation.  Some still have more than one: `ab_server` implements
 CIP and PCCC on its own, and keeps its own copy of `random_u64()`.  Converge them.
+
+## Internal status returns are not `plctag_error_code_t`
+
+**Added:** 2026-12-03
+
+Inside the library, a function that returns a status returns `plctag_error_code_t`.  Public API functions and publicly
+visible definitions, such as callback function types, keep `int32_t`.  No function does this yet: about 726 function
+definitions in `src/libplctag`, `src/utils` and `src/platform` return `int` or `int32_t`, and none return
+`plctag_error_code_t`.  Not every one of them returns a status; some return a count, a size or a value, and those stay
+as they are.  Convert the status returns module by module, each one with its declarations in the module's header.
+
+## Bare `int`, `short`, `long` and `unsigned` still in internal code
+
+**Added:** 2026-12-03
+
+Use only explicitly sized integers, `size_t` for indexes, `bool` for flags and enum type names for enums.  About 1860
+lines in `src/libplctag` (1466), `src/platform` (285) and `src/utils` (111) still use `int`, `short`, `long` or
+`unsigned` (found with `grep -rE "\b(int|short|long|unsigned)\b"`, comments excluded).  Search for them and fix each
+one.
+
+Some uses cannot change:
+
+- POSIX, Windows and C library APIs that take or return `int`: `socket()`, `close()`, `select()`, `poll()`,
+  `setsockopt()`, `errno`, `snprintf()` and the like.  Keep `int` at the call, and convert to a sized type next to it.
+- The public API in `src/libplctag/lib/libplctag.h`, whose `int` parameters and returns are part of the ABI.
+
+Status returns are covered by "Internal status returns are not `plctag_error_code_t`" above; do the two together where
+they touch the same function.
