@@ -204,6 +204,26 @@ int main(int argc, char **argv) {
         usage(argv[0]);
     }
 
+    /* Emulated targets (qemu-user) cannot keep many tags on a short period.  Stretch the
+       auto_sync_read_ms period and the duration together (same knob as test_auto_read), so
+       each tag's read count, and with it the +/-1 fairness band, stays what it is natively. */
+    char scaled_tag[1024];
+    const char *period_scale_env = getenv("LIBPLCTAG_TEST_PERIOD_SCALE");
+    int period_scale = period_scale_env ? atoi(period_scale_env) : 1;
+    const char *period_attr = strstr(tag_string, "auto_sync_read_ms=");
+    if(period_scale > 1 && period_attr) {
+        char *rest = NULL;
+        long period = strtol(period_attr + 18, &rest, 10);
+        int len = snprintf(scaled_tag, sizeof(scaled_tag), "%.*sauto_sync_read_ms=%ld%s", (int)(period_attr - tag_string),
+                           tag_string, period * period_scale, rest);
+        if(len < 0 || (size_t)len >= sizeof(scaled_tag)) {
+            fprintf(stderr, "Error: tag string too long to scale its period!\n");
+            return 1;
+        }
+        tag_string = scaled_tag;
+        test_duration_secs *= period_scale;
+    }
+
     int test_duration_ms = test_duration_secs * 1000;
 
     /* Allocate dynamic arrays */

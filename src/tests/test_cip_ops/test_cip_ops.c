@@ -51,6 +51,9 @@
  *                          or write is in flight, and work once it ends.  Needs a server delay.
  *   read-cache             an async read fills the read cache, and cache hits do not restart its
  *                          window, so a tag read faster than read_cache_ms still reaches the PLC (#683).
+ *   late-set               a set that lands while a fragmented auto write is between its requests
+ *                          reaches the PLC through a follow-up write.  Needs a server delay longer
+ *                          than LATE_SET_WAIT_MS, and TestBigArray larger than one request.
  *
  * Every tag is an element of TestBigArray, a DINT array the simulator must provide with at
  * least --count elements.  The test writes element i as i * 3 + 1 first, so each read checks
@@ -77,6 +80,9 @@
 #define CACHE_MS (500)
 #define CACHE_RUN_MS (1600)
 #define CACHE_POLL_MS (100)
+#define LATE_SET_ELEMS (2000)
+#define LATE_SET_WAIT_MS (100)
+#define AUTO_WRITE_MS (20)
 
 static int32_t run_abort_packed(const char *base, int32_t count);
 static int32_t run_destroy_in_flight(const char *base, int32_t count);
@@ -84,6 +90,7 @@ static int32_t run_many_tags(const char *base, int32_t count);
 static int32_t run_callback_holds_mutex(const char *base);
 static int32_t run_set_size_busy(const char *base);
 static int32_t run_read_cache(const char *base);
+static int32_t run_late_set(const char *base);
 static int32_t write_values(const char *base, int32_t count);
 static int32_t create_elem(const char *base, int32_t index, int32_t timeout);
 static int32_t wait_not_pending(const int32_t *ids, int32_t count, int32_t timeout_ms);
@@ -94,6 +101,7 @@ static int32_t ids[MAX_TAGS];
 
 static compat_atomic_int32_t callback_armed;
 static compat_atomic_int32_t callback_slept;
+static compat_atomic_int32_t writes_started;
 static compat_atomic_int32_t writes_completed;
 static compat_atomic_int32_t reads_completed;
 
@@ -118,7 +126,7 @@ int main(int argc, char **argv) {
     }
 
     if(!mode || !base || count < 2 || count > MAX_TAGS) {
-        printf("Usage: test_cip_ops --mode=<abort-packed|destroy-in-flight|many-tags|callback-holds-mutex|set-size-busy|read-cache> "
+        printf("Usage: test_cip_ops --mode=<abort-packed|destroy-in-flight|many-tags|callback-holds-mutex|set-size-busy|read-cache|late-set> "
                "--base=\"<tag string>\" [--count=2..%d]\n",
                MAX_TAGS);
         return 1;
@@ -143,6 +151,8 @@ int main(int argc, char **argv) {
         failures = run_set_size_busy(base);
     } else if(strcmp(mode, "read-cache") == 0) {
         failures = run_read_cache(base);
+    } else if(strcmp(mode, "late-set") == 0) {
+        failures = run_late_set(base);
     } else {
         printf("Unknown mode \"%s\"!\n", mode);
         return 1;
@@ -363,6 +373,7 @@ static void callback(int32_t tag_id, int event, int status, void *userdata) {
         compat_atomic_store_int32(&callback_slept, 1);
     }
 
+    if(event == PLCTAG_EVENT_WRITE_STARTED) { compat_atomic_add_int32(&writes_started, 1); }
     if(event == PLCTAG_EVENT_WRITE_COMPLETED) { compat_atomic_add_int32(&writes_completed, 1); }
 
     /* a cache hit raises READ_STARTED only, so this counts reads that reached the PLC. */
@@ -575,5 +586,75 @@ static int32_t run_read_cache(const char *base) {
 
     plc_tag_destroy(id);
 
+    return failures;
+}
+
+
+/* The whole of TestBigArray needs more than one write request.  Every element is set, the auto
+ * write starts, and once its first request is on the wire (the server holds the reply) element 0
+ * is set again.  That set must reach the PLC through a follow-up write. */
+static int32_t run_late_set(const char *base) {
+    char attrs[ATTR_LEN];
+    int32_t write_id = 0;
+    int32_t read_id = 0;
+    int32_t rc = PLCTAG_STATUS_OK;
+    int32_t failures = 1;
+    int32_t started_target = 0;
+    int32_t bad = 0;
+    int64_t deadline = 0;
+    const int32_t new_value = 5;
+    const int32_t late_value = 9;
+
+    compat_snprintf(attrs, sizeof(attrs), "%s&elem_count=%d&name=TestBigArray&auto_sync_write_ms=%d", base, LATE_SET_ELEMS,
+                    AUTO_WRITE_MS);
+    write_id = plc_tag_create_ex(attrs, callback, NULL, DATA_TIMEOUT);
+    compat_snprintf(attrs, sizeof(attrs), "%s&elem_count=%d&name=TestBigArray", base, LATE_SET_ELEMS);
+    read_id = plc_tag_create(attrs, DATA_TIMEOUT);
+    if(write_id < 0 || read_id < 0) {
+        printf("ERROR: creating the late-set tags: %s / %s\n", plc_tag_decode_error(write_id), plc_tag_decode_error(read_id));
+        goto done;
+    }
+
+    started_target = compat_atomic_load_int32(&writes_started) + 1;
+    for(int32_t i = 0; i < LATE_SET_ELEMS; i++) { plc_tag_set_int32(write_id, i * 4, new_value); }
+
+    deadline = compat_time_ms() + DATA_TIMEOUT;
+    while(compat_atomic_load_int32(&writes_started) < started_target) {
+        if(compat_time_ms() > deadline) {
+            printf("ERROR: the auto write never started.\n");
+            goto done;
+        }
+        compat_sleep_ms(5, NULL);
+    }
+
+    /* STARTED comes when the write is queued; give the first request time to go out. */
+    compat_sleep_ms(LATE_SET_WAIT_MS, NULL);
+    plc_tag_set_int32(write_id, 0, late_value);
+
+    /* the follow-up write is not in flight when the first completes, so poll the PLC. */
+    deadline = compat_time_ms() + MANY_TIMEOUT;
+    do {
+        rc = plc_tag_read(read_id, DATA_TIMEOUT);
+        if(rc != PLCTAG_STATUS_OK) {
+            printf("ERROR: reading TestBigArray back: %s\n", plc_tag_decode_error(rc));
+            goto done;
+        }
+        bad = (plc_tag_get_int32(read_id, 0) != late_value);
+        for(int32_t i = 1; i < LATE_SET_ELEMS; i++) { bad += (plc_tag_get_int32(read_id, i * 4) != new_value); }
+    } while(bad && compat_time_ms() < deadline);
+
+    if(bad) {
+        printf("FAIL: %" PRId32 " element(s) wrong; element 0 holds %" PRId32 ", set to %" PRId32
+               " after the write's first request went out.\n",
+               bad, plc_tag_get_int32(read_id, 0), late_value);
+    } else {
+        printf("OK: the late set of element 0 reached the PLC, with %" PRId32 " write(s) started.\n",
+               compat_atomic_load_int32(&writes_started));
+        failures = 0;
+    }
+
+done:
+    if(write_id >= 0) { plc_tag_destroy(write_id); }
+    if(read_id >= 0) { plc_tag_destroy(read_id); }
     return failures;
 }

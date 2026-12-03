@@ -212,6 +212,17 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Emulated targets (qemu-user) cannot sustain the shortest periods, so the caller can
+       stretch them rather than loosen the pass floor.  The duration stretches too, so every
+       period keeps its native expected read count.  shortcut: --periods only; the
+       single-period auto_sync_read_ms in the tag string is not scaled. */
+    const char *period_scale_env = getenv("LIBPLCTAG_TEST_PERIOD_SCALE");
+    int period_scale = period_scale_env ? atoi(period_scale_env) : 1;
+    if(period_scale > 1 && num_periods > 0) {
+        for(int p = 0; p < num_periods; p++) { periods[p] *= period_scale; }
+        duration_s *= period_scale;
+    }
+
     if(!tag_string) {
         fprintf(stderr, "Error: --tag is required.\n");
         usage(argv[0]);

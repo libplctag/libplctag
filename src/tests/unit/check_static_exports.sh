@@ -17,9 +17,10 @@ if [ "$(uname)" = "Darwin" ]; then
     exported=$(echo "$syms" | grep -v "(undefined)" | grep ") external _plc_tag_")
     hidden=$(echo "$syms" | grep -c "private external _plc_tag_create$")
 else
+    # Name is $NF, not $8: ppc64le inserts a "[<localentry>: N]" column after Vis.
     syms=$(readelf -sW "$lib") || exit 1
-    exported=$(echo "$syms" | awk '$5 == "GLOBAL" && $6 == "DEFAULT" && $7 != "UND" && $8 ~ /^plc_tag_/')
-    hidden=$(echo "$syms" | awk '$5 == "GLOBAL" && $6 == "HIDDEN" && $7 != "UND" && $8 == "plc_tag_create"' | wc -l)
+    exported=$(echo "$syms" | awk '$5 == "GLOBAL" && $6 == "DEFAULT" && !/ UND / && $NF ~ /^plc_tag_/')
+    hidden=$(echo "$syms" | awk '$5 == "GLOBAL" && $6 == "HIDDEN" && !/ UND / && $NF == "plc_tag_create"' | wc -l)
 fi
 
 if [ -n "$exported" ]; then
