@@ -148,7 +148,7 @@ jobs:
             zip -r "../${{ env.ARTIFACT }}_dev.zip" libplctag.*
 
             # Create tools ZIP with library and tools (for backward compatibility)
-            zip -r "../${{ env.ARTIFACT }}_tools.zip" libplctag.* ab_server list_tags_logix list_tags_micro8x0
+            zip -r "../${{ env.ARTIFACT }}_tools.zip" libplctag.* ab_server list_tags_cip
           else
             # Create basic ZIP with just binaries for other configurations
             zip -r "../${{ env.ARTIFACT }}_bin.zip" .
@@ -287,7 +287,7 @@ jobs:
           zip -r "../${{ env.ARTIFACT }}_dev.zip" libplctag.*
 
           # Create tools ZIP with library and tools
-          zip -r "../${{ env.ARTIFACT }}_tools.zip" libplctag.* ab_server list_tags_logix list_tags_micro8x0
+          zip -r "../${{ env.ARTIFACT }}_tools.zip" libplctag.* ab_server list_tags_cip
 
           # Create full ZIP with all binaries
           zip -r "../${{ env.ARTIFACT }}.zip" .
@@ -943,7 +943,7 @@ jobs:
           7z a -tzip "../${{ env.ARTIFACT }}_dev.zip" libplctag.* plctag.*
 
           # Create tools ZIP with library and tools
-          7z a -tzip "../${{ env.ARTIFACT }}_tools.zip" libplctag.* plctag.* ab_server.exe list_tags_logix.exe list_tags_micro8x0.exe
+          7z a -tzip "../${{ env.ARTIFACT }}_tools.zip" libplctag.* plctag.* ab_server.exe list_tags_cip.exe
 
           # Create full ZIP with all binaries
           7z a -tzip "../${{ env.ARTIFACT }}.zip" *
@@ -1107,7 +1107,7 @@ jobs:
           zip -r "../${{ env.ARTIFACT }}_dev.zip" libplctag.*
 
           # Create tools ZIP with library and tools
-          zip -r "../${{ env.ARTIFACT }}_tools.zip" libplctag.* ab_server list_tags_logix list_tags_micro8x0
+          zip -r "../${{ env.ARTIFACT }}_tools.zip" libplctag.* ab_server list_tags_cip
 
           # Create full ZIP with all binaries
           zip -r "../${{ env.ARTIFACT }}.zip" .

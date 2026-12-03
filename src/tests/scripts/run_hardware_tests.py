@@ -177,11 +177,11 @@ def test(name: str, cmd: list[str], *, expect_error: Optional[str] = None, group
 REQUIRED_EXECUTABLES = [
     "tag_rw2", "test_special", "test_tag_attributes", "test_tag_type_attribute",
     "string_standard", "string_non_standard_udt", "test_string", "test_idle_disconnect",
-    "test_raw_cip", "list_tags_logix", "get_identity", "identity_shared", "test_connection_tag",
+    "test_raw_cip", "list_tags_cip", "get_identity", "identity_shared", "test_connection_tag",
     "test_write_before_read", "thread_stress", "test_bit_write", "test_callback_destroy", "test_request_churn",
     "test_cip_ops", "test_timeout_next", "test_parallel_write", "test_auto_destroy", "test_find_or_create_tag",
     "test_tag_listing_reread", "test_create_fail_callback", "perf_benchmark", "test_reconnect_cycles",
-    "test_conn_stats",
+    "test_conn_stats", "test_data_format",
 ]
 
 
@@ -502,7 +502,7 @@ def build_manifest() -> list[Test]:
              [exe("test_raw_cip"),
               f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=@raw",
               "--read=TestBigArray", "--count=4"]),
-        test("tag listing", [exe("list_tags_logix"), logix_gw, logix_path]),
+        test("tag listing", [exe("list_tags_cip"), f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}"]),
         # @identity with no path: the request is not routed onward, so it is answered by
         # whatever device owns the gateway address.  One per distinct entry point, which is
         # every way into the lab.  The routed form, which reaches a CPU in a chassis slot,
@@ -711,11 +711,18 @@ def build_logix_matrix() -> list[Test]:
         tests.append(test(f"{target.label}: identity",
                           [exe("get_identity"),
                            f"--tag=protocol=ab_eip&gateway={gw}&path={path}&plc=generic&name=@identity&debug=3"]))
+        # program tags too, and a UDT that cannot be read is a warning, not a failure.
         tests.append(test(f"{target.label}: tag listing and UDT definitions",
-                          [exe("list_tags_logix"), gw, path]))
+                          [exe("list_tags_cip"), f"--tag=protocol=ab-eip&gateway={gw}&path={path}"]))
         # Review defect R1: a second @tags read on the same handle must describe the same listing.
         tests.append(test(f"{target.label}: tag listing read twice on one handle",
                           [exe("test_tag_listing_reread"), f"--tag={base}&name=@tags"]))
+        # data_format=json: two reads agree, the JSON has no zero byte, one entry per elem_count.
+        tests.append(test(f"{target.label}: tag listing as JSON",
+                          [exe("test_data_format"), f"--tag={base}&name=@tags&data_format=json"]))
+        tests.append(test(f"{target.label}: tag listing as JSON, PLC type from Identity",
+                          [exe("test_data_format"),
+                           f"--tag=protocol=ab-eip&gateway={gw}&path={path}&name=@tags&data_format=json"]))
         # Raw CIP is what exercises the library's own EIP and CPF framing.  List Tag Instances
         # names no tag, so it runs everywhere; both messaging modes, because the framing is
         # the only thing that differs between them.

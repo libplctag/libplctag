@@ -1,3 +1,5 @@
+#pragma once
+
 /***************************************************************************
  *   Copyright (C) 2026 by Kyle Hayes                                      *
  *   Author Kyle Hayes  kyle.hayes@gmail.com                               *
@@ -31,17 +33,33 @@
  *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
  ***************************************************************************/
 
-#pragma once
+#include <libplctag/protocols/ab/tag.h>
+#include <stdint.h>
 
-#include <libplctag/lib/tag.h>
-#include <libplctag/protocols/ab/ab_common.h>
+/* Logix symbol type bits, which the Omron listing tags fill in too. */
+#define SPECIAL_TYPE_STRUCT ((uint16_t)0x8000)
+#define SPECIAL_TYPE_SYSTEM ((uint16_t)0x1000)
+#define SPECIAL_TYPE_UDT_ID_MASK ((uint16_t)0x0FFF)
+#define SPECIAL_TYPE_ATOMIC_MASK ((uint16_t)0x00FF)
 
-extern struct tag_vtable_t eip_cip_raw_tag_vtable;
-extern tag_byte_order_t listing_tag_logix_byte_order;
+/*
+ * JSON text built up in a growing buffer.  The first error sticks in rc and every later append
+ * does nothing, so a caller appends without checking each step and checks rc once at the end.
+ */
+typedef struct {
+    uint8_t *data;
+    int32_t size;
+    int32_t capacity;
+    int32_t rc;
+} json_buf_t;
 
-/* tag creation helpers */
-// extern int setup_special_cip_tag(ab_tag_p tag, const char *name);
-extern int setup_raw_tag(ab_tag_p tag);
-extern int setup_tag_listing_tag(ab_tag_p tag, const char *name);
-extern int setup_udt_tag(ab_tag_p tag, const char *name);
-extern int setup_identity_tag(ab_tag_p tag);
+extern void json_append_text(json_buf_t *buf, const char *text);
+extern void json_append_string(json_buf_t *buf, const uint8_t *str, int32_t len);
+extern void json_append_escaped(json_buf_t *buf, const uint8_t *str, int32_t len);
+extern void json_append_uint(json_buf_t *buf, uint64_t value);
+extern void json_append_type(json_buf_t *buf, uint16_t type);
+extern int32_t json_replace_tag_data(ab_tag_p tag, json_buf_t *buf);
+
+/* little-endian reads from a listing or UDT buffer; the caller checks the bounds. */
+extern uint16_t special_get_u16(const uint8_t *data);
+extern uint32_t special_get_u32(const uint8_t *data);

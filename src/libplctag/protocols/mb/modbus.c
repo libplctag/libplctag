@@ -466,6 +466,12 @@ plc_tag_p mb_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_id, 
         return (plc_tag_p)NULL;
     }
 
+    if(attr_get_str(attribs, "data_format", NULL)) {
+        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "data_format is only supported on AB/Omron @tags and @udt/N tags!");
+        tag->status = PLCTAG_ERR_UNSUPPORTED;
+        return (plc_tag_p)tag;
+    }
+
     tag->can_auto_destroy = 1;
 
     /* find the PLC object. */
@@ -4504,6 +4510,12 @@ static plc_tag_p mb_connection_tag_create(attr attribs,
         pdebug(DEBUG_MODULE_MB_CONNECTION, DEBUG_WARN, 0, "Unable to initialize generic tag parts!");
         rc_dec(dt);
         return NULL;
+    }
+
+    if(attr_get_str(attribs, "data_format", NULL)) {
+        pdebug(DEBUG_MODULE_MB_CONNECTION, DEBUG_WARN, 0, "data_format is only supported on AB/Omron @tags and @udt/N tags!");
+        dt->status = PLCTAG_ERR_UNSUPPORTED;
+        return (plc_tag_p)dt;
     }
 
     bool plc_is_new = false;

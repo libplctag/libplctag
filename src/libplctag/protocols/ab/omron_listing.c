@@ -50,6 +50,8 @@
 #include <libplctag/protocols/ab/error_codes.h>
 #include <libplctag/protocols/ab/omron_listing.h>
 #include <libplctag/protocols/ab/session.h>
+#include <libplctag/protocols/ab/special_tags.h>
+#include <libplctag/protocols/ab/special_udt.h>
 #include <libplctag/protocols/ab/tag.h>
 #include <platform.h>
 #include <stdbool.h>
@@ -94,6 +96,7 @@
 #define UDT_MEMBER_SIZE (8)
 
 #define LOGIX_TYPE_STRUCT ((uint16_t)0x8000)
+#define LOGIX_TYPE_SYSTEM ((uint16_t)0x1000)
 #define LOGIX_TYPE_ARRAY ((uint16_t)0x2000)
 #define LOGIX_TYPE_ID_MASK ((uint16_t)0x0FFF)
 
@@ -125,6 +128,7 @@ static int parse_vto(uint8_t *data, int32_t data_size, omron_vto_t *vto);
 static int append_bytes(ab_tag_p tag, uint8_t *src, int32_t len);
 static void reset_read(ab_tag_p tag);
 static uint32_t get_u32(const uint8_t *data);
+static int encode_result(ab_tag_p tag);
 
 static struct tag_vtable_t omron_special_vtable = {
     .abort = ab_tag_vtable_abort,
@@ -257,6 +261,9 @@ static int omron_special_tickler(plc_tag_p tag_arg) {
         tag->read_in_progress = 1;
         rc = send_next_request(tag);
     }
+
+    /* the last reply is in: lay the data out as data_format asks. */
+    if(rc == PLCTAG_STATUS_OK && !tag->req) { rc = encode_result(tag); }
 
     if(rc == PLCTAG_STATUS_OK) {
         if(tag->req) { return (tag->status = (int8_t)PLCTAG_STATUS_PENDING); }
@@ -436,6 +443,9 @@ static int decode_instance_list(ab_tag_p tag, uint8_t *data, int32_t data_size) 
         mem_copy(entry, cur + 8, 4); /* the variable's instance. */
         entry[LIST_ENTRY_NAME_LEN_OFFSET] = (uint8_t)name_len;
 
+        /* a system variable carries the Logix system bit; decode_variable_attributes() keeps it. */
+        if(tag->udt_get_fields == OMRON_LIST_SYSTEM) { entry[LIST_ENTRY_TYPE_OFFSET + 1] = (uint8_t)(LOGIX_TYPE_SYSTEM >> 8); }
+
         rc = append_bytes(tag, entry, LIST_ENTRY_SIZE);
         if(rc == PLCTAG_STATUS_OK) { rc = append_bytes(tag, cur + 13, name_len); }
         if(rc != PLCTAG_STATUS_OK) { return rc; }
@@ -496,6 +506,7 @@ static int decode_variable_attributes(ab_tag_p tag, uint8_t *data, int32_t data_
     }
 
     symbol_type = (uint16_t)(symbol_type | ((uint16_t)dims << 13));
+    symbol_type = (uint16_t)(symbol_type | ((uint16_t)(entry[LIST_ENTRY_TYPE_OFFSET + 1] << 8) & LOGIX_TYPE_SYSTEM));
 
     entry[LIST_ENTRY_TYPE_OFFSET] = (uint8_t)(symbol_type & 0xFF);
     entry[LIST_ENTRY_TYPE_OFFSET + 1] = (uint8_t)(symbol_type >> 8);
@@ -699,4 +710,10 @@ static void reset_read(ab_tag_p tag) {
 
 static uint32_t get_u32(const uint8_t *data) {
     return (uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+}
+
+
+/* the listing and UDT data are laid out as the Logix ones, so their JSON encoders serve here too. */
+static int encode_result(ab_tag_p tag) {
+    return (tag->elem_type == AB_TYPE_TAG_UDT) ? special_udt_to_json(tag) : special_tags_to_json(tag);
 }
