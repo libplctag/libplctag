@@ -1188,7 +1188,7 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
 
     /*
      * On the wire a Rockwell BOOL[N] is type 0xD3 with a full 32-bit word for each BOOL, and it
-     * is listed that way (seen on a ControlLogix, 2026-12-01; Micro800 assumed the same).  An
+     * is listed that way (seen on a ControlLogix; Micro800 assumed the same).  An
      * Omron BOOL[N] is type 0xC1 with the bits packed.  NAME:BOOL[1] stays a scalar BOOL.
      */
     if(tag->tag_type == TAG_CIP_TYPE_BOOL && (tag->num_dimensions > 1 || tag->dimensions[0] > 1)) {

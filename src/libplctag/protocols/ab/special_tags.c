@@ -997,7 +997,7 @@ static int32_t append_tag_entry(json_buf_t *buf, const char *tag_string_base, co
 /*
  * ,"tag_string":"<base>&elem_count=N&name=<name>".  N is the product of the dimensions, 1 for a
  * scalar.  Logix lists a BOOL array as DWORD (0xD3) with its size in 32-bit words, so N is the
- * word count that reads it whole (seen on hardware, 2026-12-01).
+ * word count that reads it whole (seen on hardware).
  */
 static void append_tag_string(json_buf_t *buf, const char *tag_string_base, const uint8_t *entry, uint16_t num_dims) {
     uint64_t elem_count = 1;
