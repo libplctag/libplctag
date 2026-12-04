@@ -71,6 +71,12 @@
 /* the shim opens the socket plus both ends of its wake channel. */
 #define SHIM_FDS_PER_SOCKET (3)
 
+/*
+ * padding leaves FD_PAD_TARGET itself open, so the descriptors opened after it start one above it:
+ * the shim's, then the listener's accepted peer.
+ */
+#define FD_LIMIT_NEEDED (FD_PAD_TARGET + 1 + SHIM_FDS_PER_SOCKET + 1)
+
 #define TEST_TIMEOUT_MS (5000)
 
 #define PING "PING"
@@ -100,11 +106,11 @@ static bool raise_fd_limit(void) {
 
     if(getrlimit(RLIMIT_NOFILE, &limit) != 0) { return false; }
 
-    if(limit.rlim_cur >= (rlim_t)(FD_PAD_TARGET + SHIM_FDS_PER_SOCKET)) { return true; }
+    if(limit.rlim_cur >= (rlim_t)FD_LIMIT_NEEDED) { return true; }
 
-    if(limit.rlim_max != RLIM_INFINITY && limit.rlim_max < (rlim_t)(FD_PAD_TARGET + SHIM_FDS_PER_SOCKET)) { return false; }
+    if(limit.rlim_max != RLIM_INFINITY && limit.rlim_max < (rlim_t)FD_LIMIT_NEEDED) { return false; }
 
-    limit.rlim_cur = (rlim_t)(FD_PAD_TARGET + SHIM_FDS_PER_SOCKET);
+    limit.rlim_cur = (rlim_t)FD_LIMIT_NEEDED;
 
     return (setrlimit(RLIMIT_NOFILE, &limit) == 0);
 }

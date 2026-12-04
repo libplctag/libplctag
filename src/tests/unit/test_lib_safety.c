@@ -271,31 +271,35 @@ static void test_set_string_busy(void) {
     old_data = tag->data;
     old_size = tag->size;
 
-    /* count word 3, then "abc". */
-    tag->byte_order = &order;
-    tag->data = mem_alloc(7);
-    tag->size = 7;
-    tag->data[0] = 3;
-    mem_copy(&tag->data[4], "abc", 3);
-    tag->allow_field_resize = 1;
-    tag->data_is_fixed = 0;
+    /* count word 3, then "abc".  The tickler thread reads the flag bit-fields under api_mutex. */
+    critical_block(&tag->api_mutex) {
+        tag->byte_order = &order;
+        tag->data = mem_alloc(7);
+        tag->size = 7;
+        tag->data[0] = 3;
+        mem_copy(&tag->data[4], "abc", 3);
+        tag->allow_field_resize = 1;
+        tag->data_is_fixed = 0;
+    }
 
-    tag->read_in_flight = 1;
+    critical_block(&tag->api_mutex) { tag->read_in_flight = 1; }
     rc = plc_tag_set_string(id, 0, "abcdef");
     check(rc == PLCTAG_ERR_BUSY, "C4: set_string during a read returns PLCTAG_ERR_BUSY");
     check(tag->size == 7, "C4: buffer not resized during a read");
-    tag->read_in_flight = 0;
+    critical_block(&tag->api_mutex) { tag->read_in_flight = 0; }
 
     rc = plc_tag_set_string(id, 0, "abcdef");
     check(rc == PLCTAG_STATUS_OK, "C4: set_string with nothing in flight succeeds");
     check(tag->size == 10, "C4: buffer resized with nothing in flight");
 
-    (mem_free)(tag->data);
-    tag->data = old_data;
-    tag->size = old_size;
-    tag->byte_order = old_order;
-    tag->allow_field_resize = 0;
-    tag->data_is_fixed = 1;
+    critical_block(&tag->api_mutex) {
+        (mem_free)(tag->data);
+        tag->data = old_data;
+        tag->size = old_size;
+        tag->byte_order = old_order;
+        tag->allow_field_resize = 0;
+        tag->data_is_fixed = 1;
+    }
 
     rc_dec_impl(__func__, __LINE__, tag);
     plc_tag_destroy(id);
@@ -398,7 +402,8 @@ static void test_get_int64_attribute(void) {
     saved_vtable = tag->vtable;
     test_vtable = *saved_vtable;
     test_vtable.attribs = test_int64_attribs;
-    tag->vtable = &test_vtable;
+    /* the tickler thread reads tag->vtable under api_mutex. */
+    critical_block(&tag->api_mutex) { tag->vtable = &test_vtable; }
 
     check(plc_tag_get_int64_attribute(id, "test_int64", TEST_INT64_DEFAULT) == TEST_INT64_VALUE, "int64: value read whole");
     check(plc_tag_status(id) == PLCTAG_STATUS_OK, "int64: status OK after a good read");
@@ -411,7 +416,7 @@ static void test_get_int64_attribute(void) {
     check(plc_tag_get_int64_attribute(id, "test_int64_fails", TEST_INT64_DEFAULT) == TEST_INT64_DEFAULT,
           "int64: a failing getter returns the default");
 
-    tag->vtable = saved_vtable;
+    critical_block(&tag->api_mutex) { tag->vtable = saved_vtable; }
     rc_dec_impl(__func__, __LINE__, tag);
     plc_tag_destroy(id);
 }
