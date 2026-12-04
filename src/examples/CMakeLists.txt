@@ -24,6 +24,7 @@ endif()
   multithread_plc5
   multithread_plc5_dhp
   plc5
+  shared_tag
   simple
   simple_cpp
   simple_dual

@@ -28,6 +28,10 @@ multithread_plc5_dhp.c: A version of the above, but is configured to use a tag i
 plc5.c:   A simple example of direct PLC 5 access.  The PLC 5 must have Ethernet and have updated
           firmware such that it can use the limited EIP/CIP protocol needed.  Cross platform.
 
+shared_tag.c: Two parts of a program share one tag with find_or_create_tag=1, and the library
+          destroys it after it is idle with destroy_tag_after_idle_sec.  Shows what a holder sees
+          after the destroy and how it gets the tag back.  Runs against ab_server.  Cross platform.
+
 simple.c: This is a basic tag read example.  It has a hardcoded tag name
           name and path and type.  You need to change them to match your
           system.  Cross platform
