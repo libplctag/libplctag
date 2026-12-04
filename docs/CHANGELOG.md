@@ -66,7 +66,7 @@
 - #682: ab_server PCCC replies did not echo the request's requestor ID.
 - #683: `read_cache_ms` was never filled by async reads, and every cache hit restarted the window so the PLC was never read again.
 - #684: a `plc_tag_create_ex()` callback could run after create returned an error.
-- #686: Modbus writes that took several requests dropped the tail but reported success.
+- #686: Modbus writes that took several requests dropped the tail but reported success.  A change made to the tag after the first of those requests went out was lost.
 - #687: after `plc_tag_abort()` of a read in flight, the next read completed at once with `PLCTAG_STATUS_PENDING`.
 - #688: PCCC named fields (`T4:0.ACC`, `C5:0.DN`, `R6:0.LEN` ...) failed with `PLCTAG_ERR_BAD_PARAM`.
 - #689: `connection_inactivity_timeout_ms` range and clamping clarified; the setting was silently ignored on a tag joining a shared connection.
