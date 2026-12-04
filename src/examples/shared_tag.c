@@ -43,15 +43,20 @@
  * The program waits out the idle time to show what a holder sees after the destroy, and how it
  * gets the tag back.  It takes about 15 seconds.
  *
- * Run it against ab_server:
+ *     shared_tag --tag=<tag string>
+ *
+ * The tag must be a 4-byte integer.  The program adds find_or_create_tag=1 and
+ * destroy_tag_after_idle_sec to the tag string.  For example, against ab_server:
  *
  *     ab_server --plc=ControlLogix --path=1,0 --tag=TestBigArray:DINT[10]
+ *     shared_tag '--tag=protocol=ab-eip&gateway=127.0.0.1&path=1,0&plc=ControlLogix&name=TestBigArray[0]'
  */
 
 #include "compat_utils.h"
 #include <libplctag/lib/libplctag.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define REQUIRED_VERSION 2, 7, 3
 
@@ -61,30 +66,45 @@
 /* a stringified copy of IDLE_SEC for the tag string. */
 #define IDLE_SEC_STR "10"
 
+#define SHARE_ATTRIBUTES "&find_or_create_tag=1&destroy_tag_after_idle_sec=" IDLE_SEC_STR
+
+#define DATA_TIMEOUT (5000)
+#define MAX_TAG_STRING (1024)
+
 /*
  * Every holder creates its handle from this one string.  find_or_create_tag=1 must be in it, and
  * the strings must match: attribute names may differ in case and '_', but values and the order of
  * the attributes must be exactly the same.  Keep the string in one place.
  */
-#define TAG_STRING                                                                       \
-    "protocol=ab-eip&gateway=127.0.0.1&path=1,0&plc=ControlLogix&name=TestBigArray[0]" \
-    "&find_or_create_tag=1&destroy_tag_after_idle_sec=" IDLE_SEC_STR
-
-#define DATA_TIMEOUT (5000)
+static char tag_string[MAX_TAG_STRING];
 
 
 static int32_t read_shared_tag(const char *who, int32_t *tag);
 
 
-int main(void) {
+int main(int argc, char **argv) {
     int32_t tag_a = 0; /* the handle part A holds; 0 until A first creates it. */
     int32_t tag_b = 0; /* the handle part B holds. */
     int32_t rc = PLCTAG_STATUS_OK;
+    int32_t len = 0;
 
     if(plc_tag_check_lib_version(REQUIRED_VERSION) != PLCTAG_STATUS_OK) {
         fprintf(stderr, "Required compatible library version %d.%d.%d not available!\n", REQUIRED_VERSION);
         return 1;
     }
+
+    if(argc != 2 || strncmp(argv[1], "--tag=", 6) != 0) {
+        fprintf(stderr, "Usage: %s --tag=<tag string>\n", argv[0]);
+        return 1;
+    }
+
+    len = compat_snprintf(tag_string, sizeof(tag_string), "%s%s", argv[1] + 6, SHARE_ATTRIBUTES);
+    if(len < 0 || (size_t)len >= sizeof(tag_string)) {
+        fprintf(stderr, "ERROR: the tag string is too long!\n");
+        return 1;
+    }
+
+    printf("Tag string: %s\n", tag_string);
 
     /*
      * A's create makes the tag and connects to the PLC.  B's create finds it: B gets the same
@@ -140,7 +160,7 @@ int32_t read_shared_tag(const char *who, int32_t *tag) {
      * tag, or finds the live tag another holder made from the same string.
      */
     if(*tag <= 0 || plc_tag_status(*tag) == PLCTAG_ERR_NOT_FOUND) {
-        *tag = plc_tag_create(TAG_STRING, DATA_TIMEOUT);
+        *tag = plc_tag_create(tag_string, DATA_TIMEOUT);
 
         /* a negative return is an error code, not a handle. */
         if(*tag < 0) {

@@ -336,7 +336,7 @@ def data_format_refused(sec, label: str, tag: str, error: str = "PLCTAG_ERR_UNSU
 
 REQUIRED_EXECUTABLES = [
     "ab_server", "modbus_server", "list_tags_cip", "test_tag_listing_reread", "scan_eip_network", "get_identity", "identity_shared", "test_create_shutdown_race",
-    "string_non_standard_udt", "string_standard",
+    "strings", "simple", "bits", "async", "multithread", "shared_tag",
     "tag_rw2", "test_connection_stress", "test_create_from_tag", "test_data_format", "test_connection_tag",
     "test_callback_destroy", "test_timeout_next", "test_create_fail_callback", "test_cip_ops", "test_modbus_ops", "test_modbus_split_write",
     "test_connection_tag_late_join", "test_fairness", "test_auto_sync", "test_callback",
@@ -2354,6 +2354,62 @@ def build_manifest() -> Manifest:
               None, T, depends_on=reconnect_test.id, ports_needed=0,
               check=CheckSpec(log_file=reconnect_test.log_file,
                                pattern=r"Creating new PLC connection\.", expected=2))
+
+    # --- examples sections ---------------------------------------------------
+    # The programs in src/examples, run as src/examples/README.txt shows them, so a change that
+    # breaks one is caught.  get_identity is covered by the identity tests above.  data_dumper
+    # runs until it is stopped, so it is not here.
+    def example_server(*args: str) -> ServerSpec:
+        return ServerSpec(exe_path=exe("ab_server"), args_template=["--debug", "--port={PORT}", *args], startup_wait_s=1)
+
+    egw = "127.0.0.1:{PORT}"
+
+    lgx = f"protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix"
+    sec = m.section("examples_controllogix",
+                    server=example_server("--plc=ControlLogix", "--path=1,0", "--tag=TestBigArray:DINT[10]",
+                                          "--tag=TestBOOL:BOOL[1]", "--tag=TestBOOLArray:BOOL[64]",
+                                          "--tag=TestSTRINGArray:STRING[4]"))
+    sec.test("example simple, ControlLogix", [exe("simple"), f"--tag={lgx}&elem_count=10&name=TestBigArray"], F)
+    sec.test("example bits, ControlLogix bit tag", [exe("bits"), f"--tag={lgx}&name=TestBigArray[3].17"], F)
+    sec.test("example bits, ControlLogix BOOL", [exe("bits"), f"--tag={lgx}&name=TestBOOL"], F)
+    sec.test("example bits, ControlLogix BOOL array element", [exe("bits"), f"--tag={lgx}&name=TestBOOLArray[5]"], F)
+    sec.test("example strings, ControlLogix", [exe("strings"), f"--tag={lgx}&elem_count=4&name=TestSTRINGArray", "--write"], F)
+    sec.test("example async, ControlLogix", [exe("async"), f"--tag={lgx}&name=TestBigArray[%d]"], F)
+    sec.test("example multithread, ControlLogix",
+             [exe("multithread"), f"--tag={lgx}&name=TestBigArray[0]", "--seconds=2"], F)
+    sec.test("example shared_tag, ControlLogix", [exe("shared_tag"), f"--tag={lgx}&name=TestBigArray[0]"], T)
+
+    for label, plc, path in [("Micro800", "Micro800", ""), ("Omron", "omron-njnx", "&path=18,127.0.0.1")]:
+        tag = f"protocol=ab-eip&gateway={egw}{path}&plc={plc}"
+        sec = m.section(f"examples_{label.lower()}",
+                        server=example_server(f"--plc={label}", "--tag=TestBigArray:DINT[10]"))
+        sec.test(f"example simple, {label}", [exe("simple"), f"--tag={tag}&elem_count=10&name=TestBigArray"], F)
+        sec.test(f"example bits, {label}", [exe("bits"), f"--tag={tag}&name=TestBigArray[3].17"], F)
+        sec.test(f"example async, {label}", [exe("async"), f"--tag={tag}&name=TestBigArray[%d]"], F)
+
+    for label, plc in [("PLC/5", "plc5"), ("SLC500", "slc500"), ("Micrologix", "micrologix")]:
+        tag = f"protocol=ab-eip&gateway={egw}&plc={plc}"
+        sec = m.section(f"examples_{plc}",
+                        server=example_server(f"--plc={label}", "--tag=N7[10]", "--tag=B3[10]", "--tag=ST18[4]"))
+        sec.test(f"example simple, {label}", [exe("simple"), f"--tag={tag}&elem_count=10&name=N7:0"], F)
+        sec.test(f"example bits, {label}", [exe("bits"), f"--tag={tag}&name=B3:0/4"], F)
+        sec.test(f"example strings, {label}", [exe("strings"), f"--tag={tag}&elem_count=2&name=ST18:0", "--write"], F)
+        sec.test(f"example async, {label}", [exe("async"), f"--tag={tag}&name=N7:%d"], F)
+        sec.test(f"example multithread, {label}", [exe("multithread"), f"--tag={tag}&name=N7:1", "--seconds=2"], F)
+
+    tag = f"protocol=ab-eip&gateway={egw}&path=1,0&plc=lgx-pccc"
+    sec = m.section("examples_lgx_pccc", server=example_server("--plc=LgxPccc", "--path=1,0", "--tag=N7[10]", "--tag=B3[10]"))
+    sec.test("example simple, PCCC-mapped Logix", [exe("simple"), f"--tag={tag}&elem_count=10&name=N7:0"], F)
+    sec.test("example bits, PCCC-mapped Logix", [exe("bits"), f"--tag={tag}&name=B3:0/4"], F)
+
+    tag = f"protocol=modbus-tcp&gateway={egw}&path=1"
+    sec = m.section("examples_modbus",
+                    server=ServerSpec(exe_path=exe("modbus_server"), args_template=["--listen=127.0.0.1:{PORT}"],
+                                      startup_wait_s=1))
+    sec.test("example simple, Modbus", [exe("simple"), f"--tag={tag}&elem_count=10&name=hr0"], F)
+    sec.test("example bits, Modbus coil", [exe("bits"), f"--tag={tag}&name=co5"], F)
+    sec.test("example async, Modbus", [exe("async"), f"--tag={tag}&name=hr%d"], F)
+    sec.test("example multithread, Modbus", [exe("multithread"), f"--tag={tag}&name=hr1", "--seconds=2"], F)
 
     return m
 

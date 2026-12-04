@@ -69,6 +69,13 @@ target_link_libraries(test_fo_classify PRIVATE plctag_static ${EXTRA_LINKER_LIBS
 
 add_test(NAME unit_test_fo_classify COMMAND test_fo_classify)
 
+# test_cpp_api: the public header compiles as C++ and links against the C library.
+add_executable(test_cpp_api test_cpp_api.cpp)
+
+target_link_libraries(test_cpp_api PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
+
+add_test(NAME unit_test_cpp_api COMMAND test_cpp_api)
+
 # test_tag_name_bounds: tests the CIP tag name encoder's bounds checks.
 # Tag creation encodes the name before any network I/O, so this needs no PLC.
 add_executable(test_tag_name_bounds test_tag_name_bounds.c)

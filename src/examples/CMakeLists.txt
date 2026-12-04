@@ -13,49 +13,24 @@ endif()
 
  set(EXAMPLE_EXECUTABLES
   async
-  async_stress
-  barcode_test
-  busy_test
+  bits
   data_dumper
   get_identity
-  identity_shared
   multithread
-  multithread_cached_read
-  multithread_plc5
-  multithread_plc5_dhp
-  plc5
   shared_tag
   simple
-  simple_cpp
-  simple_dual
-  slc500
-  string_non_standard_udt
-  string_standard
-  toggle_bit
-  toggle_bool
-  write_string
+  strings
 )
 
 foreach(example ${EXAMPLE_EXECUTABLES})
-    if(example STREQUAL "simple_cpp")
-        set(FILE_EXTENSION "cpp")
-    else()
-        set(FILE_EXTENSION "c")
-    endif()
-
     # message("${example}:${CMAKE_BUILD_TYPE} is being compiled with flags=${CMAKE_C_FLAGS}")
 
-    add_executable(${example} "${CMAKE_CURRENT_SOURCE_DIR}/${example}.${FILE_EXTENSION}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/utils/compat_utils.c")
+    add_executable(${example} "${CMAKE_CURRENT_SOURCE_DIR}/${example}.c" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/utils/compat_utils.c")
     target_include_directories(${example} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../tools/utils")
 
-    # STATIC_C_LINKER_OPTIONS/STATIC_CXX_LINKER_OPTIONS (cmake_toolchains/clang_or_gcc.cmake)
-    # already go static-free when sanitizers are enabled, same as every other target
-    # (tools, tests) that uses them.
-    if(example STREQUAL "simple_cpp")
-        target_link_options(${example} PRIVATE ${STATIC_CXX_LINKER_OPTIONS} ${EXTRA_LINK_FLAGS})
-    else()
-        target_link_options(${example} PRIVATE ${STATIC_C_LINKER_OPTIONS} ${EXTRA_LINK_FLAGS})
-    endif()
+    # STATIC_C_LINKER_OPTIONS (cmake_toolchains/clang_or_gcc.cmake) already goes static-free when
+    # sanitizers are enabled, same as every other target (tools, tests) that uses it.
+    target_link_options(${example} PRIVATE ${STATIC_C_LINKER_OPTIONS} ${EXTRA_LINK_FLAGS})
 
     # Link with the static library and apply static linking flags
     target_link_libraries(${example} plctag_static ${EXTRA_LINKER_LIBS})

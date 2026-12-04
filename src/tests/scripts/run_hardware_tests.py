@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Hardware test runner -- Python port of run_hardware_tests.sh.
+"""Hardware test runner.
 
-Same test list, same real-PLC gateway IPs/tag strings, same pass/fail
-semantics, ported into the declarative Test/Result model used by
-run_simulator_tests_parallel.py so the two runners look and behave alike.
+The declarative Test/Result model of run_simulator_tests_parallel.py, so the
+two runners look and behave alike.
 
 Unlike the simulator runner, there is nothing to spawn: every test here talks
 to a real, already-running PLC on the lab network, addressed directly by IP
@@ -88,7 +87,7 @@ def exe(name: str) -> str:
     raise FileNotFoundError(f"{name} not found in {TEST_DIR}")
 
 
-# Real lab devices -- see run_hardware_tests.sh for the same addresses.
+# Real lab devices.
 LOGIX_GW = "10.206.1.40"     # L81 Ethernet port, also the DH+ bridge
 ENBT_48_GW = "10.206.1.37"   # ENBT 4.8 in the same chassis
 ENBT_66_GW = "10.206.1.39"   # ENBT 6.6 in the same chassis
@@ -103,8 +102,6 @@ TARGETS_OF_EXE = {
     "test_special": (set(), set()),
     "test_tag_attributes": ({"logix"}, {"TestDINTArray"}),
     "test_tag_type_attribute": ({"logix"}, {"TestBigSINTArray", "TestManyBOOLFields"}),
-    "string_standard": ({"logix", "plc5"}, {"barcodes", "ST18"}),
-    "string_non_standard_udt": ({"logix"}, {"CB_Rpt"}),
     "test_string": ({"logix"}, {"CB_Txt"}),
     "test_raw_cip": ({"logix"}, set()),
 }
@@ -121,7 +118,7 @@ LINKED_FILES = {("micrologix", "N7"): "B3+N7", ("micrologix", "B3"): "B3+N7"}
 EXCLUSIVE_DEVICES = {"micrologix"}
 
 #: executables that may write a tag without a --write argument, so they lock it shared.
-WRITING_EXES = {"test_callback_destroy"}
+WRITING_EXES = {"test_callback_destroy", "simple", "bits", "multithread"}
 
 
 def resources_of(cmd: list[str], group: str) -> frozenset:
@@ -176,7 +173,7 @@ def test(name: str, cmd: list[str], *, expect_error: Optional[str] = None, group
 
 REQUIRED_EXECUTABLES = [
     "tag_rw2", "test_special", "test_tag_attributes", "test_tag_type_attribute",
-    "string_standard", "string_non_standard_udt", "test_string", "test_idle_disconnect",
+    "strings", "simple", "bits", "async", "multithread", "shared_tag", "test_string", "test_idle_disconnect",
     "test_raw_cip", "list_tags_cip", "get_identity", "identity_shared", "test_connection_tag",
     "test_write_before_read", "thread_stress", "test_bit_write", "test_callback_destroy", "test_request_churn",
     "test_cip_ops", "test_timeout_next", "test_parallel_write", "test_auto_destroy", "test_find_or_create_tag",
@@ -193,7 +190,7 @@ def check_executables_present() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Manifest: real-hardware gateways, one test per line in run_hardware_tests.sh
+# Manifest: real-hardware gateways
 # ---------------------------------------------------------------------------
 
 def build_manifest() -> list[Test]:
@@ -240,7 +237,10 @@ def build_manifest() -> list[Test]:
              [exe("tag_rw2"), "--type=bit",
               f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestLargeBoolArray[500]",
               "--debug=4", "--write=0", "--check=0"]),
-        test("test standard strings", [exe("string_standard")]),
+        test("standard strings, Logix",
+             [exe("strings"),
+              f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&elem_count=11&name=barcodes"]),
+        test("standard strings, PLC/5", [exe("strings"), f"--tag=protocol=ab_eip&gateway={plc5_gw}&plc=plc5&elem_count=2&name=ST18:0"]),
         test("idle disconnect and reconnect with runtime timeout change (ControlLogix)",
              [exe("test_idle_disconnect"),
               f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestBigArray"]),
@@ -314,7 +314,42 @@ def build_manifest() -> list[Test]:
              [exe("test_bit_write"), "--bit=43", "--debug=4",
               f"--word-tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&elem_count=1&name=TestLINTArray[0]",
               f"--bit-tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestLINTArray[0].43"]),
-        test("test non-standard UDT strings", [exe("string_non_standard_udt")]),
+        # CB_Rpt is a UDT used as a 16-character string, so the str_* attributes describe it.
+        test("non-standard UDT strings",
+             [exe("strings"),
+              f"--tag=protocol=ab-eip&gateway={ENBT_66_GW}&path=1,0&plc=ControlLogix&elem_count=228&name=CB_Rpt"
+              "&str_count_word_bytes=4&str_is_byte_swapped=0&str_is_counted=1&str_is_fixed_length=1"
+              "&str_is_zero_terminated=0&str_max_capacity=16&str_pad_bytes=0&str_total_length=20"]),
+        # The programs in src/examples, on the tags these PLCs have.  get_identity is covered by
+        # the identity tests.  Only N7:0 is known to exist on the PCCC PLCs, so async, which needs
+        # several tags, runs on the ControlLogix only.
+        test("example simple, ControlLogix",
+             [exe("simple"), f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&elem_count=10&name=TestBigArray"]),
+        test("example bits, ControlLogix bit tag",
+             [exe("bits"), f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestDINTArray[3].17"]),
+        test("example bits, ControlLogix BOOL array element",
+             [exe("bits"), f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestLargeBoolArray[100]"]),
+        test("example strings write, ControlLogix",
+             [exe("strings"), f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&elem_count=11&name=barcodes",
+              "--write"]),
+        test("example async, ControlLogix",
+             [exe("async"), f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestBigArray[%d]"]),
+        test("example multithread, ControlLogix",
+             [exe("multithread"), f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestDINTArray[5]",
+              "--seconds=5"]),
+        test("example shared_tag, ControlLogix",
+             [exe("shared_tag"), f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestBigArray[0]"]),
+        test("example simple, PLC/5", [exe("simple"), f"--tag=protocol=ab-eip&gateway={plc5_gw}&plc=plc5&elem_count=1&name=N7:0"]),
+        test("example bits, PLC/5", [exe("bits"), f"--tag=protocol=ab-eip&gateway={plc5_gw}&plc=plc5&name=N7:0/10"]),
+        test("example strings write, PLC/5",
+             [exe("strings"), f"--tag=protocol=ab_eip&gateway={plc5_gw}&plc=plc5&elem_count=2&name=ST18:0", "--write"]),
+        test("example multithread, PLC/5",
+             [exe("multithread"), f"--tag=protocol=ab-eip&gateway={plc5_gw}&plc=plc5&name=N7:0", "--threads=2", "--seconds=5"]),
+        test("example simple, PLC/5 over DH+",
+             [exe("simple"), f"--tag=protocol=ab-eip&gateway={dhp_bridge_gw}&path=1,2,A:27:1&plc=plc5&elem_count=1&name=N7:0"]),
+        test("example simple, MicroLogix", [exe("simple"), f"--tag=protocol=ab-eip&gateway={mlgx_gw}&plc=micrologix&elem_count=1&name=N7:0"]),
+        # the MicroLogix drives B3:0/0, so flip the bit the other B3:0 tests use this run.
+        test("example bits, MicroLogix", [exe("bits"), f"--tag=protocol=ab-eip&gateway={mlgx_gw}&plc=micrologix&name=B3:0/{mlgx_b3_bit}"]),
         test("test non-standard string size", [exe("test_string")]),
         # Stamp the default alternating pattern, then set and clear one random bit from 1 to 15,
         # reading each step back as a bit and as a word, bit 0 ignored.  The bit is in the

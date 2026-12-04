@@ -40,6 +40,7 @@
 - Timeout defaults and limits are the same for CIP and Modbus.
 - Tag IDs use the full range up to `INT32_MAX`.
 - Omron NJ/NX support is merged into the AB/CIP code; `share_conn` is gone (use `connection_group_id`).
+- The examples in `src/examples` are reworked.  Each takes the tag as `--tag=<tag string>`, and `src/examples/README.txt` gives tag strings for every kind of PLC, Modbus included, that work against `ab_server` and `modbus_server`.  New: `bits` (bit tags, BOOLs and coils), `strings` (read and write, standard and custom string layouts) and `shared_tag` (`find_or_create_tag` with `destroy_tag_after_idle_sec`).  `async` uses callbacks; `multithread` takes `--threads` and `--seconds`.  The simulator and hardware tests run the examples.
 - `AI-POLICY.md` is updated: AI assistance is now used on the core library as well as tests, documentation and build scripts, and contributed AI-generated code is judged like any other code.
 
 ### Deprecated
@@ -53,6 +54,7 @@
 - `list_tags_logix`, `list_tags_micro8x0` and the `list_tags_omron` proof of concept: use `list_tags_cip`.
 - `str_pad_to_multiple_bytes_EXPERIMENTAL`: use `write_pad_alignment_bytes`.
 - MinGW x86 (32-bit) build.
+- Examples that repeated another with a different tag: `plc5`, `slc500`, `simple_dual`, `busy_test`, `multithread_cached_read`, `multithread_plc5` and `multithread_plc5_dhp` (use `simple`, `async` or `multithread` with `--tag`); `toggle_bit` and `toggle_bool` (use `bits`); `string_standard`, `string_non_standard_udt` and `write_string` (use `strings`); `async_stress`, `barcode_test` and `simple_cpp`.
 
 ### Fixed
 

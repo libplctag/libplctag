@@ -24,6 +24,31 @@ end.  Check that when fixing the count.
 **Also:** the check runs for every unsized AB tag, including generic `@identity`, from the
 shared finisher; it belongs in the CIP path, not there.
 
+## PCCC tag too large to read leaves every read `PLCTAG_ERR_BUSY`
+
+**Added:** 2026-12-04
+
+**Seen:** `strings` from `src/examples` against `ab_server --plc=PLC/5 --tag=ST18[4]` with
+`plc=plc5&elem_count=4&name=ST18:0` (4 × 84 = 336 bytes; `elem_count=3` too).  The same on
+`slc500`, `micrologix` and `lgx-pccc`.  `elem_count=2` works.  With `debug=4`:
+
+    pccc_tag_read_start:1530 Tag size (336 bytes) exceeds available response data space (223 bytes). PCCC does not support fragmentation.
+    pccc_tag_read_start:1663 Failed to generate new read request rc=PLCTAG_ERR_TOO_LARGE
+    plc_tag_read:2184 An operation is already in flight!
+
+The first two lines come from tag(0), during the create.  The create still returns a handle,
+and every `plc_tag_read()` on it returns `PLCTAG_ERR_BUSY`.  `tag_rw2 --type=text` on the
+same tag reports "Error creating tag Unknown error."
+
+**Expected:** the create, or the first read, fails with `PLCTAG_ERR_TOO_LARGE`, and nothing
+stays in flight.
+
+**Where to look:** `protocols/ab/pccc.c` `pccc_tag_read_start()` clears
+`tag->read_in_progress` on the failure (:1664), but the generic `tag->read_in_flight` that
+`lib.c` `plc_tag_read()` checks (:2183) seems to stay set from the create's read.  Also why
+`tag_rw2` gets a create error the library cannot decode.  The size check itself is right:
+PCCC cannot split a reply.
+
 ## Modbus `connection_group_id` has no test
 
 **Added:** 2026-12-01
