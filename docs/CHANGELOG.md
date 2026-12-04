@@ -40,6 +40,7 @@
 - Timeout defaults and limits are the same for CIP and Modbus.
 - Tag IDs use the full range up to `INT32_MAX`.
 - Omron NJ/NX support is merged into the AB/CIP code; `share_conn` is gone (use `connection_group_id`).
+- ControlLogix and CompactLogix tags use more memory: each tag keeps its request buffer between operations instead of freeing it, a few KB per tag (10,000 tags take about 82 MB against 49-62 MB in 2.7.2).  A later release will trim this.
 
 ### Deprecated
 

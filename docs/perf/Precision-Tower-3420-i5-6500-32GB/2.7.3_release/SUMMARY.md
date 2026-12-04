@@ -1,3 +1,83 @@
+# 2.7.3 release gate, 2026-12-03 to 04
+
+Same host and build setup as Phase 9 below. A = v2.7.2, B = HEAD `d0ea2658` (Release, built 2026-12-03 15:39;
+the later "-dirty" commit strings in `perf_env.txt` are the working tree, not the binaries). Every run: deep
+idle blocked before and after. Verdict rule: medians differ by more than 5% and min-max ranges do not overlap.
+
+## Runs
+
+| Run | Cells | Failures | ops/s WORSE / better / same | CPU us/op WORSE / better / same | Memory WORSE |
+|---|---|---|---|---|---|
+| 1 scale_logix (1 ms delay, 3 rounds) | 192 | 0 | 16 / 27 / 149 | 66 / 78 / 48 | 20 |
+| 2 release_logix (0.3 ms delay, 3 rounds; rerun 2026-12-04) | 252 | 0 | 5 / 13 / 234 | 44 / 125 / 83 | 19 |
+| 3 fairness (Logix, Micro800, Modbus, 5 rounds) | 252 | 0 | 12 / 23 / 217 | 6 / 167 / 79 | 53 |
+| 4 alloc_cip, alloc_modbus | - | all steps rc=1 | no numbers | | |
+
+- Run 2's first attempt (2026-12-03) lost 121 of 252 cells: a side experiment killed the chain's `ab_server` with `pkill -f`. Rerun in full.
+- Run 4: "alloc_count did not load", the open problem below; expected.
+
+## Findings
+
+| Area | Result |
+|---|---|
+| Async CPU per read | Better in most cells: -26 to -40% us/op in run 2 |
+| Sync CPU per read (CIP) | WORSE +5 to +15% at 50 to 250 tags (run 2: 43 cells); **fixed by fixes 1-3**, see below |
+| Small async (run 1, 10 tags) | CPU +14 to +30%; not rerun with fixes 1-3 |
+| Logix memory | Sync cells 49-62 MB to 82 MB at 10,000 tags (run 3, all 42 Logix sync cells); 3.6 to 3.8 MB at 100-250 tags. Each tag keeps its request buffer; in CHANGELOG, to trim later |
+| Modbus | All better (run 3) |
+| Micro800 | 5 cells CPU WORSE +5 to +13% (run 3) |
+| Logix async, 3+ connections | Far better: v2.7.2 collapses at 4-8 threads x 8 connections (run 3) |
+| Logix async, 10,000 tags, 1-2 connections | ops/s -5 to -10% in 12 cells (run 3) |
+| Logix async 100 tags, 1 thread (run 1) | ops/s -14 to -18%; likely the poll alignment below, not checked |
+
+## Async 200 and 250 tags, 1 connection (run 2: ops/s -37%, -34%)
+
+Not a library throughput loss. `perf_benchmark` starts every tag, checks them every `--poll-ms` (1 ms), and
+starts the next pass only when all are done. A 4000-byte Forward Open holds 152 single-DINT reads, so 200 tags
+take two requests; at 0.3 ms server delay HEAD's pass ends just after a 1 ms check and waits for the next one.
+
+| Check (simulator, 1 connection, 3 s) | v2.7.2 ops/s | HEAD ops/s |
+|---|---|---|
+| 0.3 ms delay, 200 tags, poll 1 ms (4 runs) | 139k-148k | 91k-95k |
+| 0.3 ms delay, 250 tags, poll 1 ms (4 runs) | 139k-164k | 179k |
+| 0.3 ms delay, 150 / 200 / 250 tags, poll 0 | 114k / 144k / 173k | 160k / 156k / 188k |
+| 1 ms delay, 150 / 200 / 250 tags, poll 1 ms | 45k / 53k / 63k | 64k / 58k / 72k |
+
+L81 (v31.11, `TestBigArray[0]`, 1 connection, 5 s, 2 runs each, 0 errors): both versions 21.4k to 23.5k ops/s at
+150, 200 and 250 tags, poll 1 ms and 0, within 3% of each other; the PLC sets the rate. HEAD's median
+latency is 0.8 ms (11%) higher at 200 and 250 tags with poll 1 ms, at the same throughput.
+
+## Fixes 1-3 (sync CIP syscalls, uncommitted on 2026-12-04)
+
+1. Send at once after building a batch instead of waiting for `poll(POLLOUT)` (`session.c` `requests_single_step`, `requests_packed_step`).
+2. Read the reply body right after the header instead of after another `poll()` (`session.c` `recv_some`).
+3. No `recv(MSG_PEEK)` after `POLLIN` when the caller asked to read (`platform.c` `socket_wait_event`).
+
+Syscalls per sync op, 1 tag: 13 before, 9 after (v2.7.2: 5). Tests on the fixed build (debug, ASan and UBSan): 23 of
+23 unit, 487 of 487 simulator.
+
+Release matrix, 42 cells (sync and async at 50x2, 50x4, 50x8 g4t, 100x4, 150x2), 0.3 ms delay, 3 rounds:
+
+| CPU us/op, sync | v2.7.2 | HEAD | Fixes 1-3 |
+|---|---|---|---|
+| 50x2, g1-g5 | 52.9-61.6 | 57.7-66.1 | 54.8-59.1 |
+| 50x4, g1-g5 | 34.9-56.9 | 38.4-62.6 | 36.0-57.5 |
+| 100x4, g1-g5 | 38.7-66.2 | 41.0-69.3 | 38.8-63.3 |
+| 150x2, g1-g5 | 69.6-75.9 | 74.2-77.6 | 68.4-71.7 |
+
+| Verdicts | ops/s | CPU sync | CPU async | Memory |
+|---|---|---|---|---|
+| Fixes vs v2.7.2 | 2 better, 40 same | 1 better, 20 same | 21 better | 2 WORSE (+0.2 MB) |
+| Fixes vs HEAD | 42 same | 20 better, 1 same | 14 better, 7 same | 42 same |
+
+Worst sync cell against v2.7.2: 50x2 g1t, +6.7% (inside the ranges, so "same").
+
+## Not done
+
+- Run 1 and run 3 not rerun with fixes 1-3.
+- Packing cliff bisect: Logix simulator only (HEAD one-request limit 152 single-DINT reads; v2.7.2 shows no step because it sends what is queued). Omron and the plain Forward Open size not run.
+- Windows and macOS runs: harness (`perf_agent.py`, `perf_coord.py`) built, not yet used.
+
 # Phase 9 Linux runs, 2026-11-23 to 24
 
 Dell Precision Tower 3420, i5-6500, 4 cores, 32 GB, Debian, Linux 7.1.3. Release builds, no sanitizers.

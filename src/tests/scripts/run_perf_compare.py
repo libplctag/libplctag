@@ -173,13 +173,22 @@ def config_key(c):
 
 def tag_strings(c, args):
     """One base per connection group when per_conn_tag is set (perf_benchmark: group g uses base g-1)."""
+    extra = getattr(args, "tag_attrs", None)
+    if extra:
+        return [t + "&" + extra.lstrip("&") for t in _tag_strings(c, args)]
+    return _tag_strings(c, args)
+
+
+def _tag_strings(c, args):
     if c["protocol"] == "modbus":
         return [f"protocol=modbus-tcp&gateway=127.0.0.1:{MODBUS_PORT}&path=1&name=hr0"]
     if c["protocol"] == "micro800":
         attrs = f"protocol=ab-eip&gateway=127.0.0.1:{LOGIX_PORT}&plc=Micro800"
+    elif c["protocol"] == "omron":
+        attrs = f"protocol=ab-eip&gateway=127.0.0.1:{LOGIX_PORT}&path=18,127.0.0.1&plc=omron-njnx"
     else:
         attrs = args.logix_attrs or f"protocol=ab-eip&gateway=127.0.0.1:{LOGIX_PORT}&path=1,0&plc=ControlLogix"
-    if c.get("per_conn_tag"):
+    if c.get("per_conn_tag") and not args.logix_attrs:  # hardware has no perfTag<g>: every group reads --logix-tag
         return [f"{attrs}&name=perfTag{g}[0]" for g in range(1, c["groups"] + 1)]
     name = f"{args.logix_tag}[0]" if c["elems"] == 1 else f"{args.logix_tag}&elem_count={c['elems']}"
     return [f"{attrs}&name={name}"]
@@ -198,9 +207,9 @@ def wait_port(port, proc):
 
 
 def start_server(protocol, delay_ms, server_dir, log):
-    if protocol in ("logix", "micro800"):
+    if protocol in ("logix", "micro800", "omron"):
         cmd = [str(server_dir / "ab_server"), f"--port={LOGIX_PORT}", "--tag=TestDINTArray:DINT[2000]"]
-        cmd += ["--plc=ControlLogix", "--path=1,0"] if protocol == "logix" else ["--plc=Micro800"]
+        cmd += {"logix": ["--plc=ControlLogix", "--path=1,0"], "micro800": ["--plc=Micro800"], "omron": ["--plc=Omron"]}[protocol]
         cmd += [f"--tag=perfTag{g}:DINT[10]" for g in range(1, PER_CONN_TAGS + 1)]
         if delay_ms:
             cmd.append(f"--delay-ms={delay_ms:g}")
@@ -362,6 +371,59 @@ def run_one(binary, c, args, server):
     return lines[-1].split(","), server_pct, server_rss_kb(server.pid) if server else 0, cpu
 
 
+def pack_cliff(args, hardware):
+    """Bisect the largest tag count whose async reads still fit one packed request per pass.
+
+    One thread, one connection, single DINT reads.  Past the cliff a pass needs a second
+    request, so passes/s (ops/s / tags) drops; the probe is called one-packet when its
+    passes/s is above the midpoint of the two ends' rates.
+    """
+    protocol = args.pack_cliff
+    lo0, hi0 = args.cliff_range
+    delay = 1.0 if args.delay_ms is None else args.delay_ms
+    log = tempfile.TemporaryFile()
+    server = None if hardware else start_server(protocol, delay, args.server_dir, log)
+    found = {}
+    try:
+        with open(args.out, "w", newline="") as f:
+            out = csv.writer(f)
+            out.writerow(["side", "protocol", "delay_ms", "tags", "ops_per_sec", "passes_per_sec", "cpu_us_per_op",
+                          "peak_rss_kb", "errors"])
+            for side, binary in (("A", args.a), ("B", args.b)):
+                def probe(tags):
+                    c = dict(protocol=protocol, delay=delay, tags=tags, threads=1, groups=1, elems=1, mode="async", op="read")
+                    got = run_one(binary, c, args, server)
+                    if got is None:
+                        sys.exit(f"pack cliff: side {side} failed at {tags} tags")
+                    row = dict(zip(HARNESS_COLUMNS, got[0]))
+                    rate = float(row["ops_per_sec"]) / tags
+                    out.writerow([side, protocol, delay, tags, row["ops_per_sec"], f"{rate:.1f}", row["cpu_us_per_op"],
+                                  row["peak_rss_kb"], row["errors"]])
+                    f.flush()
+                    print(f"{side} {protocol} {tags} tags: {float(row['ops_per_sec']):.0f} ops/s, {rate:.1f} passes/s", flush=True)
+                    return rate
+                lo, hi = lo0, hi0
+                r_lo, r_hi = probe(lo), probe(hi)
+                if r_hi > 0.75 * r_lo:
+                    print(f"{side}: no cliff between {lo} and {hi} tags (passes/s {r_lo:.1f} -> {r_hi:.1f})")
+                    found[side] = None
+                    continue
+                threshold = (r_lo + r_hi) / 2
+                while hi - lo > 1:
+                    mid = (lo + hi) // 2
+                    if probe(mid) >= threshold:
+                        lo = mid
+                    else:
+                        hi = mid
+                found[side] = lo
+                print(f"{side}: cliff after {lo} tags ({protocol}, single DINT reads)")
+    finally:
+        if server:
+            stop_server(server, log)
+        log.close()
+    print(f"pack cliff {protocol}: A {found.get('A')} tags, B {found.get('B')} tags")
+
+
 def server_rss_kb(pid):
     out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
     return int(out) if out else 0
@@ -407,6 +469,11 @@ def self_check():
     assert len(m) == 3 * 21 * 2 * 2 and max(c["groups"] for c in m) <= PER_CONN_TAGS
     class A: logix_attrs = None; logix_tag = "TestDINTArray"
     assert tag_strings(dict(protocol="micro800", groups=3, per_conn_tag=True, elems=1), A)[2].endswith("plc=Micro800&name=perfTag3[0]")
+    class H: logix_attrs = "protocol=ab-eip&gateway=10.0.0.1&path=1,4&plc=ControlLogix"; logix_tag = "TestBigArray"
+    assert tag_strings(dict(protocol="logix", groups=3, per_conn_tag=True, elems=1), H) == [H.logix_attrs + "&name=TestBigArray[0]"]
+    class O(A): tag_attrs = "conn_only_use_old_forward_open=1"
+    assert tag_strings(dict(protocol="logix", groups=1, elems=1), O)[0].endswith("name=TestDINTArray[0]&conn_only_use_old_forward_open=1")
+    assert tag_strings(dict(protocol="omron", groups=1, elems=1), A)[0].endswith("path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray[0]")
     s = scale_matrix("logix")
     assert len(s) == 3 * 4 * 4 * 2 * 2 and max(c["groups"] for c in s) <= PER_CONN_TAGS
     r = release_matrix("logix")
@@ -571,6 +638,10 @@ def main():
     p.add_argument("--tags-per-thread", type=int_list, default=(100,), help="thread sweep: tags per thread, comma separated")
     p.add_argument("--interleave", action="store_true", help="create tags round-robin across threads")
     p.add_argument("--mutex-shim", type=Path, help="LD_PRELOAD this mutex_wait_shim into the clients (Linux)")
+    p.add_argument("--pack-cliff", choices=["logix", "omron"],
+                   help="bisect the tag count where async single-DINT reads stop fitting one packed request")
+    p.add_argument("--tag-attrs", help="append these attributes to every tag string, e.g. conn_only_use_old_forward_open=1")
+    p.add_argument("--cliff-range", type=int_list, default=(150, 250), help="pack cliff: low,high tag counts to bisect")
     p.add_argument("--self-check", action="store_true")
     p.add_argument("--from-csv", type=Path, help="print the verdicts for an earlier --out file, without running anything")
     args = p.parse_args()
@@ -584,6 +655,11 @@ def main():
     hardware = bool(args.logix_attrs)
     if not args.a or not args.b or (not hardware and not args.server_dir):
         p.error("--a, --b and --server-dir (or --logix-attrs) are required")
+    if args.pack_cliff:
+        if hardware and args.pack_cliff != "logix":
+            p.error("--pack-cliff on hardware is Logix only")
+        pack_cliff(args, hardware)
+        return
 
     if args.fairness_matrix:
         matrix = fairness_matrix(1.0 if args.delay_ms is None else args.delay_ms, args.fairness_tags)

@@ -1102,7 +1102,12 @@ int socket_wait_event(sock_p sock, int events, int timeout_ms) {
         }
 
         /* is read ready for the main fd? */
-        if(main_revents & POLLIN) {
+        if((main_revents & POLLIN) && (events & SOCK_EVENT_CAN_READ)) {
+            /* the caller's read finds EOF or an error itself (socket_read returns PLCTAG_ERR_READ); a peek is a wasted call. */
+            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Socket can read.");
+            result |= SOCK_EVENT_CAN_READ;
+        } else if(main_revents & POLLIN) {
+            /* only the disconnect was asked for: a half-close shows as readable at EOF, so look. */
             char buf;
             int byte_read = 0;
 
