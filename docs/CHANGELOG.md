@@ -40,6 +40,7 @@
 - Timeout defaults and limits are the same for CIP and Modbus.
 - Tag IDs use the full range up to `INT32_MAX`.
 - Omron NJ/NX support is merged into the AB/CIP code; `share_conn` is gone (use `connection_group_id`).
+- `AI-POLICY.md` is updated: AI assistance is now used on the core library as well as tests, documentation and build scripts, and contributed AI-generated code is judged like any other code.
 
 ### Deprecated
 
