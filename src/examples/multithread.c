@@ -32,35 +32,52 @@
  ***************************************************************************/
 
 #include "compat_utils.h"
-#include <libplctag/api/libplctag.h>
+#include <libplctag/lib/libplctag.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 
-#define REQUIRED_VERSION 2, 1, 0
+#define REQUIRED_VERSION 2, 4, 0
 
-#define TAG_PATH "protocol=ab_eip&gateway=10.206.1.39&path=1,0&cpu=LGX&elem_size=4&elem_count=1&name=TestDINTArray[0]"
-#define ELEM_COUNT 1
-#define ELEM_SIZE 4
 #define DATA_TIMEOUT 500
 
+#define DEFAULT_THREADS (4)
 #define MAX_THREADS (300)
 
 /*
- * This test program creates a lot of threads that read the same tag in
- * the plc.  They all hit the exact same underlying tag data structure.
- * This tests, to some extent, whether the library can handle multi-threaded
- * access.
+ * Many threads read, change and write one tag.  plc_tag_lock() keeps each thread's read,
+ * change and write together, so no thread writes back a value another thread has already
+ * changed.
+ *
+ *     multithread --tag=<tag string> [--threads=N] [--seconds=S]
+ *
+ * N is 4 if not given.  Without --seconds it runs until ^C.  It exits with 1 if any read or write
+ * failed.  For example, against a DINT in ab_server:
+ *
+ *     ab_server --plc=ControlLogix --path=1,0 --tag=TestDINTArray:DINT[10]
+ *     multithread '--tag=protocol=ab-eip&gateway=127.0.0.1&path=1,0&plc=ControlLogix&name=TestDINTArray[0]'
+ *
+ * The tag must be one 2- or 4-byte integer, such as a Logix INT or DINT, a PCCC N7 word or a
+ * Modbus holding register.  README.txt has tag strings.  Add read_cache_ms=<ms> to the tag
+ * string to see how much a read cache saves when many threads read the same tag.  This WRITES to
+ * the PLC.  Keep the thread count low against a real PLC.
  */
 
 static compat_atomic_int32_t done = {0};
+
+/* the number of lock, read or write calls that failed, in all threads. */
+static compat_atomic_int32_t failures = {0};
 
 void interrupt_handler(void) { compat_atomic_store_int32(&done, 1); }
 
 
 /* global to cheat on passing it to threads. */
 volatile int32_t tag;
+
+/* 2 or 4: the size of the tag's integer. */
+static int32_t elem_size = 0;
 
 
 /*
@@ -93,7 +110,7 @@ void *thread_func(void *data) {
             if(rc != PLCTAG_STATUS_OK) {
                 value = 1001;
             } else {
-                value = (int)plc_tag_get_int32(tag, 0);
+                value = (elem_size == 2) ? (int)plc_tag_get_int16(tag, 0) : (int)plc_tag_get_int32(tag, 0);
 
                 /* increment the value */
                 value = (value > 500 ? 0 : value + 1);
@@ -102,7 +119,11 @@ void *thread_func(void *data) {
                 fprintf(stderr, "Thread %d setting tag to value %d.\n", tid, value);
 
                 /* yes, we should be checking this return value too... */
-                plc_tag_set_int32(tag, 0, (int32_t)value);
+                if(elem_size == 2) {
+                    plc_tag_set_int16(tag, 0, (int16_t)value);
+                } else {
+                    plc_tag_set_int32(tag, 0, (int32_t)value);
+                }
 
                 /* write the value */
                 rc = plc_tag_write(tag, DATA_TIMEOUT);
@@ -116,6 +137,8 @@ void *thread_func(void *data) {
         } while(0);
 
         end = compat_time_ms();
+
+        if(rc != PLCTAG_STATUS_OK) { compat_atomic_inc_int32(&failures); }
 
         // NOLINTNEXTLINE
         fprintf(stderr, "Thread %d got result %d with return code %s in %dms\n", tid, value, plc_tag_decode_error(rc),
@@ -131,8 +154,10 @@ void *thread_func(void *data) {
 int main(int argc, char **argv) {
     int rc = PLCTAG_STATUS_OK;
     compat_thread_t thread[MAX_THREADS];
-    int num_threads;
+    int num_threads = DEFAULT_THREADS;
     int thread_id = 0;
+    const char *tag_string = NULL;
+    int64_t end_time = INT64_MAX;
 
     /* Set up the signal handler */
     compat_set_interrupt_handler(interrupt_handler);
@@ -147,38 +172,62 @@ int main(int argc, char **argv) {
         exit(1);
     }
 
-    if(argc != 2) {
-        // NOLINTNEXTLINE
-        fprintf(stderr, "ERROR: Must provide number of threads to run (between 1 and 300) argc=%d!\n", argc);
-        return 0;
+    for(int i = 1; i < argc; i++) {
+        if(strncmp(argv[i], "--tag=", 6) == 0) {
+            tag_string = argv[i] + 6;
+        } else if(strncmp(argv[i], "--threads=", 10) == 0) {
+            num_threads = (int)strtol(argv[i] + 10, NULL, 10);
+        } else if(strncmp(argv[i], "--seconds=", 10) == 0) {
+            end_time = compat_time_ms() + 1000 * (int64_t)strtol(argv[i] + 10, NULL, 10);
+        } else {
+            tag_string = NULL;
+            break;
+        }
     }
 
-    plc_tag_set_debug_level(PLCTAG_DEBUG_DETAIL);
-
-    num_threads = (int)strtol(argv[1], NULL, 10);
+    if(!tag_string) {
+        // NOLINTNEXTLINE
+        fprintf(stderr, "Usage: %s --tag=<tag string> [--threads=N] [--seconds=S]\n", argv[0]);
+        return 1;
+    }
 
     if(num_threads < 1 || num_threads > MAX_THREADS) {
         // NOLINTNEXTLINE
-        fprintf(stderr, "ERROR: %d (%s) is not a valid number. Must provide number of threads to run (between 1 and 300)!\n",
-                num_threads, argv[1]);
-        return 0;
+        fprintf(stderr, "ERROR: the number of threads must be between 1 and %d!\n", MAX_THREADS);
+        return 1;
     }
 
     /* create the tag */
-    tag = plc_tag_create(TAG_PATH, DATA_TIMEOUT);
+    tag = plc_tag_create(tag_string, DATA_TIMEOUT);
 
     /* everything OK? */
     if(tag < 0) {
         // NOLINTNEXTLINE
         fprintf(stderr, "ERROR %s: Could not create tag!\n", plc_tag_decode_error(tag));
-        return 0;
+        return 1;
     }
 
     if((rc = plc_tag_status(tag)) != PLCTAG_STATUS_OK) {
         // NOLINTNEXTLINE
         fprintf(stderr, "Error setting up tag internal state. %s\n", plc_tag_decode_error(rc));
         plc_tag_destroy(tag);
-        return 0;
+        return 1;
+    }
+
+    /* read once to learn the size of the integer: some PLCs only give the type in a reply. */
+    if((rc = plc_tag_read(tag, DATA_TIMEOUT)) != PLCTAG_STATUS_OK) {
+        // NOLINTNEXTLINE
+        fprintf(stderr, "ERROR %s: could not read the tag!\n", plc_tag_decode_error(rc));
+        plc_tag_destroy(tag);
+        return 1;
+    }
+
+    elem_size = plc_tag_get_int_attribute(tag, "elem_size", 0);
+    if(elem_size != 2 && elem_size != 4) {
+        // NOLINTNEXTLINE
+        fprintf(stderr, "ERROR: the tag holds %d-byte elements; this example needs a 2- or 4-byte integer.\n", elem_size);
+        plc_tag_destroy(tag);
+        return 1;
     }
 
     /* create the read threads */
@@ -189,12 +238,17 @@ int main(int argc, char **argv) {
         compat_thread_create(&thread[thread_id], thread_func, (void *)(intptr_t)thread_id);
     }
 
-    /* wait until ^C */
-    while(!compat_atomic_load_int32(&done)) { compat_sleep_ms(100, NULL); }
+    /* wait until ^C or the end of --seconds. */
+    while(!compat_atomic_load_int32(&done) && compat_time_ms() < end_time) { compat_sleep_ms(100, NULL); }
+
+    compat_atomic_store_int32(&done, 1);
 
     for(thread_id = 0; thread_id < num_threads; thread_id++) { compat_thread_join(thread[thread_id], NULL); }
 
     plc_tag_destroy(tag);
 
-    return 0;
+    // NOLINTNEXTLINE
+    fprintf(stderr, "%d operations failed.\n", (int)compat_atomic_load_int32(&failures));
+
+    return (compat_atomic_load_int32(&failures) == 0) ? 0 : 1;
 }

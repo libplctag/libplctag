@@ -34,7 +34,7 @@
 
 #include "compat_utils.h"
 #include <ctype.h>
-#include <libplctag/api/libplctag.h>
+#include <libplctag/lib/libplctag.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -483,13 +483,13 @@ void usage(void) {
     // NOLINTNEXTLINE
     fprintf(stderr, "\t<tag string> = The tag attribute string for this tag.  E.g.:\n");
     // NOLINTNEXTLINE
-    fprintf(stderr, "\t\tprotocol=ab-eip&gateway=10.206.1.40&path=1,4&cpu=lgx&elem_size=4&elem_count=10&name=TestDINTArray[0]\n");
+    fprintf(stderr, "\t\tprotocol=ab-eip&gateway=127.0.0.1&path=1,0&plc=ControlLogix&elem_count=10&name=TestDINTArray[0]\n");
     // NOLINTNEXTLINE
     fprintf(stderr, "Example:\n");
     // NOLINTNEXTLINE
     fprintf(
         stderr,
-        "TestData\tdint\t100\tprotocol=ab-eip&gateway=10.206.1.40&path=1,4&cpu=lgx&elem_size=4&elem_count=10&name=TestDINTArray[0]\n");
+        "TestData\tdint\t100\tprotocol=ab-eip&gateway=127.0.0.1&path=1,0&plc=ControlLogix&elem_count=10&name=TestDINTArray[0]\n");
 }
 
 

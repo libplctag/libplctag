@@ -1,0 +1,7 @@
+a run1: reads=116885 of 115200 cpu=78.90% p99_ms=1081 warns=3 unmatched=0
+b run1: reads=115200 of 115200 cpu=60.10% p99_ms=999 warns=3 unmatched=0
+a run2: reads=116424 of 115200 cpu=77.62% p99_ms=999 warns=268 unmatched=132
+b run2: reads=116067 of 115200 cpu=60.26% p99_ms=999 warns=3 unmatched=0
+a run3: reads=116443 of 115200 cpu=78.12% p99_ms=999 warns=22 unmatched=8
+b run3: reads=115200 of 115200 cpu=59.75% p99_ms=1147 warns=3 unmatched=0
+DONE
