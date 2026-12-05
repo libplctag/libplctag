@@ -252,7 +252,13 @@ int main(int argc, char **argv) {
         const char *this_tag = tag_string;
 
         if(num_groups > 0) {
-            snprintf(grouped, sizeof(grouped), "%s&connection_group_id=%" PRId32, tag_string, (int32_t)(i % num_groups) + 1);
+            int len = snprintf(grouped, sizeof(grouped), "%s&connection_group_id=%" PRId32, tag_string,
+                               (int32_t)(i % num_groups) + 1);
+            if(len < 0 || (size_t)len >= sizeof(grouped)) {
+                fprintf(stderr, "Error: tag string too long to add connection_group_id!\n");
+                cleanup_tags(stats, num_created);
+                return 1;
+            }
             this_tag = grouped;
         }
 

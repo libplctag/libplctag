@@ -2078,6 +2078,15 @@ def build_manifest() -> Manifest:
                   [exe("tag_rw2"), "--type=sint16",
                    f"--tag=protocol=ab-eip&gateway={hgw}&plc={plc}&elem_count=100&name=N7:0", "--debug=4"], F,
                   server=pccc_high_server(label))
+    # 800 bytes take four requests each way.  Every value differs, so a chunk at the wrong offset fails --check.
+    split_vals = ",".join(str(i * 7 - 1400) for i in range(400))
+    for label, server_plc, plc in [("Micrologix", "Micrologix", "micrologix"), ("SLC 500", "SLC500", "slc500"),
+                                   ("PLC/5", "PLC/5", "plc5")]:
+        sec.test(f"{label} 400-word write and read split over several requests",
+                  [exe("tag_rw2"), "--type=sint16",
+                   f"--tag=protocol=ab-eip&gateway={hgw}&plc={plc}&elem_count=400&name=N7:0",
+                   f"--write={split_vals}", "--check", "--debug=4"], F,
+                  server=pccc_high_server(server_plc))
 
     # --- Modbus section ------------------------------------------------------
     modbus_server = ServerSpec(
