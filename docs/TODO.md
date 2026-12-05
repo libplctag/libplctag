@@ -24,30 +24,95 @@ end.  Check that when fixing the count.
 **Also:** the check runs for every unsized AB tag, including generic `@identity`, from the
 shared finisher; it belongs in the CIP path, not there.
 
-## PCCC tag too large to read leaves every read `PLCTAG_ERR_BUSY`
+## Omron STRING layout on the wire is unchecked
 
 **Added:** 2026-12-04
 
-**Seen:** `strings` from `src/examples` against `ab_server --plc=PLC/5 --tag=ST18[4]` with
-`plc=plc5&elem_count=4&name=ST18:0` (4 × 84 = 336 bytes; `elem_count=3` too).  The same on
-`slc500`, `micrologix` and `lgx-pccc`.  `elem_count=2` works.  With `debug=4`:
+**Question:** how an Omron NJ/NX sends and takes a STRING, single and in an array, for reads
+and writes.  There is no Omron in the lab, so this needs a user with an NJ/NX to run
+`strings` from `src/examples` (with and without `--write`) and `tag_rw2 --type=string` with
+`debug=5`, on one STRING and on a STRING array, and send the logs with the packet dumps.
 
-    pccc_tag_read_start:1530 Tag size (336 bytes) exceeds available response data space (223 bytes). PCCC does not support fragmentation.
-    pccc_tag_read_start:1663 Failed to generate new read request rc=PLCTAG_ERR_TOO_LARGE
-    plc_tag_read:2184 An operation is already in flight!
+**What we think:** a single STRING comes back whole: a 2-byte count, then every byte of the
+variable's declared size, nul padded.  The declared size is per variable, not always 82.  The
+2-byte count looks like the number of bytes in the segment, not the length of the string; the
+string ends at the first nul.  Every element of a string array has the same declared size
+(`ARRAY[0..9] OF STRING[20]`), so an array has a fixed stride.  How a whole array goes over
+the wire in one request is still unknown; packed, nul-terminated strings are possible but
+nothing supports that now.
 
-The first two lines come from tag(0), during the create.  The create still returns a handle,
-and every `plc_tag_read()` on it returns `PLCTAG_ERR_BUSY`.  `tag_rw2 --type=text` on the
-same tag reports "Error creating tag Unknown error."
+**aphyt** (`~/Projects/aphytcomm`), which was written against real NJ/NX PLCs:
 
-**Expected:** the create, or the first read, fails with `PLCTAG_ERR_TOO_LARGE`, and nothing
-stays in flight.
+- Single string: it asks for the variable's size, reads that many bytes in Simple Data Segment
+  pieces, strips a 2-byte count from each reply and cuts the value at the first nul
+  (`n_series.py`, `cip_datatypes.py:311`).
+- Array metadata: one Get Attribute All on the array variable gives the size of one element
+  (first 4 bytes), the element type (`0xD0` for STRING), the number of dimensions and the
+  element count of each.  aphyt makes one `CIPString` of that size and uses it for every
+  element (`n_series.py:597`).
+- Writing an element: it gets the size with Get Attribute All on `name[i]`, or from the array's
+  shared `CIPString` if the PLC refuses that.  It pads the value with nuls to that size and
+  writes it at offset 0 in Simple Data Segment chunks of at most 400 bytes.  Each chunk starts
+  with a 2-byte count equal to the chunk's length, not the string's (`n_series.py:922`).
+- It never reads or writes an array whole: it goes element by element (`n_series.py:787`,
+  `:820`).
 
-**Where to look:** `protocols/ab/pccc.c` `pccc_tag_read_start()` clears
-`tag->read_in_progress` on the failure (:1664), but the generic `tag->read_in_flight` that
-`lib.c` `plc_tag_read()` checks (:2183) seems to stay set from the create's read.  Also why
-`tag_rw2` gets a create error the library cannot decode.  The size check itself is right:
-PCCC cannot split a reply.
+**The library:** `omron_tag_byte_order` (`protocols/ab/eip_cip.c:209`) treats every Omron
+string as packed: a 2-byte count that is the string's length, the characters, a nul, no
+padding, capacity 0.  If aphyt is right, three things are wrong: the count word is a byte
+count, not the string length; every string has the declared size as its capacity, so an
+array has a fixed stride; and a write must send the full declared size.  Reading a single
+string probably still gets string 0 right, but the capacity comes back as the current
+length.  The write is the risk: if the library sends only the new length and a nul and the
+PLC expects the declared size, the write may fail or leave old bytes behind.
+
+**The byte order attributes cannot describe this as the library does it now.**
+
+- The 2-byte count in aphyt is framing, not part of the string: aphyt strips one from every
+  Simple Data Segment reply chunk, even a chunk that starts in the middle of a string, and adds
+  one, the chunk's length, to every chunk it writes.  It belongs to the segment service, like
+  the type code.  With it stripped by the protocol code, each string is fixed size, nul
+  terminated and uncounted, which the existing attributes do describe: `str_is_counted=0`,
+  `str_is_zero_terminated=1`, `str_is_fixed_length=1`, `str_total_length=N`.  N is declared
+  per variable, so it has no default; it has to come from the PLC (reply size / `elem_count`,
+  or Get Attribute All as aphyt does).
+- The library reads Omron strings with a plain Read Tag: `uses_segments()`
+  (`protocols/ab/eip_cip.c:1244`) turns segments off for string types.  aphyt always uses
+  segments for strings.  `omron_tag_byte_order` and ab_server's `VSTRING` assume a plain read
+  returns packed strings, each a length and a nul.  If that is so and a write needs the full
+  declared size, the tag buffer needs one layout after a read and another for a write.  The
+  byte order attributes describe one layout for both, so that cannot be said.  A packed layout
+  also cannot carry the capacity.
+
+**Proposed direction:** read and write Omron strings through Simple Data Segments, as aphyt
+does; that is the only path with evidence from real hardware.  Strip each segment's count in
+the protocol code, and take N from the PLC.  Every Omron string array then has a fixed stride
+and the existing attributes are enough, with no new ones.  This still needs the hardware
+check: what a plain read of a string or string array returns, and whether a segment read of a
+whole string array works.  The Omron half of the `eip_cip.c` dialect split (next entry) is
+the place for it.
+
+**ab_server:** `STRING` on Omron is a fixed 84-byte CIP STRING; `VSTRING` is the packed form.
+Once the hardware answers, make the library's Omron string layout and ab_server's `STRING`
+and `VSTRING` match it, and add `strings` for Omron to `src/examples/README.txt` and the
+simulator examples tests.
+
+## Split `eip_cip.c` into common tag read/write and AB and Omron dialects
+
+**Added:** 2026-12-04
+
+`protocols/ab/eip_cip.c` holds the CIP tag read and write logic for every PLC type and picks
+the dialect at run time with branches on the PLC type: `ab_plc_type_get(tag->plc_type)->fragmented`
+at lines 438, 644, 699, 706, 861 and 1170, and `uses_segments()` (line 1244) at 697 and 870.
+Branching on the dialect in runtime code is against the coding guidelines.
+
+**Wanted:** a set of common functions for what every CIP tag read and write shares (request
+building, reply checks, packing, the type info), and the dialect-specific high-level logic
+behind a function pointer or vtable entry: AB (Read and Write Tag Fragmented, 0x52/0x53) in
+one file and Omron NJ/NX (plain Read and Write Tag with Simple Data Segments) in another.  The
+tag gets its dialect's entry at create, the way `cip_plc_type_t.tag_create`
+(`protocols/ab/ab_common.h`) already picks the PLC-specific half of creating a tag, so the
+runtime code calls through it without testing the PLC type.
 
 ## Modbus `connection_group_id` has no test
 

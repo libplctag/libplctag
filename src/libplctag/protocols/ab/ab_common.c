@@ -637,7 +637,14 @@ int finish_tag_create(ab_tag_p tag, attr attribs, bool sized) {
     if((!tag->special_tag || tag->elem_type == AB_TYPE_TAG_UDT) && tag->vtable->read && tag->first_read) {
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Kicking off initial read.");
         tag->read_in_flight = 1;
-        tag->vtable->read((plc_tag_p)tag);
+        rc = tag->vtable->read((plc_tag_p)tag);
+
+        /* a read refused before it reaches the wire fails the create instead of staying in flight. */
+        if(rc != PLCTAG_STATUS_OK && rc != PLCTAG_STATUS_PENDING) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Unable to start the initial read, error %s!", plc_tag_decode_error(rc));
+            tag->read_in_flight = 0;
+            return rc;
+        }
     } else {
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Tag does not need a first read, raising created event.");
         tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_CREATED, tag->status);
@@ -1538,6 +1545,8 @@ int check_tag_name(ab_tag_p tag, const char *name) {
                 return rc;
             }
 
+            tag->pccc_addr = pccc_address;
+
             break;
 
         case AB_PLC_SLC:
@@ -1558,6 +1567,8 @@ int check_tag_name(ab_tag_p tag, const char *name) {
                 pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "Encoding of SLC-style tag name %s failed!", name);
                 return rc;
             }
+
+            tag->pccc_addr = pccc_address;
 
             break;
 

@@ -48,7 +48,9 @@
  * library reads and writes the wrong bytes.  README.txt has an example.
  *
  * Strings can differ in size, so the loops step through the buffer with
- * plc_tag_get_string_total_length() rather than a fixed element size.
+ * plc_tag_get_string_total_length() rather than a fixed element size.  A Micro800 sends its
+ * strings packed at their length, so writing a string of a new length changes the size of the
+ * tag's buffer: add allow_field_resize=1 to the tag string, or the write is refused.
  */
 
 #include "compat_utils.h"
@@ -176,11 +178,12 @@ int32_t print_strings(int32_t tag) {
 
 
 int32_t set_strings(int32_t tag) {
-    int32_t size = plc_tag_get_size(tag);
     int32_t offset = 0;
     int64_t now = compat_time_ms();
+    bool fixed = (plc_tag_get_int_attribute(tag, "str_is_fixed_length", 1) != 0);
 
-    for(int32_t num = 0; offset < size; num++) {
+    /* setting a packed string to a new length resizes the buffer, so ask for the size each time. */
+    for(int32_t num = 0; offset < plc_tag_get_size(tag); num++) {
         char text[MAX_TEXT] = {0};
         int32_t capacity = plc_tag_get_string_capacity(tag, offset);
         int32_t rc = PLCTAG_STATUS_OK;
@@ -190,9 +193,13 @@ int32_t set_strings(int32_t tag) {
             return capacity;
         }
 
-        /* a string longer than the PLC's string is refused, so cut it to the capacity. */
+        /*
+         * A fixed-size string longer than its capacity is refused, so cut it to fit.  A packed
+         * string reports its current length as its capacity; it can grow if the tag string has
+         * allow_field_resize=1, and the PLC sets the real limit.
+         */
         compat_snprintf(text, sizeof(text), "string %d at %lld ms", (int)num, (long long)(now % 100000));
-        if(capacity < MAX_TEXT) { text[capacity] = 0; }
+        if(fixed && capacity < MAX_TEXT) { text[capacity] = 0; }
 
         rc = plc_tag_set_string(tag, offset, text);
         if(rc != PLCTAG_STATUS_OK) {

@@ -265,7 +265,9 @@ void usage(void) {
                     "            LINT   - 8-byte signed integer.  Requires array size(s).\n"
                     "            REAL   - 4-byte floating point number.  Requires array size(s).\n"
                     "            LREAL  - 8-byte floating point number.  Requires array size(s).\n"
-                    "            STRING - 82-byte string.  Requires array size(s).\n"
+                    "            STRING - the PLC's string.  Requires array size(s).  ControlLogix: the\n"
+                    "                     88-byte STRING UDT; Micro800: SHORT_STRINGs packed at their\n"
+                    "                     length; Omron: the 84-byte CIP STRING.\n"
                     "            BOOL   - 1-byte boolean value.  Requires array size(s).  On ControlLogix\n"
                     "                     and Micro800 an array is DWORD (0xD3), 4 bytes per element; on\n"
                     "                     Omron the bits are packed into 2-byte words.\n"
@@ -742,8 +744,9 @@ bool set_plc_type(const char *plc_type_str, plc_s *plc, bool *needs_path) {
         plc->path[2] = (uint8_t)0x24;
         plc->path[3] = (uint8_t)0x01;
         plc->path_len = 4;
-        plc->client_to_server_max_packet = 244;
-        plc->server_to_client_max_packet = 244;
+        /* 244 bytes of CIP, as the PLC takes; the limit covers the whole EIP packet. */
+        plc->client_to_server_max_packet = 24 + 16 + 244;
+        plc->server_to_client_max_packet = 24 + 16 + 244;
         *needs_path = false;
     } else if(str_cmp_i(plc_type_str, "SLC500") == 0) {
         log_info_always("Selecting SLC 500 simulator.");
@@ -753,8 +756,9 @@ bool set_plc_type(const char *plc_type_str, plc_s *plc, bool *needs_path) {
         plc->path[2] = (uint8_t)0x24;
         plc->path[3] = (uint8_t)0x01;
         plc->path_len = 4;
-        plc->client_to_server_max_packet = 244;
-        plc->server_to_client_max_packet = 244;
+        /* 244 bytes of CIP, as the PLC takes; the limit covers the whole EIP packet. */
+        plc->client_to_server_max_packet = 24 + 16 + 244;
+        plc->server_to_client_max_packet = 24 + 16 + 244;
         *needs_path = false;
     } else if(str_cmp_i(plc_type_str, "Micrologix") == 0) {
         log_info_always("Selecting Micrologix simulator.");
@@ -764,8 +768,9 @@ bool set_plc_type(const char *plc_type_str, plc_s *plc, bool *needs_path) {
         plc->path[2] = (uint8_t)0x24;
         plc->path[3] = (uint8_t)0x01;
         plc->path_len = 4;
-        plc->client_to_server_max_packet = 244;
-        plc->server_to_client_max_packet = 244;
+        /* 244 bytes of CIP, as the PLC takes; the limit covers the whole EIP packet. */
+        plc->client_to_server_max_packet = 24 + 16 + 244;
+        plc->server_to_client_max_packet = 24 + 16 + 244;
         *needs_path = false;
     } else {
         return false;
@@ -1081,8 +1086,12 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
                 break;
 
             case PLC_MICRO800:
+                /* a real Micro800 packs its strings: see VSHORTSTRING below. */
                 tag->tag_type = TAG_CIP_TYPE_SHORT_STRING;
-                tag->elem_size = TAG_CIP_SIZE_SHORT_STRING;
+                tag->elem_size = 0;
+                tag->variable_elements = true;
+                tag->count_word_bytes = TAG_CIP_SHORT_STRING_COUNT_WORD_BYTES;
+                tag->elements_zero_terminated = false;
                 break;
 
             default:
@@ -1106,8 +1115,7 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
         /*
          * A CIP SHORT_STRING packed at its actual length: a one-byte count and exactly that
          * many characters, with no terminator and no padding out to a capacity.  This is what
-         * a real Micro800 returns, as opposed to the fixed full-size slots the SHORT_STRING
-         * type above uses.
+         * a real Micro800 returns, and what STRING above gives on a Micro800.
          */
         tag->tag_type = TAG_CIP_TYPE_SHORT_STRING;
         tag->elem_size = 0;

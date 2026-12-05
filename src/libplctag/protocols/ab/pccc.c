@@ -176,6 +176,9 @@ static int slc_tag_write_bit_start(ab_tag_p tag);
 static uint8_t *pccc_write_prefix(ab_tag_p tag, uint8_t *buf);
 static size_t pccc_prefix_size(ab_tag_p tag);
 static size_t pccc_reply_prefix_size(ab_tag_p tag);
+static bool pccc_can_split(ab_tag_p tag);
+static plctag_error_code_t pccc_encode_fragment_name(ab_tag_p tag, uint8_t *name, int *name_size);
+static plctag_error_code_t pccc_fragment_size(ab_tag_p tag, int32_t space, int32_t *data_size);
 
 /*
  * Public functions
@@ -1397,6 +1400,57 @@ size_t pccc_reply_prefix_size(ab_tag_p tag) {
 
 
 /*
+ * PCCC has no fragmented services, so a tag too large for one request is moved in several,
+ * each addressed at the element where the one before it stopped.  That needs whole elements
+ * of a known size: a data file is one dimension of fixed-size elements.  A bit or a
+ * sub-element is not an element boundary, so such a tag must fit in one request.
+ */
+static bool pccc_can_split(ab_tag_p tag) { return !tag->is_bit && tag->pccc_addr.sub_element < 0 && tag->elem_size > 0; }
+
+
+/* the address of the first element the next request moves: the tag's own, past what is done. */
+static plctag_error_code_t pccc_encode_fragment_name(ab_tag_p tag, uint8_t *name, int *name_size) {
+    pccc_addr_t addr = tag->pccc_addr;
+
+    if(pccc_can_split(tag)) { addr.element += tag->offset / tag->elem_size; }
+
+    if(tag->plc_type == AB_PLC_PLC5) { return (plctag_error_code_t)plc5_encode_address(name, name_size, MAX_TAG_NAME, &addr); }
+
+    return (plctag_error_code_t)slc_encode_address(name, name_size, MAX_TAG_NAME, &addr);
+}
+
+
+/*
+ * How many data bytes the next request moves, given space bytes of room for data: the rest of
+ * the tag if it fits, otherwise as many whole elements as fit.  The SLC transfer size and the
+ * PLC/5 size byte are one byte, so never more than 255.
+ */
+static plctag_error_code_t pccc_fragment_size(ab_tag_p tag, int32_t space, int32_t *data_size) {
+    int32_t remaining = (int32_t)(tag->size - tag->offset);
+
+    if(space > UINT8_MAX) { space = UINT8_MAX; }
+
+    if(remaining <= space) {
+        *data_size = remaining;
+        return PLCTAG_STATUS_OK;
+    }
+
+    if(!pccc_can_split(tag) || space < tag->elem_size) {
+        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
+               "Tag data (%d bytes left) does not fit in a request (%d bytes) and cannot be split!", (int)remaining, (int)space);
+        return PLCTAG_ERR_TOO_LARGE;
+    }
+
+    *data_size = space - (space % tag->elem_size);
+
+    pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "Moving %d of the %d bytes left in this request.", (int)*data_size,
+           (int)remaining);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/*
  * tag_status
  *
  * get the tag status.
@@ -1494,6 +1548,9 @@ int pccc_tag_read_start(plc_tag_p tag_arg) {
     uint8_t *data = NULL;
     uint8_t *embed_start = NULL;
     int cip_payload_space = session_get_available_cip_payload_space(tag->session);
+    uint8_t name[MAX_TAG_NAME] = {0};
+    int name_size = 0;
+    int32_t data_size = 0;
 
     /* remember the TNS so pccc_check_response_header() can match the reply to this request. */
     tag->req_pccc_seq_num = conn_seq_id;
@@ -1524,12 +1581,10 @@ int pccc_tag_read_start(plc_tag_p tag_arg) {
             break;
         }
 
-        if(response_payload_space < tag->size) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                   "Tag size (%d bytes) exceeds available response data space (%d bytes). PCCC does not support fragmentation.",
-                   tag->size, response_payload_space);
+        /* the part of the tag this request reads, starting at tag->offset. */
+        if((rc = pccc_encode_fragment_name(tag, name, &name_size)) != PLCTAG_STATUS_OK
+           || (rc = pccc_fragment_size(tag, response_payload_space, &data_size)) != PLCTAG_STATUS_OK) {
             tag->read_in_progress = 0;
-            rc = PLCTAG_ERR_TOO_LARGE;
             break;
         }
 
@@ -1537,12 +1592,12 @@ int pccc_tag_read_start(plc_tag_p tag_arg) {
         int request_overhead =
             (int)pccc_prefix_size(tag)
             + (tag->plc_type == AB_PLC_PLC5 ? (int)sizeof(plc5_pccc_read_cmd_req) : (int)sizeof(slc_pccc_read_cmd_req))
-            + tag->encoded_name_size + 1;
+            + name_size + 1;
 
         pdebug(
             DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id,
             "PLC5 request overhead: CIP/PCCC header size %zu, PCCC read command header size %zu, encoded_name=%d, data_size=1, total=%d bytes",
-            pccc_prefix_size(tag), sizeof(plc5_pccc_read_cmd_req), tag->encoded_name_size, request_overhead);
+            pccc_prefix_size(tag), sizeof(plc5_pccc_read_cmd_req), name_size, request_overhead);
 
         int request_payload_space = cip_payload_space - request_overhead;
 
@@ -1587,7 +1642,7 @@ int pccc_tag_read_start(plc_tag_p tag_arg) {
             pccc_cmd->pccc_seq_num = h2le16(conn_seq_id);
             pccc_cmd->pccc_function = AB_EIP_PLC5_RANGE_READ_FUNC;
             pccc_cmd->pccc_offset = h2le16(0);
-            pccc_cmd->pccc_transfer_size = h2le16((uint16_t)(tag->size / 2)); /* size in words */
+            pccc_cmd->pccc_transfer_size = h2le16((uint16_t)(data_size / 2)); /* size in words */
 
             /* point data pointer just past the fixed data fields */
             data = (uint8_t *)(pccc_cmd + 1);
@@ -1599,19 +1654,19 @@ int pccc_tag_read_start(plc_tag_p tag_arg) {
             pccc_cmd->pccc_status = 0;
             pccc_cmd->pccc_seq_num = h2le16(conn_seq_id);
             pccc_cmd->pccc_function = AB_EIP_SLC_RANGE_READ_FUNC;
-            pccc_cmd->pccc_transfer_size = (uint8_t)tag->size; /* size in bytes */
+            pccc_cmd->pccc_transfer_size = (uint8_t)data_size; /* size in bytes */
 
             /* point data pointer just past the fixed data fields */
             data = (uint8_t *)(pccc_cmd + 1);
         }
 
         /* copy encoded tag name into the request */
-        mem_copy(data, tag->encoded_name, tag->encoded_name_size);
-        data += tag->encoded_name_size;
+        mem_copy(data, name, name_size);
+        data += name_size;
 
         if(tag->plc_type == AB_PLC_PLC5) {
             /* add data size byte */
-            *data = (uint8_t)(tag->size);
+            *data = (uint8_t)data_size;
             data++;
         }
 
@@ -1675,12 +1730,13 @@ int pccc_tag_read_start(plc_tag_p tag_arg) {
 /*
  * check_read_status
  *
- * NOTE that we can have only one outstanding request because PCCC
- * does not support fragments.
+ * One request is in flight at a time.  A tag too large for one is read in several, each
+ * started here when the one before it is in.
  */
 int pccc_check_read_status(ab_tag_p tag) {
     int rc = PLCTAG_STATUS_OK;
     pccc_cmd_resp *pccc_cmd = NULL;
+    ptrdiff_t remaining = (ptrdiff_t)(tag->size - tag->offset);
 
     pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_SPEW, tag->tag_id, "Starting");
 
@@ -1705,29 +1761,44 @@ int pccc_check_read_status(ab_tag_p tag) {
             break;
         }
 
-        /* did we get the right amount of data? */
-        if((data_end - data) != (ptrdiff_t)tag->size) {
-            if((data_end - data) > (ptrdiff_t)tag->size) {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                       "Too much data received!  Expected %d bytes but got %d bytes!", tag->size, (int)(data_end - data));
-                rc = PLCTAG_ERR_TOO_LARGE;
-            } else {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                       "Too little data received!  Expected %d bytes but got %d bytes!", tag->size, (int)(data_end - data));
-                rc = PLCTAG_ERR_TOO_SMALL;
-            }
+        /*
+         * did we get the right amount of data?  Less than the rest is fine only in whole
+         * elements of a tag that can be split: the next request starts where this one stopped.
+         */
+        if((data_end - data) > remaining) {
+            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Too much data received!  Expected %d bytes but got %d bytes!",
+                   (int)remaining, (int)(data_end - data));
+            rc = PLCTAG_ERR_TOO_LARGE;
+            break;
+        }
+
+        if((data_end - data) < remaining
+           && ((data_end - data) <= 0 || !pccc_can_split(tag) || ((data_end - data) % tag->elem_size) != 0)) {
+            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
+                   "Too little data received!  Expected %d bytes but got %d bytes!", (int)remaining, (int)(data_end - data));
+            rc = PLCTAG_ERR_TOO_SMALL;
             break;
         }
 
         /* copy data into the tag. */
-        mem_copy(tag->data, data, (int)(data_end - data));
+        mem_copy(tag->data + tag->offset, data, (int)(data_end - data));
+        tag->offset += (int)(data_end - data);
 
         rc = PLCTAG_STATUS_OK;
     } while(0);
 
-    ab_tag_abort_request(tag);
+    ab_tag_abort_request_only(tag);
+
+    /* more of the tag to read: start the next request. */
+    if(rc == PLCTAG_STATUS_OK && tag->offset < tag->size) {
+        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "Read %d of %d bytes, reading the next part.", tag->offset,
+               tag->size);
+        rc = pccc_tag_read_start((plc_tag_p)tag);
+        if(rc == PLCTAG_STATUS_PENDING) { return rc; }
+    }
 
     /* Read is complete whether it succeeded or failed */
+    tag->offset = 0;
     tag->read_in_progress = 0;
     tag->read_complete = 1;
 
@@ -1744,7 +1815,10 @@ int pccc_tag_write_start(plc_tag_p tag_arg) {
     uint16_t conn_seq_id = session_get_new_seq_id(tag->session);
     uint8_t *data = NULL;
     uint8_t *embed_start = NULL;
-    size_t overhead, data_per_packet;
+    size_t overhead;
+    uint8_t name[MAX_TAG_NAME] = {0};
+    int name_size = 0;
+    int32_t data_size = 0;
 
     /* remember the TNS so pccc_check_response_header() can match the reply to this request. */
     tag->req_pccc_seq_num = conn_seq_id;
@@ -1770,10 +1844,16 @@ int pccc_tag_write_start(plc_tag_p tag_arg) {
 
         tag->write_in_progress = 1;
 
+        /* the address of the first element this request writes, starting at tag->offset. */
+        if((rc = pccc_encode_fragment_name(tag, name, &name_size)) != PLCTAG_STATUS_OK) {
+            tag->write_in_progress = 0;
+            break;
+        }
+
         /* How much overhead? */
         overhead = pccc_prefix_size(tag)
                    + (tag->plc_type == AB_PLC_PLC5 ? sizeof(plc5_pccc_write_cmd_req) : sizeof(slc_pccc_write_cmd_req))
-                   + (size_t)(unsigned int)tag->encoded_name_size + 1;
+                   + (size_t)(unsigned int)name_size + 1;
 
         int session_payload_space = session_get_available_cip_payload_space(tag->session);
 
@@ -1788,8 +1868,8 @@ int pccc_tag_write_start(plc_tag_p tag_arg) {
         /*
          * The payload space comes from the connection size the PLC negotiated in the
          * ForwardOpen response, so it can be smaller than our overhead.  Compare before
-         * subtracting: data_per_packet is unsigned, so an underflow here would wrap to a
-         * huge value that passes every check below.
+         * subtracting: overhead is unsigned, so an underflow here would wrap to a huge
+         * value that passes every check below.
          */
         if((size_t)session_payload_space <= overhead) {
             pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
@@ -1800,14 +1880,10 @@ int pccc_tag_write_start(plc_tag_p tag_arg) {
             break;
         }
 
-        data_per_packet = (size_t)session_payload_space - overhead;
-
-        if(data_per_packet < (size_t)tag->size) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                   "Tag size is %d, write overhead is %zu, and write data per packet is %zu.", tag->size, overhead,
-                   data_per_packet);
+        /* the part of the tag this request writes. */
+        if((rc = pccc_fragment_size(tag, (int32_t)((size_t)session_payload_space - overhead), &data_size))
+           != PLCTAG_STATUS_OK) {
             tag->write_in_progress = 0;
-            rc = PLCTAG_ERR_TOO_LARGE;
             break;
         }
 
@@ -1832,7 +1908,7 @@ int pccc_tag_write_start(plc_tag_p tag_arg) {
             pccc_cmd->pccc_seq_num = h2le16(conn_seq_id);
             pccc_cmd->pccc_function = AB_EIP_PLC5_RANGE_WRITE_FUNC;
             pccc_cmd->pccc_offset = h2le16(0);
-            pccc_cmd->pccc_transfer_size = h2le16((uint16_t)(tag->size / 2));  // size is in bytes, PCCC transfer size is in words
+            pccc_cmd->pccc_transfer_size = h2le16((uint16_t)(data_size / 2));  // size is in bytes, PCCC transfer size is in words
 
             /* point data pointer just past the fixed data fields */
             data = (uint8_t *)(pccc_cmd + 1);
@@ -1843,19 +1919,20 @@ int pccc_tag_write_start(plc_tag_p tag_arg) {
             pccc_cmd->pccc_status = 0;
             pccc_cmd->pccc_seq_num = h2le16(conn_seq_id);
             pccc_cmd->pccc_function = AB_EIP_SLC_RANGE_WRITE_FUNC;
-            pccc_cmd->pccc_transfer_size = (uint8_t)tag->size; /* size in bytes */
+            pccc_cmd->pccc_transfer_size = (uint8_t)data_size; /* size in bytes */
 
             /* point data pointer just past the fixed data fields */
             data = (uint8_t *)(pccc_cmd + 1);
         }
 
         /* copy encoded tag name into the request */
-        mem_copy(data, tag->encoded_name, tag->encoded_name_size);
-        data += tag->encoded_name_size;
+        mem_copy(data, name, name_size);
+        data += name_size;
 
         /* now copy the data to write */
-        mem_copy(data, tag->data, tag->size);
-        data += tag->size;
+        mem_copy(data, tag->data + tag->offset, data_size);
+        data += data_size;
+        tag->offset += data_size;
 
         /* debug: request full data length */
         ptrdiff_t calculated_request_size = (ptrdiff_t)(data - req->data);
@@ -2277,7 +2354,8 @@ int slc_tag_write_bit_start(ab_tag_p tag) {
 /*
  * check_write_status
  *
- * Fragments are not supported.
+ * A tag too large for one request is written in several, each started here when the one
+ * before it is done.
  */
 int pccc_check_write_status(ab_tag_p tag) {
     pccc_cmd_resp *pccc = NULL;
@@ -2306,9 +2384,18 @@ int pccc_check_write_status(ab_tag_p tag) {
         rc = PLCTAG_STATUS_OK;
     } while(0);
 
-    ab_tag_abort_request(tag);
+    ab_tag_abort_request_only(tag);
+
+    /* more of the tag to write: start the next request.  A bit write is always one request. */
+    if(rc == PLCTAG_STATUS_OK && !tag->is_bit && tag->offset < tag->size) {
+        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "Wrote %d of %d bytes, writing the next part.", tag->offset,
+               tag->size);
+        rc = pccc_tag_write_start((plc_tag_p)tag);
+        if(rc == PLCTAG_STATUS_PENDING) { return rc; }
+    }
 
     /* Write is complete whether it succeeded or failed */
+    tag->offset = 0;
     tag->write_in_progress = 0;
     tag->write_complete = 1;
 

@@ -88,11 +88,15 @@ ControlLogix and CompactLogix
 
 Micro800 (no path)
 
-    ab_server --plc=Micro800 --tag=TestBigArray:DINT[10]
+    ab_server --plc=Micro800 --tag=TestBigArray:DINT[10] --tag=TestSTRINGArray:STRING[4]
 
-    simple '--tag=protocol=ab-eip&gateway=127.0.0.1&plc=Micro800&elem_count=10&name=TestBigArray'
-    bits   '--tag=protocol=ab-eip&gateway=127.0.0.1&plc=Micro800&name=TestBigArray[3].17'
-    async  '--tag=protocol=ab-eip&gateway=127.0.0.1&plc=Micro800&name=TestBigArray[%d]'
+    simple  '--tag=protocol=ab-eip&gateway=127.0.0.1&plc=Micro800&elem_count=10&name=TestBigArray'
+    bits    '--tag=protocol=ab-eip&gateway=127.0.0.1&plc=Micro800&name=TestBigArray[3].17'
+    strings '--tag=protocol=ab-eip&gateway=127.0.0.1&plc=Micro800&elem_count=4&allow_field_resize=1&name=TestSTRINGArray' --write
+    async   '--tag=protocol=ab-eip&gateway=127.0.0.1&plc=Micro800&name=TestBigArray[%d]'
+
+    A Micro800 sends its strings packed at their length, so a new string of another length
+    changes the size of the tag's data: allow_field_resize=1 lets it.
 
 Omron NJ/NX
 
@@ -106,18 +110,18 @@ Omron NJ/NX
 
 PLC/5, SLC 500 and MicroLogix
 
-    ab_server --plc=PLC/5 --tag=N7[10] --tag=B3[10] --tag=ST18[4]
+    ab_server --plc=PLC/5 --tag=N7[10] --tag=B3[10] --tag=ST18[6]
     (or --plc=SLC500, or --plc=Micrologix)
 
     simple      '--tag=protocol=ab-eip&gateway=127.0.0.1&plc=plc5&elem_count=10&name=N7:0'
     bits        '--tag=protocol=ab-eip&gateway=127.0.0.1&plc=plc5&name=B3:0/4'
-    strings     '--tag=protocol=ab-eip&gateway=127.0.0.1&plc=plc5&elem_count=2&name=ST18:0' --write
+    strings     '--tag=protocol=ab-eip&gateway=127.0.0.1&plc=plc5&elem_count=6&name=ST18:0' --write
     async       '--tag=protocol=ab-eip&gateway=127.0.0.1&plc=plc5&name=N7:%d'
     multithread '--tag=protocol=ab-eip&gateway=127.0.0.1&plc=plc5&name=N7:1'
 
-    Use plc=slc500 or plc=micrologix for the others.  These PLCs cannot split a reply, so a tag
-    is limited to about 220 bytes: two strings of an ST file.  A PLC/5 behind a ControlLogix
-    DHRIO module on DH+ node 27 of channel A, with the DHRIO in slot 2:
+    Use plc=slc500 or plc=micrologix for the others.  One request carries about 220 bytes: a
+    larger tag, such as the six strings above, is read and written in several requests.  A PLC/5
+    behind a ControlLogix DHRIO module on DH+ node 27 of channel A, with the DHRIO in slot 2:
     gateway=<ControlLogix ENBT>&path=1,2,A:27:1&plc=plc5.
 
 ControlLogix through its PCCC mapping
@@ -126,6 +130,8 @@ ControlLogix through its PCCC mapping
 
     simple '--tag=protocol=ab-eip&gateway=127.0.0.1&path=1,0&plc=lgx-pccc&elem_count=10&name=N7:0'
     bits   '--tag=protocol=ab-eip&gateway=127.0.0.1&path=1,0&plc=lgx-pccc&name=B3:0/4'
+
+    Here a tag must still fit in one request, about 220 bytes.
 
 Modbus TCP
 

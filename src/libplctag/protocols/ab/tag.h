@@ -102,6 +102,12 @@ struct ab_tag_t {
      */
     uint16_t req_pccc_seq_num;
 
+    /*
+     * The parsed PCCC address.  A tag too large for one request is moved in several, each
+     * addressed at the element where the one before it stopped.
+     */
+    pccc_addr_t pccc_addr;
+
     /* number of elements and size of each in the tag. */
     pccc_file_t file_type;
     elem_type_t elem_type;

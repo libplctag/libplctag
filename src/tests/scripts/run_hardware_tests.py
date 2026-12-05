@@ -458,6 +458,10 @@ def build_manifest() -> list[Test]:
              [exe("test_bit_write"), "--bit=10", "--debug=4",
               f"--word-tag=protocol=ab-eip&gateway={plc5_gw}&plc=plc5&elem_count=1&name=N7:0",
               f"--bit-tag=protocol=ab-eip&gateway={plc5_gw}&plc=plc5&elem_count=1&name=N7:0/10"]),
+        # 200 bytes in one reply; the library plans up to 222.  N110 is 100 words.
+        test("PLC5 200-byte read in one request",
+             [exe("tag_rw2"), "--type=sint16",
+              f"--tag=protocol=ab-eip&gateway={plc5_gw}&plc=plc5&elem_count=100&name=N110:0", "--debug=4"]),
         test("missing data file PLC5 tag read",
              [exe("tag_rw2"), "--type=sint16",
               f"--tag=protocol=ab-eip&gateway={plc5_gw}&plc=plc5&elem_count=1&name=N250:0", "--debug=4"],

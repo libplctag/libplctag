@@ -1465,7 +1465,7 @@ def build_manifest() -> Manifest:
     micro800_server = ServerSpec(
         exe_path=exe("ab_server"),
         args_template=["--debug", "--plc=Micro800", "--port={PORT}", "--tag=TestDINTArray:DINT[10]",
-                        "--tag=TestString:STRING[4]", "--tag=VarShort:VSHORTSTRING[4]",
+                        "--tag=VarShort:VSHORTSTRING[4]",
                         "--udt=Point:x:DINT,y:REAL", "--tag=P:Point[1]", "--tag=Flags:BOOL[16]", "--tag=Flag:BOOL[1]"],
         startup_wait_s=1,
     )
@@ -1519,15 +1519,6 @@ def build_manifest() -> Manifest:
                "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&plc=micro800&elem_count=4"
                "&allow_field_resize=1&name=VarShort",
                "--debug=4", "--write=w0,ww1,www2,wwww3"], F)
-
-    # The fixed full-size SHORT_STRING slots ab_server also offers are not what hardware sends,
-    # so this one still spells the layout out by hand to match the simulator rather than the PLC.
-    sec.test("Micro800 SHORT_STRING read/write",
-              [exe("tag_rw2"), "--type=string",
-               "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&plc=micro800&elem_count=4&name=TestString"
-               "&str_is_counted=1&str_count_word_bytes=1&str_is_fixed_length=1&str_total_length=256"
-               "&str_max_capacity=255&str_pad_bytes=0&str_is_zero_terminated=0",
-               "--debug=4", "--write=str_zero,str_one,ShortStr,str_three"], F)
 
     # --- Omron section ---------------------------------------------------------
     omron_server = ServerSpec(
@@ -2081,6 +2072,12 @@ def build_manifest() -> Manifest:
         sec.test(f"{label} N7:300/3 bit write",
                   [exe("tag_rw2"), "--type=bit", f"--tag={tag}&name=N7:300/3", "--write=1", "--check=1", "--debug=4"], F,
                   server=pccc_high_server(plc, extra))
+    # 200 bytes in one reply, as the lab PLC/5 sends.  ab_server used to cut it short.
+    for label, plc in [("Micrologix", "micrologix"), ("PLC/5", "plc5")]:
+        sec.test(f"{label} 100-word read in one request",
+                  [exe("tag_rw2"), "--type=sint16",
+                   f"--tag=protocol=ab-eip&gateway={hgw}&plc={plc}&elem_count=100&name=N7:0", "--debug=4"], F,
+                  server=pccc_high_server(label))
 
     # --- Modbus section ------------------------------------------------------
     modbus_server = ServerSpec(
@@ -2382,25 +2379,42 @@ def build_manifest() -> Manifest:
     for label, plc, path in [("Micro800", "Micro800", ""), ("Omron", "omron-njnx", "&path=18,127.0.0.1")]:
         tag = f"protocol=ab-eip&gateway={egw}{path}&plc={plc}"
         sec = m.section(f"examples_{label.lower()}",
-                        server=example_server(f"--plc={label}", "--tag=TestBigArray:DINT[10]"))
+                        server=example_server(f"--plc={label}", "--tag=TestBigArray:DINT[10]", "--tag=TestSTRINGArray:STRING[4]"))
         sec.test(f"example simple, {label}", [exe("simple"), f"--tag={tag}&elem_count=10&name=TestBigArray"], F)
         sec.test(f"example bits, {label}", [exe("bits"), f"--tag={tag}&name=TestBigArray[3].17"], F)
+        # Omron strings wait on a hardware check of their layout; see docs/TODO.md.
+        if label == "Micro800":
+            sec.test(f"example strings, {label}",
+                     [exe("strings"), f"--tag={tag}&elem_count=4&allow_field_resize=1&name=TestSTRINGArray", "--write"], F)
         sec.test(f"example async, {label}", [exe("async"), f"--tag={tag}&name=TestBigArray[%d]"], F)
 
     for label, plc in [("PLC/5", "plc5"), ("SLC500", "slc500"), ("Micrologix", "micrologix")]:
         tag = f"protocol=ab-eip&gateway={egw}&plc={plc}"
         sec = m.section(f"examples_{plc}",
-                        server=example_server(f"--plc={label}", "--tag=N7[10]", "--tag=B3[10]", "--tag=ST18[4]"))
+                        server=example_server(f"--plc={label}", "--tag=N7[10]", "--tag=B3[10]", "--tag=ST18[300]"))
         sec.test(f"example simple, {label}", [exe("simple"), f"--tag={tag}&elem_count=10&name=N7:0"], F)
         sec.test(f"example bits, {label}", [exe("bits"), f"--tag={tag}&name=B3:0/4"], F)
-        sec.test(f"example strings, {label}", [exe("strings"), f"--tag={tag}&elem_count=2&name=ST18:0", "--write"], F)
+        # Six strings are 504 bytes, more than one PCCC reply holds, so the library reads and
+        # writes them in several requests, each at the element where the last one stopped.
+        sec.test(f"example strings, {label}", [exe("strings"), f"--tag={tag}&elem_count=6&name=ST18:0", "--write"], F)
+        # The same across element 255, where the element number in the address grows from one
+        # byte to three.
+        sec.test(f"example strings past element 254, {label}",
+                 [exe("strings"), f"--tag={tag}&elem_count=6&name=ST18:252", "--write"], F)
         sec.test(f"example async, {label}", [exe("async"), f"--tag={tag}&name=N7:%d"], F)
         sec.test(f"example multithread, {label}", [exe("multithread"), f"--tag={tag}&name=N7:1", "--seconds=2"], F)
 
     tag = f"protocol=ab-eip&gateway={egw}&path=1,0&plc=lgx-pccc"
-    sec = m.section("examples_lgx_pccc", server=example_server("--plc=LgxPccc", "--path=1,0", "--tag=N7[10]", "--tag=B3[10]"))
+    sec = m.section("examples_lgx_pccc", server=example_server("--plc=LgxPccc", "--path=1,0", "--tag=N7[10]", "--tag=B3[10]",
+                                                                 "--tag=ST18[6]"))
     sec.test("example simple, PCCC-mapped Logix", [exe("simple"), f"--tag={tag}&elem_count=10&name=N7:0"], F)
     sec.test("example bits, PCCC-mapped Logix", [exe("bits"), f"--tag={tag}&name=B3:0/4"], F)
+    # PCCC-mapped Logix does not split a tag across requests yet, so a tag too large for one
+    # fails the create with TOO_LARGE.  It used to create and then report every read BUSY.
+    too_large = sec.test("PCCC-mapped Logix tag too large for one request fails the create",
+                         [exe("tag_rw2"), "--type=string", f"--tag={tag}&elem_count=6&name=ST18:0"], F, expect_failure=True)
+    sec.test("check: PCCC-mapped Logix too-large create reports TOO_LARGE", None, F, depends_on=too_large.id, ports_needed=0,
+             check=CheckSpec(log_file=too_large.log_file, pattern=r"PLCTAG_ERR_TOO_LARGE", expected=1, at_least=True))
 
     tag = f"protocol=modbus-tcp&gateway={egw}&path=1"
     sec = m.section("examples_modbus",

@@ -21,6 +21,7 @@
 - `tag_rw2 --type=text` prints a tag's data as plain text: the JSON of a tag with `data_format=json`, or a string tag's strings, one per line.
 - `plc_tag_create_from_tag()` copies the source tag's data encoding (`str_*`, byte orders, `write_pad_alignment_bytes`); the new tag's string can override any of it.
 - `write_pad_alignment_bytes` replaces `str_pad_to_multiple_bytes_EXPERIMENTAL`. It pads any write that fits in one request, not just strings.
+- PLC/5, SLC 500 and MicroLogix tags too large for one request are read and written in several, each starting at the element where the one before it stopped.  Before, they failed.  A tag with a bit or sub-element in its name must still fit in one request, and so must a PCCC-mapped Logix (`lgx-pccc`) tag.
 
 ### Changed
 
@@ -86,6 +87,7 @@
 - Modbus: dropped events, request/response payload mismatch, idle tag leak, double free of a request slot, a write reply for another request completed the write with status `PENDING`.
 - Windows: closed sockets were not detected the same way as on POSIX.
 - Reply data is read before a closed socket is handled.
+- A PCCC tag too large for one request was created, and then every read returned `PLCTAG_ERR_BUSY`.  A create whose first read cannot start now fails with that read's error.
 - musl builds link `libatomic` when needed.
 
 ### ab_server
@@ -97,6 +99,8 @@
 - `--random-fill` fills tags with random data.
 - `--reject_fo` is removed.
 - BOOL arrays go on the wire as the PLCs send them: type DWORD (0xD3) with a 32-bit word per BOOL on ControlLogix and Micro800, packed bits in whole 2-byte words on Omron, and one byte for one element.
+- `STRING` on Micro800 is SHORT_STRINGs packed at their length, as the PLC sends them, instead of fixed 256-byte slots.  `VSHORTSTRING` is the same type.
+- PLC/5, SLC 500 and MicroLogix replies carry 244 bytes of CIP, as the PLC/5 does.  Before, 244 bytes was the whole packet, so a read of more than about 188 bytes came back short.
 
 ### modbus_server
 

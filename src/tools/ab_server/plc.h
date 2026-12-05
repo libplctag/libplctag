@@ -57,8 +57,8 @@ typedef uint16_t tag_type_t;
  * SHORT_STRING is a 1-byte count followed by that many characters, and it is *not* fixed
  * length: a real Micro800 returns only the count byte and the valid characters, so the size on
  * the wire varies per string.  The count is one byte, so 255 characters is the hard ceiling
- * (the PLC's own internal limit is lower but undocumented).  This simulator stores each element
- * in a full-size slot rather than packing them, so the slot is the worst case.
+ * (the PLC's own internal limit is lower but undocumented).  This simulator packs them the same
+ * way.
  */
 #define TAG_CIP_TYPE_SHORT_STRING ((tag_type_t)0x00DA)
 
@@ -89,7 +89,6 @@ typedef uint16_t tag_type_t;
  */
 #define TAG_CIP_STRING_COUNT_WORD_BYTES (2)
 #define TAG_CIP_SHORT_STRING_COUNT_WORD_BYTES (1)
-#define TAG_CIP_SIZE_SHORT_STRING (256) /* 1 count byte + up to 255 characters. */
 #define TAG_CIP_SIZE_LOGIX_STRING (88)
 
 /* longest encoded type is the 4-byte abbreviated struct above. */
