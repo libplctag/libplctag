@@ -2348,9 +2348,12 @@ static int requests_single_step(cip_conn_p session, session_sm_t *sm) {
     if(b->state == REQ_START) {
         if(!take_batch(session, b)) { return PLCTAG_STATUS_OK; }
 
-        if((rc = start_batch(session, sm)) != PLCTAG_STATUS_PENDING) { requeue_batch(session, b); }
+        if((rc = start_batch(session, sm)) != PLCTAG_STATUS_PENDING) {
+            requeue_batch(session, b);
+            return rc;
+        }
 
-        return rc;
+        /* send now: waiting for the socket to be writable first costs a poll() per request. */
     }
 
     switch(exchange_step(session, &sm->ex)) {
@@ -2375,9 +2378,12 @@ static int requests_packed_step(cip_conn_p session, session_sm_t *sm) {
     if(b->state == REQ_START) {
         if(!take_batch(session, b)) { return PLCTAG_STATUS_OK; }
 
-        if((rc = start_batch(session, sm)) != PLCTAG_STATUS_PENDING) { requeue_batch(session, b); }
+        if((rc = start_batch(session, sm)) != PLCTAG_STATUS_PENDING) {
+            requeue_batch(session, b);
+            return rc;
+        }
 
-        return rc;
+        /* send now: waiting for the socket to be writable first costs a poll() per request. */
     }
 
     switch(exchange_step(session, &sm->ex)) {
@@ -2943,6 +2949,9 @@ int recv_some(cip_conn_p session, int timeout_ms) {
                                   PLCTAG_ERR_TOO_LARGE);
             return PLCTAG_ERR_TOO_LARGE;
         }
+
+        /* the body usually came with the header: read it now rather than after another poll(). */
+        if(session->data_offset < data_needed) { return recv_some(session, timeout_ms); }
     }
 
     if(session->data_offset < data_needed) { return PLCTAG_STATUS_PENDING; }
