@@ -47,7 +47,7 @@ L81 (v31.11, `TestBigArray[0]`, 1 connection, 5 s, 2 runs each, 0 errors): both 
 150, 200 and 250 tags, poll 1 ms and 0, within 3% of each other; the PLC sets the rate. HEAD's median
 latency is 0.8 ms (11%) higher at 200 and 250 tags with poll 1 ms, at the same throughput.
 
-## Fixes 1-3 (sync CIP syscalls, uncommitted on 2026-12-04)
+## Fixes 1-3 (sync CIP syscalls, committed in `83266f4c`)
 
 1. Send at once after building a batch instead of waiting for `poll(POLLOUT)` (`session.c` `requests_single_step`, `requests_packed_step`).
 2. Read the reply body right after the header instead of after another `poll()` (`session.c` `recv_some`).
