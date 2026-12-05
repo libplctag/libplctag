@@ -36,7 +36,7 @@
  * extern "C" in libplctag.h shows up here as a link error, so building this is most of the test.
  */
 
-#include <cstdio>
+#include <stdio.h>
 #include <libplctag/lib/libplctag.h>
 
 
@@ -45,11 +45,11 @@ int main() {
     const char *ok_name = plc_tag_decode_error(PLCTAG_STATUS_OK);
 
     if(major < 2 || !ok_name) {
-        std::fprintf(stderr, "The library did not answer from C++: version_major %d.\n", (int)major);
+        fprintf(stderr, "The library did not answer from C++: version_major %d.\n", (int)major);
         return 1;
     }
 
-    std::printf("C++ API OK: library %d.%d.%d, status OK is %s.\n", (int)major,
+    printf("C++ API OK: library %d.%d.%d, status OK is %s.\n", (int)major,
                 (int)plc_tag_get_int_attribute(0, "version_minor", -1), (int)plc_tag_get_int_attribute(0, "version_patch", -1),
                 ok_name);
 
