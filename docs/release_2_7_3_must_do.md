@@ -22,12 +22,12 @@ longer in the tree (git history). Items already fixed and tested are left out.
 | 7 | CIP tag ramp, 200 to 200000 tags, zero delay | SP 1.3/1.4 | `run_tag_ramp.py` + `test_many_tags --passes --read-s` | Linux 2026-11-29: pass, 426 ms median at 200000 tags, HEAD only; see SUMMARY.md |
 | 8 | Modbus tag ramp, 50 to 50000 tags | SP 2.3 | New ramp test, stop at 100% server CPU | Linux 2026-11-29: pass at 1 and 8 connections, no failures at 50000 tags, stop rule not reached (server peak 92.1% at 8 connections); see SUMMARY.md |
 | 9 | Machine-total and per-thread CPU monitoring | SP 3.4 | Added to `run_perf_compare.py`; macOS path untested | Done (Linux) |
-| 10 | v2.7.2 vs HEAD: no regressions | SP 3.5 | Keep the pairwise comparison; no 2.7.0/2.7.1 table | Linux 2026-12-03 to 04 (SUMMARY.md, 2.7.3 release gate): sync CIP CPU per op +5 to +15% traced to extra syscalls per op, fixed by fixes 1-3 (`83266f4c`); with them, 42 release cells: ops/s 40 same 2 better, sync CPU same as v2.7.2, async CPU better. Async 200/250 tags at 1 connection (-37%) is the `--poll-ms` alignment in the simulator; the L81 shows no loss. Open: runs 1 and 3 not rerun with the fixes. Earlier: Linux 2026-11-29: Modbus 0 WORSE of 192 |
+| 10 | v2.7.2 vs HEAD: no regressions | SP 3.5 | Keep the pairwise comparison; no 2.7.0/2.7.1 table | Linux 2026-12-03 to 04 (SUMMARY.md, 2.7.3 release gate): sync CIP CPU per op +5 to +15% traced to extra syscalls per op, fixed by fixes 1-3 (`83266f4c`); with them, 42 release cells: ops/s 40 same 2 better, sync CPU same as v2.7.2, async CPU better. Async 200/250 tags at 1 connection (-37%) is the `--poll-ms` alignment in the simulator; the L81 shows no loss. 2026-12-05 rerun with the fixes: run 1 ops/s 10 WORSE of 192 (async 100 tags x 1 thread, -11 to -17%: the 1 ms poll; same as v2.7.2 at poll 0), CPU 21 WORSE (async 10 tags, +5 to +20%); run 3 Logix and a Micro800/Modbus spot check: no WORSE. Earlier: Linux 2026-11-29: Modbus 0 WORSE of 192 |
 | 11 | Fairness gate thresholds | SP 3A | Functional on M1, final on Linux | Linux 2026-11-24: gate agreed: one thread, every tag within 1 op of the median per connection; in `stats.c`. 2026-11-29: Modbus tags start at a random point in the period, and `test_fairness` counts from test start, so the gate holds at 1 on CI (all platforms green) |
 | 12 | Release regression gate | SP 4 | Covered by 5-11 | Follows from them |
 | 13 | Allocation counting by interposing | SP 5 | macOS and Linux | Linux: no counts (2026-11-24, 2026-12-04). Cause: glibc's `RTLD_DEFAULT` is NULL, so `test_many_tags` never looked up `alloc_count_mark`; fixed. Linux 2026-12-05: CIP 29 allocs per create, 0 per read; Modbus 19 and 0 |
 | 14 | Re-run Linux fairness and Modbus scale matrices, deep idle blocked | PF | User runs | Linux 2026-11-29 to 30: Modbus scale 0 WORSE of 192; fairness matrix (200 tags, 5 rounds): Modbus 84 of 84 better, Logix and Micro800 70 of 84 WORSE on CPU per op, tag cv under 2.2%. Linux 2026-11-24: Modbus fairness spot check run; CIP fairness at 200 tags run. 2026-11-29: ControlLogix and Omron fairness rerun against `ab_server`, Modbus fairness at 0 and 1.1 ms delay, all within 1 of the median |
-| 15 | Final performance numbers | PF | Linux machine | Linux 2026-12-03 to 04: release gate runs, see item 10 and SUMMARY.md. Open: runs 1 and 3 with fixes 1-3 |
+| 15 | Final performance numbers | PF | Linux machine | Linux 2026-12-03 to 05: release gate runs and the rerun with fixes 1-3, see item 10 and SUMMARY.md |
 | 17 | Small first packet of an async cycle | PF | Deferred: only a tight poll loop shows it | Deferred 2026-11-08 |
 | 18 | Backoff unit tests on Windows and ARM in CI | DF | Not reviewed | CI green on all platforms 2026-11-29 (runs 46232717564, 46233197031) |
 
@@ -182,7 +182,7 @@ Items 3, 4 and 16 are not part of this release. Numbers are kept so other docs s
   growing with connections; ops/s within about 2%. Profile 2026-11-30 (SUMMARY.md): CIP async packs as well as v2.7.2 (about 12 reads per packet); the cost is one handler pass per queued request, from `socket_wake()` in `session_add_request()`. Sync: extra send/recv/poll and clock_gettime per op, cause not found. Open.
 - **State 2026-12-05:** the sync CPU cost was extra syscalls per op (13 against v2.7.2's 5); fixes 1-3
   (`83266f4c`) bring it to 9 and sync CPU per op back to v2.7.2's. The async 200/250-tag loss at 1
-  connection is the poll alignment above; the L81 shows none. Runs 1 and 3 not rerun with the fixes.
+  connection is the poll alignment above; the L81 shows none. Rerun 2026-12-05: see item 10.
 
 ## 11. Fairness gate thresholds
 
