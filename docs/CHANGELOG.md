@@ -21,7 +21,7 @@
 - `tag_rw2 --type=text` prints a tag's data as plain text: the JSON of a tag with `data_format=json`, or a string tag's strings, one per line.
 - `plc_tag_create_from_tag()` copies the source tag's data encoding (`str_*`, byte orders, `write_pad_alignment_bytes`); the new tag's string can override any of it.
 - `write_pad_alignment_bytes` replaces `str_pad_to_multiple_bytes_EXPERIMENTAL`. It pads any write that fits in one request, not just strings.
-- PLC/5, SLC 500 and MicroLogix tags too large for one request are read and written in several, each starting at the element where the one before it stopped.  Before, they failed.  A tag with a bit or sub-element in its name must still fit in one request, and so must a PCCC-mapped Logix (`lgx-pccc`) tag.
+- PLC/5, SLC 500 and MicroLogix tags too large for one request are read and written in chunks. A tag with a bit or sub-element in its name must still fit in one request, and so must a PCCC-mapped Logix (`lgx-pccc`) tag.
 
 ### Changed
 
@@ -34,7 +34,7 @@
 - EIP session setup uses `connection_inactivity_timeout_ms` instead of a fixed 32 s.
 - `plc_tag_set_size()` returns `PLCTAG_ERR_BUSY` while a read or write is in flight.
 - PCCC L-file bit tags such as `L10:0/23` can be read; a write fails with `PLCTAG_ERR_UNSUPPORTED` because these files are only written as whole words.
-- The callback and threading rules are documented: see "Callbacks" and "Controlling Multi-threaded Access to a Tag" on the API wiki page.
+- The callback and threading rules are documented. See "Callbacks" and "Controlling Multi-threaded Access to a Tag" on the API wiki page.
 - Forward Open negotiates its size: it accepts a size the PLC offers and steps down on refusal or "out of connections".
 - A permanent Forward Open failure fails the tags waiting on that connection instead of retrying forever.
 - Reconnects use one backoff with jitter for CIP and Modbus.
@@ -47,7 +47,7 @@
 ### Deprecated
 
 - `share_session`: logs a warning; use `connection_group_id`.
-- `elem_type`: logs a warning when given in a tag string; to be removed.  PCCC tags take the type from the data file in the tag name, and CIP tags get it from the PLC or the byte order attributes.
+- `elem_type`: logs a warning when given in a tag string. It is to be removed.  PCCC tags take the type from the data file in the tag name, and CIP tags get it from the PLC or the byte order attributes.
 - `raw_tag_type_bytes.length`: use `plc_tag_get_attribute_size(tag, "raw_tag_type_bytes")`.
 
 ### Removed
