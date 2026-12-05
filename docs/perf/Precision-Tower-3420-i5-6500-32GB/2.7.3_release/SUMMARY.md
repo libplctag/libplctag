@@ -11,10 +11,10 @@ idle blocked before and after. Verdict rule: medians differ by more than 5% and 
 | 1 scale_logix (1 ms delay, 3 rounds) | 192 | 0 | 16 / 27 / 149 | 66 / 78 / 48 | 20 |
 | 2 release_logix (0.3 ms delay, 3 rounds; rerun 2026-12-04) | 252 | 0 | 5 / 13 / 234 | 44 / 125 / 83 | 19 |
 | 3 fairness (Logix, Micro800, Modbus, 5 rounds) | 252 | 0 | 12 / 23 / 217 | 6 / 167 / 79 | 53 |
-| 4 alloc_cip, alloc_modbus | - | all steps rc=1 | no numbers | | |
+| 4 alloc_cip, alloc_modbus (rerun 2026-12-05, HEAD `35be4f17` + fix) | 8 steps | 0 | see Allocations | | |
 
 - Run 2's first attempt (2026-12-03) lost 121 of 252 cells: a side experiment killed the chain's `ab_server` with `pkill -f`. Rerun in full.
-- Run 4: "alloc_count did not load", the open problem below; expected.
+- Run 4: "alloc_count did not load". Cause found 2026-12-05: glibc defines `RTLD_DEFAULT` as NULL, and `test_many_tags` skipped `dlsym` on a NULL handle, so the marks never printed (macOS's is not NULL). Fixed and rerun 2026-12-05, see Allocations.
 
 ## Findings
 
@@ -22,13 +22,13 @@ idle blocked before and after. Verdict rule: medians differ by more than 5% and 
 |---|---|
 | Async CPU per read | Better in most cells: -26 to -40% us/op in run 2 |
 | Sync CPU per read (CIP) | WORSE +5 to +15% at 50 to 250 tags (run 2: 43 cells); **fixed by fixes 1-3**, see below |
-| Small async (run 1, 10 tags) | CPU +14 to +30%; not rerun with fixes 1-3 |
+| Small async (run 1, 10 tags) | CPU +14 to +30%; with fixes 1-3 +5 to +20% (20 cells), still WORSE |
 | Logix memory | Sync cells 49-62 MB to 82 MB at 10,000 tags (run 3, all 42 Logix sync cells); 3.6 to 3.8 MB at 100-250 tags. Each tag keeps its request buffer; in CHANGELOG, to trim later |
 | Modbus | All better (run 3) |
-| Micro800 | 5 cells CPU WORSE +5 to +13% (run 3) |
+| Micro800 | 5 cells CPU WORSE +5 to +13% (run 3); with fixes 1-3 all same or better |
 | Logix async, 3+ connections | Far better: v2.7.2 collapses at 4-8 threads x 8 connections (run 3) |
-| Logix async, 10,000 tags, 1-2 connections | ops/s -5 to -10% in 12 cells (run 3) |
-| Logix async 100 tags, 1 thread (run 1) | ops/s -14 to -18%; likely the poll alignment below, not checked |
+| Logix async, 10,000 tags, 1-2 connections | ops/s -5 to -10% in 12 cells (run 3); with fixes 1-3 -4.9 to +3.4%, CPU 4-18% better |
+| Logix async 100 tags, 1 thread (run 1) | ops/s -14 to -18%; with fixes 1-3 -11 to -17%. The 1 ms poll alignment below: at poll 0 all 8 cells same (+0.1 to +2.2%), CPU 2-7% better |
 
 ## Async 200 and 250 tags, 1 connection (run 2: ops/s -37%, -34%)
 
@@ -72,10 +72,43 @@ Release matrix, 42 cells (sync and async at 50x2, 50x4, 50x8 g4t, 100x4, 150x2),
 
 Worst sync cell against v2.7.2: 50x2 g1t, +6.7% (inside the ranges, so "same").
 
+## Allocations (run 4, 2026-12-05)
+
+HEAD only (`run_tag_ramp.py --alloc-count`, Release, 1 connection, no delay, at least 10 read passes per step).
+
+| Protocol | Tags | Allocs per create | Allocs per read |
+|---|---|---|---|
+| CIP | 200 / 2000 / 20000 / 200000 | 29.0-29.1 | 0.0000-0.0012 |
+| Modbus | 50 / 500 / 5000 / 50000 | 19.1-19.5 | 0.0000-0.0001 |
+
+Steady-state reads allocate nothing. The two allocations per CIP read seen on the M1 on 2026-11-18 are gone.
+
+## Rerun with fixes 1-3, 2026-12-05
+
+B = HEAD `7ca21859` (Release, fixes 1-3), A = v2.7.2, deep idle blocked, 1 ms server delay.
+
+| Run | Cells | ops/s WORSE / better / same | CPU us/op WORSE / better / same | Memory WORSE |
+|---|---|---|---|---|
+| 1 scale_logix, 3 rounds (12-03 without fixes) | 192 | 16 / 27 / 149 | 66 / 78 / 48 | 20 |
+| 1 scale_logix, 3 rounds, with fixes | 192 | 10 / 28 / 154 | 21 / 105 / 66 | 23 |
+
+- Still WORSE: async 10 tags, CPU +5 to +20% (20 cells, was +15 to +30%); async 100 tags x 1 thread, ops/s
+  -11 to -17% (7 cells, unchanged) and 100x4 -6 to -7% (3 cells); sync 100x2 g1t CPU +5.8% (was +12.9%).
+- Memory: HEAD with fixes is the same as HEAD on 12-03 (median +0.0 MB, -0.1 to +0.2). Against v2.7.2 the sync
+  cells are +0.1 to +0.3 MB at 100 tags and +0.5 to +1.2 MB at 1000 tags (the kept request buffer, about 1 KB
+  per tag); the 20 to 23 change is cells crossing the 5% edge.
+- Run 3 was stopped after 66 Logix cells (10,000 tags, 5 rounds each): sync ops/s and CPU within 2% of v2.7.2;
+  the 12 async cells WORSE on 12-03 now -4.9 to +3.4% ops/s and 4 to 18% less CPU per op.
+- Spot check instead of the rest of run 3 (13 cells, 3 rounds): Micro800's 5 CPU-WORSE cells are now -5.2 to
+  -0.3% (same or better); Modbus 1 and 8 threads, sync and async: ops/s +0.2 to +3.2%, CPU 34 to 64% better,
+  as on 12-03.
+- Async 100 tags x 1 thread, 1-8 connections, 3 rounds: poll 1 ms ops/s -9.9 to -17.8% (8 WORSE), poll 0
+  +0.1 to +2.2% (8 same), CPU per op better at both. The loss is the benchmark's poll wait, as at 200 tags.
+
 ## Not done
 
-- Run 1 and run 3 not rerun with fixes 1-3.
-- Packing cliff bisect: Logix simulator only (HEAD one-request limit 152 single-DINT reads; v2.7.2 shows no step because it sends what is queued). Omron and the plain Forward Open size not run.
+- Run 3 complete rerun (stopped after the Logix cells; Micro800 and Modbus spot checked).
+- One-request limit (`--request-limit`): Logix simulator only. HEAD fills each request, so a pass needs 1 request up to 152 single-DINT reads and 2 from 153; with one request in flight the second costs one more server delay per pass (1 ms delay: 2.7 to 3.6 ms per pass). v2.7.2 shows no step because it sends several small requests at every tag count. Omron and the plain Forward Open size not run.
 - Windows and macOS runs: harness (`perf_agent.py`, `perf_coord.py`) built, not yet used.
 
 # Phase 9 Linux runs, 2026-11-23 to 24

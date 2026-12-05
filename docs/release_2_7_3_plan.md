@@ -253,10 +253,10 @@ Runs on the code from Phase 8.  Items are from the must-do list.
 | --- | --- | --- |
 | #6 | Connection-count ramp on the L81, 1 to 8 connections | Linux 2026-11-29: pass, 1 to 8 connections, 24.0k to 25.3k ops/s, 0 errors; Forward Close warnings at teardown, being fixed |
 | #8 | Modbus tag ramp, 50 to 50000 tags | Built 2026-11-18 (`run_tag_ramp.py --protocol=modbus`); Linux 2026-11-29: pass at 1 and 8 connections, no failures at 50000 tags |
-| #13 | Allocation counting by interposing, macOS and Linux | Built 2026-11-18 (`liballoc_count`, `run_tag_ramp.py --alloc-count`); macOS checked; Linux 2026-11-24: no counts |
-| #10 | v2.7.2 vs HEAD, no regressions | Linux 2026-11-24: WORSE cells (Modbus 14, Logix 368) |
+| #13 | Allocation counting by interposing, macOS and Linux | Built 2026-11-18 (`liballoc_count`, `run_tag_ramp.py --alloc-count`); macOS checked; Linux: no counts, cause fixed 2026-12-05 (glibc `RTLD_DEFAULT` is NULL); rerun: CIP 29 allocs per create, 0 per read; Modbus 19 and 0 |
+| #10 | v2.7.2 vs HEAD, no regressions | Linux 2026-12-03 to 04: sync CIP CPU regression fixed by fixes 1-3 (`83266f4c`); async 200/250-tag loss is a simulator poll artifact, none on the L81. 2026-12-05 rerun with the fixes: left is async 10 tags CPU +5 to +20%; async 100 tags x 1 thread ops/s -11 to -17% is the 1 ms poll (same at poll 0). See SUMMARY.md |
 | #11 | Fairness gate thresholds, final on Linux | Linux 2026-11-24: gate agreed (single thread, every tag within 1 op of the median); in `stats.c`. 2026-11-29: Modbus start stagger and count-from-start fix; CI green at 1 |
-| #14, #15 | Linux fairness and Modbus scale matrices; final performance numbers | Linux 2026-11-29 to 30: Modbus scale 0 WORSE of 192; Logix scale 158 of 192 and release 212 of 252 WORSE (CIP CPU per op +15 to +25%, being profiled); fairness matrix 5 rounds (Modbus all better; Logix and Micro800 70 of 84 WORSE). Earlier: Modbus fairness spot check; CIP fairness at 200 tags; 2026-11-29 fairness rerun after the stagger (Modbus, ControlLogix, Omron) |
+| #14, #15 | Linux fairness and Modbus scale matrices; final performance numbers | Linux 2026-11-29 to 30: Modbus scale 0 WORSE of 192; Logix scale 158 of 192 and release 212 of 252 WORSE (CIP CPU per op +15 to +25%, fixed 2026-12-04 by fixes 1-3; see #10); fairness matrix 5 rounds (Modbus all better; Logix and Micro800 70 of 84 WORSE). Earlier: Modbus fairness spot check; CIP fairness at 200 tags; 2026-11-29 fairness rerun after the stagger (Modbus, ControlLogix, Omron) |
 | #18 | Backoff unit tests in Windows and ARM CI | Done: CI green on all platforms 2026-11-29 |
 
 Release when all of Phase 9 passes.

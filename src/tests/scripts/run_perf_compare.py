@@ -371,15 +371,15 @@ def run_one(binary, c, args, server):
     return lines[-1].split(","), server_pct, server_rss_kb(server.pid) if server else 0, cpu
 
 
-def pack_cliff(args, hardware):
+def request_limit(args, hardware):
     """Bisect the largest tag count whose async reads still fit one packed request per pass.
 
-    One thread, one connection, single DINT reads.  Past the cliff a pass needs a second
-    request, so passes/s (ops/s / tags) drops; the probe is called one-packet when its
+    One thread, one connection, single DINT reads.  Past the limit a pass needs a second
+    request, which waits one more round trip, so passes/s (ops/s / tags) drops; the probe is called one-packet when its
     passes/s is above the midpoint of the two ends' rates.
     """
-    protocol = args.pack_cliff
-    lo0, hi0 = args.cliff_range
+    protocol = args.request_limit
+    lo0, hi0 = args.limit_range
     delay = 1.0 if args.delay_ms is None else args.delay_ms
     log = tempfile.TemporaryFile()
     server = None if hardware else start_server(protocol, delay, args.server_dir, log)
@@ -394,7 +394,7 @@ def pack_cliff(args, hardware):
                     c = dict(protocol=protocol, delay=delay, tags=tags, threads=1, groups=1, elems=1, mode="async", op="read")
                     got = run_one(binary, c, args, server)
                     if got is None:
-                        sys.exit(f"pack cliff: side {side} failed at {tags} tags")
+                        sys.exit(f"request limit: side {side} failed at {tags} tags")
                     row = dict(zip(HARNESS_COLUMNS, got[0]))
                     rate = float(row["ops_per_sec"]) / tags
                     out.writerow([side, protocol, delay, tags, row["ops_per_sec"], f"{rate:.1f}", row["cpu_us_per_op"],
@@ -405,7 +405,7 @@ def pack_cliff(args, hardware):
                 lo, hi = lo0, hi0
                 r_lo, r_hi = probe(lo), probe(hi)
                 if r_hi > 0.75 * r_lo:
-                    print(f"{side}: no cliff between {lo} and {hi} tags (passes/s {r_lo:.1f} -> {r_hi:.1f})")
+                    print(f"{side}: no one-request limit between {lo} and {hi} tags, no step in passes/s ({r_lo:.1f} -> {r_hi:.1f})")
                     found[side] = None
                     continue
                 threshold = (r_lo + r_hi) / 2
@@ -416,12 +416,12 @@ def pack_cliff(args, hardware):
                     else:
                         hi = mid
                 found[side] = lo
-                print(f"{side}: cliff after {lo} tags ({protocol}, single DINT reads)")
+                print(f"{side}: one-request limit {lo} tags ({protocol}, single DINT reads)")
     finally:
         if server:
             stop_server(server, log)
         log.close()
-    print(f"pack cliff {protocol}: A {found.get('A')} tags, B {found.get('B')} tags")
+    print(f"one-request limit {protocol}: A {found.get('A')} tags, B {found.get('B')} tags")
 
 
 def server_rss_kb(pid):
@@ -638,10 +638,10 @@ def main():
     p.add_argument("--tags-per-thread", type=int_list, default=(100,), help="thread sweep: tags per thread, comma separated")
     p.add_argument("--interleave", action="store_true", help="create tags round-robin across threads")
     p.add_argument("--mutex-shim", type=Path, help="LD_PRELOAD this mutex_wait_shim into the clients (Linux)")
-    p.add_argument("--pack-cliff", choices=["logix", "omron"],
-                   help="bisect the tag count where async single-DINT reads stop fitting one packed request")
+    p.add_argument("--request-limit", choices=["logix", "omron"],
+                   help="bisect the most async single-DINT reads that fit one packed request")
     p.add_argument("--tag-attrs", help="append these attributes to every tag string, e.g. conn_only_use_old_forward_open=1")
-    p.add_argument("--cliff-range", type=int_list, default=(150, 250), help="pack cliff: low,high tag counts to bisect")
+    p.add_argument("--limit-range", type=int_list, default=(150, 250), help="request limit: low,high tag counts to bisect")
     p.add_argument("--self-check", action="store_true")
     p.add_argument("--from-csv", type=Path, help="print the verdicts for an earlier --out file, without running anything")
     args = p.parse_args()
@@ -655,10 +655,10 @@ def main():
     hardware = bool(args.logix_attrs)
     if not args.a or not args.b or (not hardware and not args.server_dir):
         p.error("--a, --b and --server-dir (or --logix-attrs) are required")
-    if args.pack_cliff:
-        if hardware and args.pack_cliff != "logix":
-            p.error("--pack-cliff on hardware is Logix only")
-        pack_cliff(args, hardware)
+    if args.request_limit:
+        if hardware and args.request_limit != "logix":
+            p.error("--request-limit on hardware is Logix only")
+        request_limit(args, hardware)
         return
 
     if args.fairness_matrix:

@@ -135,11 +135,12 @@ static void mark(const char *label) {
 static void find_alloc_count_mark(void) {
 #ifdef POSIX_PLATFORM
 #    ifdef RTLD_DEFAULT
-    void *handle = RTLD_DEFAULT;
+    /* glibc's RTLD_DEFAULT is NULL, so it must not be tested like a dlopen() handle. */
+    *(void **)&mark_fn = dlsym(RTLD_DEFAULT, "alloc_count_mark");
 #    else
     void *handle = dlopen(NULL, RTLD_LAZY); /* glibc without _GNU_SOURCE: the global scope includes LD_PRELOAD */
-#    endif
     if(handle) { *(void **)&mark_fn = dlsym(handle, "alloc_count_mark"); }
+#    endif
 #endif
 }
 

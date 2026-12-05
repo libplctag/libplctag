@@ -68,6 +68,7 @@ struct conn_stats_t {
     atomic_int64_t tag_ops_completed;
     atomic_int64_t request_timeouts;
     atomic_int64_t error_responses;
+    atomic_int64_t aborted_in_flight; /* replies that arrived for requests aborted after they were sent */
 
     atomic_int64_t requests_sent_at_connect;
     atomic_int64_t responses_received_at_connect;
@@ -99,6 +100,7 @@ extern void conn_stats_response_received(conn_stats_t *stats);
 extern void conn_stats_response_time(conn_stats_t *stats, int64_t response_us);
 extern void conn_stats_tag_ops(conn_stats_t *stats, int32_t completed, int32_t errors);
 extern void conn_stats_request_timeout(conn_stats_t *stats);
+extern void conn_stats_aborted_in_flight(conn_stats_t *stats, int32_t count);
 extern void conn_stats_requests_in_flight(conn_stats_t *stats, int32_t count);
 extern void conn_stats_tag_added(conn_stats_t *stats);
 extern void conn_stats_tag_removed(conn_stats_t *stats);

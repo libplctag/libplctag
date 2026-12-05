@@ -140,6 +140,11 @@ extern void conn_stats_tag_ops(conn_stats_t *stats, int32_t completed, int32_t e
 extern void conn_stats_request_timeout(conn_stats_t *stats) { add64(&stats->request_timeouts, 1); }
 
 
+extern void conn_stats_aborted_in_flight(conn_stats_t *stats, int32_t count) {
+    if(count > 0) { add64(&stats->aborted_in_flight, count); }
+}
+
+
 extern void conn_stats_requests_in_flight(conn_stats_t *stats, int32_t count) {
     atomic_set_int32(&stats->requests_in_flight, count);
 }

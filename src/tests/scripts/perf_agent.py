@@ -280,7 +280,7 @@ def run(plan):
                f"--out={out / 'compare.csv'}", *step.get("args", [])]
         if not any(a.startswith("--logix-attrs") for a in step.get("args", [])):
             cmd.append(f"--server-dir={b_lib}")
-        if not any(a.startswith("--pack-cliff") for a in step.get("args", [])):
+        if not any(a.startswith("--request-limit") for a in step.get("args", [])):
             cmd.append(f"--summary={out / 'summary.csv'}")
         (out / "env_before.json").write_text(json.dumps(info(plan.get("plc")), indent=1))
         print(f"perf_agent: {step['name']}: start {time.strftime('%H:%M:%S')}", flush=True)
