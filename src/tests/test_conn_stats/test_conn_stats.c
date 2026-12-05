@@ -48,6 +48,7 @@
  *              and 0 after it.
  *   errors     --error-attrs makes a tag the device answers with an error status:
  *              error_responses grows.
+ *   aborted_in_flight is 0 in basic; test_request_churn checks that it grows.
  *   timeout    the server leaves the first request unanswered (ab_server --no_reply=1):
  *              request_timeouts grows and the request goes through after a reconnect.
  *   separate   --tag is an lgx-pccc tag and --conn-tag an @connection tag without plc at the
@@ -248,6 +249,7 @@ static int32_t run_basic(int32_t data_tag, const char *tag_string) {
     check(wait_for32(conn, "requests_in_flight", 0, 1000), "requests_in_flight is 0 when idle");
     check(get64(conn, "request_timeouts") == 0, "request_timeouts is 0");
     check(get64(conn, "error_responses") == 0, "error_responses is 0");
+    check(get64(conn, "aborted_in_flight") == 0, "aborted_in_flight is 0");
     check(get32(conn, "connect_failure_count") == 0, "connect_failure_count is 0");
     check(get32(conn, "idle_disconnect_count") == 0, "idle_disconnect_count is 0");
     check(get32(conn, "retry_delay_ms") == 0, "retry_delay_ms is 0");

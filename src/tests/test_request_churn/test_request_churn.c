@@ -44,6 +44,8 @@
  * Tag i is set to value_for(i) before the churn starts and only ever writes that value, so a
  * read that succeeds returns value_for(i).  Anything else is a reply that landed in the wrong
  * request.  The setup write matters on a real PLC, where earlier tests leave their own values.
+ * It fails if no reply arrived for a request aborted after it was sent (@connection
+ * aborted_in_flight), the case where the IO thread still holds a request its tag gave up.
  *
  * Usage: test_request_churn "<base tag string>" <name> <tags> <threads> <seconds>
  *   Tag i is <name>[i], one DINT.  A PCCC data file name ending in ':' (N7:) gives N7:<i>, one INT.
@@ -180,6 +182,8 @@ int main(int argc, char **argv) {
     worker_t workers[MAX_THREADS];
     int32_t seconds = 0;
     int32_t failures = 0;
+    int32_t conn = 0;
+    int64_t aborted_in_flight = 0;
 
     if(argc != 6) {
         printf("Usage: test_request_churn \"<base tag string>\" <name> <tags> <threads> <seconds>\n");
@@ -225,6 +229,13 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* all the tags share one connection; this tag keeps it and reads its counters. */
+    conn = plc_tag_create_from_tag(tags[0], "name=@connection", NULL, NULL, CREATE_TIMEOUT);
+    if(conn < 0) {
+        printf("FAIL: unable to create the @connection tag: %s.\n", plc_tag_decode_error(conn));
+        return 1;
+    }
+
     end_time = compat_time_ms() + (int64_t)seconds * 1000;
 
     for(int32_t t = 0; t < num_threads; t++) {
@@ -240,16 +251,24 @@ int main(int argc, char **argv) {
         if(tags[i] >= 0) { plc_tag_destroy(tags[i]); }
     }
 
+    aborted_in_flight = plc_tag_get_int64_attribute(conn, "aborted_in_flight", -1);
+    plc_tag_destroy(conn);
+
     failures = compat_atomic_load_int32(&mismatches) + compat_atomic_load_int32(&unexpected);
 
     printf("%" PRId32 " ops: %" PRId32 " completed reads, %" PRId32 " timeouts, %" PRId32 " aborts, %" PRId32
-           " recreates, %" PRId32 " wrong values, %" PRId32 " unexpected errors.\n",
+           " recreates, %" PRId64 " aborted in flight, %" PRId32 " wrong values, %" PRId32 " unexpected errors.\n",
            compat_atomic_load_int32(&ops), compat_atomic_load_int32(&completed_reads), compat_atomic_load_int32(&timeouts),
-           compat_atomic_load_int32(&aborts), compat_atomic_load_int32(&recreates), compat_atomic_load_int32(&mismatches),
+           compat_atomic_load_int32(&aborts), compat_atomic_load_int32(&recreates), aborted_in_flight, compat_atomic_load_int32(&mismatches),
            compat_atomic_load_int32(&unexpected));
 
     if(compat_atomic_load_int32(&completed_reads) == 0) {
         printf("FAIL: no read completed, so the reply path was not exercised.\n");
+        failures++;
+    }
+
+    if(aborted_in_flight <= 0) {
+        printf("FAIL: no reply arrived for a request aborted after it was sent, so that case was not exercised.\n");
         failures++;
     }
 

@@ -2306,6 +2306,7 @@ static int start_batch(cip_conn_p session, session_sm_t *sm) {
 static int deliver_batch(cip_conn_p session, req_batch_t *b) {
     int rc = PLCTAG_STATUS_OK;
     int32_t delivered = 0;
+    int32_t aborted = 0;
 
     for(int i = 0; i < b->count; i++) {
         if((rc = unpack_response(session, b->reqs[i], i, b->packed)) != PLCTAG_STATUS_OK) {
@@ -2315,12 +2316,16 @@ static int deliver_batch(cip_conn_p session, req_batch_t *b) {
 
         delivered++;
 
+        /* aborted after it was sent: the session still holds it, so its tag could not reuse it. */
+        if(atomic_get_int32(&b->reqs[i]->abort_request)) { aborted++; }
+
         pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_DETAIL, b->reqs[i]->tag_id, "rc_dec: Releasing request reference.");
         atomic_set_bool(&b->reqs[i]->in_session, false);
         b->reqs[i] = rc_dec(b->reqs[i]);
     }
 
     conn_stats_tag_ops(&session->stats, delivered, 0);
+    conn_stats_aborted_in_flight(&session->stats, aborted);
 
     /* tickle the main tickler thread to note that we have responses. */
     plc_tag_tickler_wake();
@@ -2798,7 +2803,7 @@ int prepare_request(cip_conn_p session) {
         // request->session_seq_id = session->session_seq_id;
         encap->encap_sender_context = h2le64(seq_id); /* link up the request seq ID and the packet seq ID */
 
-        pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_INFO, 0, "Preparing unconnected packet with session sequence ID %llx",
+        pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_INFO, 0, "Preparing unconnected packet with session sequence ID %" PRIx64,
                seq_id);
     } else if(le2h16(encap->encap_command) == AB_EIP_CONNECTED_SEND) {
         eip_cip_co_req *conn_req = (eip_cip_co_req *)(session->data);

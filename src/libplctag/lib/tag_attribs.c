@@ -116,6 +116,7 @@ static int32_t stats_get_tag_ops_completed(plc_tag_p tag, int64_t *result);
 static int32_t stats_get_tag_ops_completed_since_connect(plc_tag_p tag, int64_t *result);
 static int32_t stats_get_request_timeouts(plc_tag_p tag, int64_t *result);
 static int32_t stats_get_error_responses(plc_tag_p tag, int64_t *result);
+static int32_t stats_get_aborted_in_flight(plc_tag_p tag, int64_t *result);
 static int32_t retry_wait_left_ms(conn_stats_t *s);
 static int64_t connected_time_ms(conn_stats_t *s);
 
@@ -382,6 +383,11 @@ static const attr_def_t core_attribs[] = {
      .type = ATTR_TYPE_INT64,
      .description = "@connection only.  Replies with a CIP or Modbus error status.",
      .get_int64 = stats_get_error_responses},
+
+    {.name = "abortedinflight",
+     .type = ATTR_TYPE_INT64,
+     .description = "@connection only.  Replies that arrived for requests aborted after they were sent.  CIP only.",
+     .get_int64 = stats_get_aborted_in_flight},
 
     {.name = NULL},
 };
@@ -1190,6 +1196,17 @@ static int32_t stats_get_error_responses(plc_tag_p tag, int64_t *result) {
     if(!s) { return PLCTAG_ERR_UNSUPPORTED; }
 
     *result = atomic_get_int64(&s->error_responses);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+static int32_t stats_get_aborted_in_flight(plc_tag_p tag, int64_t *result) {
+    conn_stats_t *s = tag->conn_stats;
+
+    if(!s) { return PLCTAG_ERR_UNSUPPORTED; }
+
+    *result = atomic_get_int64(&s->aborted_in_flight);
 
     return PLCTAG_STATUS_OK;
 }

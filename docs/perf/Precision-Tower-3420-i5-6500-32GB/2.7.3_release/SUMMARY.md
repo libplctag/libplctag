@@ -11,10 +11,10 @@ idle blocked before and after. Verdict rule: medians differ by more than 5% and 
 | 1 scale_logix (1 ms delay, 3 rounds) | 192 | 0 | 16 / 27 / 149 | 66 / 78 / 48 | 20 |
 | 2 release_logix (0.3 ms delay, 3 rounds; rerun 2026-12-04) | 252 | 0 | 5 / 13 / 234 | 44 / 125 / 83 | 19 |
 | 3 fairness (Logix, Micro800, Modbus, 5 rounds) | 252 | 0 | 12 / 23 / 217 | 6 / 167 / 79 | 53 |
-| 4 alloc_cip, alloc_modbus | - | all steps rc=1 | no numbers | | |
+| 4 alloc_cip, alloc_modbus (rerun 2026-12-05, HEAD `35be4f17` + fix) | 8 steps | 0 | see Allocations | | |
 
 - Run 2's first attempt (2026-12-03) lost 121 of 252 cells: a side experiment killed the chain's `ab_server` with `pkill -f`. Rerun in full.
-- Run 4: "alloc_count did not load", the open problem below; expected.
+- Run 4: "alloc_count did not load". Cause found 2026-12-05: glibc defines `RTLD_DEFAULT` as NULL, and `test_many_tags` skipped `dlsym` on a NULL handle, so the marks never printed (macOS's is not NULL). Fixed and rerun 2026-12-05, see Allocations.
 
 ## Findings
 
@@ -72,10 +72,21 @@ Release matrix, 42 cells (sync and async at 50x2, 50x4, 50x8 g4t, 100x4, 150x2),
 
 Worst sync cell against v2.7.2: 50x2 g1t, +6.7% (inside the ranges, so "same").
 
+## Allocations (run 4, 2026-12-05)
+
+HEAD only (`run_tag_ramp.py --alloc-count`, Release, 1 connection, no delay, at least 10 read passes per step).
+
+| Protocol | Tags | Allocs per create | Allocs per read |
+|---|---|---|---|
+| CIP | 200 / 2000 / 20000 / 200000 | 29.0-29.1 | 0.0000-0.0012 |
+| Modbus | 50 / 500 / 5000 / 50000 | 19.1-19.5 | 0.0000-0.0001 |
+
+Steady-state reads allocate nothing. The two allocations per CIP read seen on the M1 on 2026-11-18 are gone.
+
 ## Not done
 
 - Run 1 and run 3 not rerun with fixes 1-3.
-- Packing cliff bisect: Logix simulator only (HEAD one-request limit 152 single-DINT reads; v2.7.2 shows no step because it sends what is queued). Omron and the plain Forward Open size not run.
+- One-request limit (`--request-limit`): Logix simulator only. HEAD fills each request, so a pass needs 1 request up to 152 single-DINT reads and 2 from 153; with one request in flight the second costs one more server delay per pass (1 ms delay: 2.7 to 3.6 ms per pass). v2.7.2 shows no step because it sends several small requests at every tag count. Omron and the plain Forward Open size not run.
 - Windows and macOS runs: harness (`perf_agent.py`, `perf_coord.py`) built, not yet used.
 
 # Phase 9 Linux runs, 2026-11-23 to 24

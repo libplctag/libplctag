@@ -584,6 +584,10 @@ def build_manifest() -> Manifest:
         sec.test(f"request churn {plc}, server delay 1 ms",
                   [exe("test_request_churn"), f"protocol=ab-eip&gateway={gw}&plc={plc}" + (f"&path={path}" if path else ""),
                    "N7:", "50", "4", "10"], S, server=churn_server(server_plc, path, "N7[50]", 1))
+    for server_plc, client in (("Omron", "path=18,127.0.0.1&plc=omron-njnx"), ("Micro800", "plc=Micro800")):
+        sec.test(f"request churn {server_plc}, server delay 1 ms",
+                  [exe("test_request_churn"), f"protocol=ab-eip&gateway={gw}&{client}", "Churn", "200", "8", "10"], S,
+                  server=churn_server(server_plc, None, "Churn:DINT[200]", 1))
     # Raw CIP tags are the one tag type whose request is the CIP message alone, so
     # they are what exercises the library's own EIP/CPF framing. Run both messaging
     # modes: the framing is the only thing that differs between them.
