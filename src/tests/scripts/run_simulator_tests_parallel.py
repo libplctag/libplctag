@@ -2195,10 +2195,12 @@ def build_manifest() -> Manifest:
     mb_inflight8 = f"{mb_ops_base}&max_requests_in_flight=8"
     # An abort while the create read is queued fails the create for good, as on CIP.  The abort
     # puts the tag back on its PLC's list due now; the create read must not go out after it.
+    # The delay keeps a one-register reply from beating the abort on a slow runner (TSan, Intel).
     sec.test("aborted create read fails the create for good (Modbus)",
               [exe("test_write_before_read"), "--abort-create-read",
                f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&name=hr10&elem_count=1",
-               f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&name=hr20&elem_count=100"], F, server=mb_fault_server())
+               f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&name=hr20&elem_count=100"], F,
+              server=mb_fault_server("--delay-ms=100"))
     mb_redial = "&connection_retry_max_delay_ms=200"
     sec.test("pipelined writes and reads, one request in flight (Modbus)",
               [exe("test_modbus_ops"), "--mode=pipelined", "--count=20", mb_ops_base], F, server=mb_fault_server())
