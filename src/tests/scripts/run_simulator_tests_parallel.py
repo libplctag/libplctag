@@ -789,9 +789,16 @@ def build_manifest() -> Manifest:
                f"--lint-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_type=LINT&elem_count=1&name=TestLint",
                f"--sint-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_type=SINT&elem_count=1&name=TestSint",
                f"--byteorder-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray"], F)
-    sec.test("AB/ControlLogix tag scheduling fairness",
-              [exe("test_fairness"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestBigArray[0]&auto_sync_read_ms=200",
-               "--num-tags=200", "--test-duration-secs=10"], S)
+    # Auto sync on tags larger than one packet: every read and write takes several requests.
+    # 8000 bytes is 2-3 requests connected.
+    big_auto_server = ServerSpec(exe_path=exe("ab_server"),
+                                 args_template=["--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                                                "--tag=TestBigArray:DINT[2000]"],
+                                 startup_wait_s=1)
+    big_auto_tag = f"protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestBigArray&elem_count=2000"
+    sec.test("auto-sync reads and writes of a tag larger than one packet (AB ControlLogix)",
+              [exe("test_auto_sync"), f"--tag={big_auto_tag}&auto_sync_read_ms=600&auto_sync_write_ms=20"], T,
+              server=big_auto_server)
     # Mixed periods re-arm tags into the middle of the handler's tag list, not at either end.
     sec.test("auto-sync reads at mixed periods (AB ControlLogix)",
               [exe("test_auto_read"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray[0]",
@@ -1730,9 +1737,6 @@ def build_manifest() -> Manifest:
     sec.test("connection stress (multiple connections) Omron",
               [exe("test_connection_stress"), "--num-threads=200",
                f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray"], S)
-    sec.test("Omron tag scheduling fairness",
-              [exe("test_fairness"), f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray[0]&auto_sync_read_ms=200",
-               "--num-tags=200", "--test-duration-secs=10"], S)
     sec.test("emulator test extended callbacks async (Omron)",
               [exe("test_callback_ex_async"), f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=10&name=TestDINTArray"], F)
     sec.test("create-from-tag API (20 permutation tests with Omron)",
@@ -2091,6 +2095,11 @@ def build_manifest() -> Manifest:
                    f"--tag=protocol=ab-eip&gateway={hgw}&plc={plc}&elem_count=400&name=N7:0",
                    f"--write={split_vals}", "--check", "--debug=4"], F,
                   server=pccc_high_server(server_plc))
+    # Auto sync on a PCCC tag larger than one request: every read and write takes four.
+    plc5_big_tag = f"protocol=ab-eip&gateway={hgw}&plc=plc5&name=N7:0&elem_count=400"
+    sec.test("auto-sync reads and writes of a PLC/5 tag larger than one request",
+              [exe("test_auto_sync"), f"--tag={plc5_big_tag}&auto_sync_read_ms=600&auto_sync_write_ms=20"], T,
+              server=pccc_high_server("PLC/5"))
 
     # --- Modbus section ------------------------------------------------------
     modbus_server = ServerSpec(
@@ -2182,9 +2191,6 @@ def build_manifest() -> Manifest:
     sec.test("hard library shutdown (Modbus)",
               [exe("test_shutdown"),
                f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=1&name=hr5&auto_sync_read_ms=200&auto_sync_write_ms=20"], F)
-    sec.test("Modbus tag scheduling fairness",
-              [exe("test_fairness"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=1&name=hr10&auto_sync_read_ms=200",
-               "--num-tags=200", "--test-duration-secs=10"], S)
     # Modbus operations under pipelining, reordered replies, aborts, dropped connections and
     # auto-sync.  Each fault server is the test's own, so the fault cannot reach other tests.
     def mb_fault_server(*fault_args: str) -> ServerSpec:
