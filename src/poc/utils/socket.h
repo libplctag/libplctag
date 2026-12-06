@@ -330,6 +330,12 @@ util_err_t socket_sendtov_buf(socket_t sock, socket_address_t *addr, buf_t **seg
  */
 util_err_t socket_recvfrom_buf(socket_t sock, socket_address_t *from_addr, buf_t *in);
 
+/**
+ * @brief From now on socket_accept(), socket_recv_buf() and the send functions return UTIL_ESHUTDOWN, so
+ *        coroutines blocked on a socket take their error path and free what they own.  Safe in a signal handler.
+ */
+void socket_set_shutdown(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -41,18 +41,18 @@ These are OS/compiler combinations that are fully tested with each release:
 
 | **OS**       | **OS Version** | **Compiler**    | **Compiler Version** | **Architecture** | **Status** |
 |    :-:       |    :-:         |    :-:          |    :-:               |        :-:       | :-         |
-| Alpine Linux | v3.23.0-62     | GCC             | 15.2.0               | x86-64           | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
-| Alpine Linux | v3.23.0-62     | GCC             | 15.2.0               | Aarch64          | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
-| macOS        | 14             | Apple-Clang     | 17.0.0               | x86-64           | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
-| macOS        | 15             | Apple-Clang     | 17.0.0               | Aarch64          | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
-| Ubuntu Linux | 24.04          | GCC             | 13.3.0               | x86-64           | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
+| Alpine Linux | 3.25           | GCC             | 15.2.0               | x86-64           | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
+| Alpine Linux | 3.25           | GCC             | 15.2.0               | Aarch64          | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
+| macOS        | 26             | Apple-Clang     | 21.0.0               | x86-64           | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
+| macOS        | 26             | Apple-Clang     | 21.0.0               | Aarch64          | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
+| Ubuntu Linux | 24.04          | Clang           | 18.1.3               | x86-64           | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
 | Ubuntu Linux | 24.04          | GCC-musl        | 13.3.0               | x86-64           | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
-| Ubuntu Linux | 24.04          | GCC             | 13.3.0               | Aarch64          | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
+| Ubuntu Linux | 24.04          | Clang           | 18.1.3               | Aarch64          | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
 | Ubuntu Linux | 24.04          | GCC             | 13.3.0               | x86              | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
-| Windows      | 11 (Server 22) | MSVC            | 19.44.35221.0        | x86-64           | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
-| Windows      | 11 (Server 22) | MSVC            | 19.44.35221.0        | x86              | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
-| Windows      | 11 (Server 22) | MSVC            | 19.44.35221.0        | Aarch64          | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
-| Windows      | 11 (Server 22) | MinGW-GCC.      | 14.2.0               | x86-64           | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
+| Windows      | Server 2025    | MSVC            | 19.52.37029.0        | x86-64           | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
+| Windows      | Server 2025    | MSVC            | 19.52.37029.0        | x86              | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
+| Windows      | 11             | MSVC            | 19.52.37029.0        | Aarch64          | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
+| Windows      | Server 2025    | MinGW-GCC       | 15.2.0               | x86-64           | ![Release branch CI status](https://github.com/libplctag/libplctag/actions/workflows/ci.yml/badge.svg?branch=release) |
 
 ## WARNING - DISCLAIMER
 
@@ -100,31 +100,35 @@ Thanks to our $25+/month sponsors:
   - read/write 8, 16, 32, and 64-bit signed and unsigned integers.
   - read/write single bits/booleans.
   - read/write 32-bit and 64-bit IEEE format (little endian) floating point.
-  - raw support for user-defined structures (you need to pull out the data piece by piece)
+  - raw support for user-defined structures (you need to pull out the data piece by piece).  UDT definitions can be read with `@udt/N`, as raw data or as JSON.
   - read/write arrays of the above.
   - multiple-request support per packet.
   - packet size negotiation with newer firmware (version 20+) and hardware.
-  - tag listing, both controller and program tags.
+  - tag listing, both controller and program tags, as raw data or as JSON (`data_format=json`).
 - support for Rockwell/Allen-Bradley Micro 850 PLCs.
   - Support as for ControlLogix where possible.
 - support for older Rockwell/Allen-Bradley such as PLC-5 PLCs (Ethernet upgraded to support Ethernet/IP), SLC 500 and MicroLogix with Ethernet via CIP.
   - read/write of 16-bit INT.
   - read/write of 32-bit floating point.
   - read/write of 32-bit integer (L data file) on Micrologix.
-  - read/write of arrays of the above (arrays not tested on SLC 500).
+  - read/write of arrays of the above (arrays not tested on SLC 500).  Arrays too large for one request are read and written in several.
   - read/write single bits for B and N data files.
+  - timer, counter and control fields such as `T4:0.ACC` and `C5:0.DN`.
 - support for older Rockwell/Allen-Bradley PLCs accessed over a DH+ bridge (i.e. a LGX chassis with a DHRIO module) such as PLC/5, SLC 500 and MicroLogix.
   - read/write of 16-bit INT.
   - read/write of 32-bit floating point.
   - read/write of arrays of the above.
-- extensive example code.  Including
-  - tag listing.
-  - setting up and handling callbacks.
-  - logging data from multiple tags.
-  - reading and writing tags from the command line.
-  - getting and setting individual bits as tags.
-- Support for Omron NX/NJ series PLCs as for Allen-Bradley Micro800.
+- Support for Omron NX/NJ series PLCs as for Allen-Bradley Micro800, including tag and UDT listing.
+- for all CIP PLCs:
+  - `plc` is optional in the tag string: the library reads the Identity object and picks the PLC type from it.
+  - `@identity` tags read the Identity object on every CIP PLC type.
+  - `@connection` tags report connection statistics.
 - Support for Modbus TCP.
+- extensive example code.  Including
+  - `simple`, `async` (callbacks), `bits`, `strings`, `shared_tag` and `multithread`.
+  - `tag_rw2`: read or write any tag from the command line.
+  - `list_tags_cip`: every tag and UDT in a PLC as one JSON document.
+  - `ab_server` and `modbus_server`: PLC simulators for testing without a PLC.
 
 #### Platform Support
 
@@ -144,10 +148,12 @@ The C library is designed for easy wrapping.  Wrappers for many other languages 
   - Go [goplctag](https://github.com/libplctag/goplctag)
   - Java [libplctag4j](https://github.com/libplctag/libplctag4j)
   - Julia, [PLCTag.jl](https://github.com/libplctag/PLCTag.jl)
-- Minimal wrappers included with the C source:
+- Minimal wrappers included with the C source.  **These are out of date.**
   - C++
-  - Python
+  - Go
+  - Java
   - Pascal
+  - Python
 - Other wrappers on GitHub:
   - C#, [Corsinvest](https://github.com/Corsinvest/cv4ab-api-dotnet)
   - C#, [Mesta Automation](https://github.com/mesta1/libplctag-csharp)
@@ -159,7 +165,7 @@ The C library is designed for easy wrapping.  Wrappers for many other languages 
 
 The code for the core library is at [libplctag](https://github.com/libplctag/libplctag).   Stable code is on the default _release_ branch.   If you check out code from GitHub, it will default to the _release_ branch.
 
-If you want pre-built binaries, we have them available on the [releases](https://github.com/libplctag/libplctag/releases) page.   Just pick the one you want and download the ZIP file for your system.   We have 32 and 64-bit builds for x86 Linux and Windows and 64-bit builds for x86-64 macOS.
+If you want pre-built binaries, we have them available on the [releases](https://github.com/libplctag/libplctag/releases) page.   Just pick the one you want and download the ZIP file for your system.   There are builds for Linux (x86, x86-64, x86-64 musl, Aarch64, Arm v6, Arm v7-hf), Windows (x86, x86-64, Aarch64) and macOS (x86-64, Aarch64).
 
 Go to the main project at the [libplctag organization](https://github.com/libplctag) to see the other wrappers.
 
@@ -169,11 +175,11 @@ Oh, wait, you want code!   There are many examples in the [examples](https://git
 
 A good place to start is [simple.c](https://github.com/libplctag/libplctag/blob/release/src/examples/simple.c).
 
-This code reads several 32-bit signed integers (DINT), updates them,
-then writes them back out and rereads them from a tag named TestBigArray
-in a Logix-class Allen-Bradley PLC.
+It reads an integer tag, adds one to every element, writes it back and reads it again.
 
-The README file in the examples directory describes some of the more interesting ones.
+Every example takes the tag as `--tag=<tag string>`.  The [README.txt](https://github.com/libplctag/libplctag/blob/release/src/examples/README.txt)
+in the examples directory describes them and gives tag strings for every kind of PLC, Modbus included, that work
+against the `ab_server` and `modbus_server` simulators.
 
 ### API
 
