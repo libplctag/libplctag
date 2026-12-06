@@ -89,6 +89,7 @@
 - Reply data is read before a closed socket is handled.
 - A PCCC tag too large for one request was created, and then every read returned `PLCTAG_ERR_BUSY`.  A create whose first read cannot start now fails with that read's error.
 - musl builds link `libatomic` when needed.
+- Auto-sync reads lost whole periods when the tickler thread ran slowly: each read needed two tickler passes, one to see the last read finish and one to start the next.  It now starts in the same pass.  A tag waiting on a reply no longer keeps the tickler waking every 10 ms.
 
 ### ab_server
 

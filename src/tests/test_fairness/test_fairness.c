@@ -166,7 +166,11 @@ int main(int argc, char **argv) {
     const char *tag_string = NULL;
     int32_t num_groups = 0;
 
-    plc_tag_set_debug_level(PLCTAG_DEBUG_DETAIL);
+    /*
+     * WARN keeps the "Skipping N periods" lines that explain a failure.  DETAIL logged about
+     * 1,900 lines per tickler pass, which slowed the tickler until tags missed whole periods.
+     */
+    plc_tag_set_debug_level(PLCTAG_DEBUG_WARN);
 
     /* Parse command line arguments in any order */
     if(argc < 2) { usage(argv[0]); }

@@ -752,6 +752,8 @@ THREAD_FUNC(tag_tickler_func) {
             bool idle_expired = false;
 
             if(mutex_try_lock(&tag->api_mutex) == PLCTAG_STATUS_OK) {
+                bool op_completed = false;
+
                 pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "calling generic tag tickler.");
 
                 plc_tag_generic_tickler(tag);
@@ -762,6 +764,7 @@ THREAD_FUNC(tag_tickler_func) {
                 if(tag->read_complete) {
                     tag->read_complete = 0;
                     tag->read_in_flight = 0;
+                    op_completed = true;
                     tag->reads_done++;
                     tag->last_read_rc = tag->status;
                     if(tag->status == PLCTAG_STATUS_OK) { tag->read_cache_expire = time_ms() + tag->read_cache_ms; }
@@ -779,6 +782,7 @@ THREAD_FUNC(tag_tickler_func) {
                 if(tag->write_complete) {
                     tag->write_complete = 0;
                     tag->write_in_flight = 0;
+                    op_completed = true;
                     tag->auto_sync_next_write = 0;
 
                     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Raising write complete event.");
@@ -791,13 +795,21 @@ THREAD_FUNC(tag_tickler_func) {
                     cond_signal(tag->tag_cond_wait);
                 }
 
+                /* an operation that just completed lets a due auto read or write start in this visit, not the next pass. */
+                if(op_completed) { plc_tag_generic_tickler(tag); }
+
                 /* wake up earlier if the time until the next write wake up is sooner. */
                 if(tag->auto_sync_next_write && tag->auto_sync_next_write < tag_tickler_wait_timeout_end) {
                     tag_tickler_wait_timeout_end = tag->auto_sync_next_write;
                 }
 
-                /* wake up earlier if the time until the next read wake up is sooner. */
-                if(tag->auto_sync_next_read && tag->auto_sync_next_read < tag_tickler_wait_timeout_end) {
+                /*
+                 * wake up earlier if the next read is sooner, but only for a tag that could start it.  A tag
+                 * with an operation in flight waits for the IO thread's wake when it completes; its overdue
+                 * read time would otherwise hold the tickler at its minimum wait.
+                 */
+                if(tag->auto_sync_next_read && tag->auto_sync_next_read < tag_tickler_wait_timeout_end
+                   && !tag->read_in_flight && !tag->write_in_flight && !tag->tag_is_dirty) {
                     tag_tickler_wait_timeout_end = tag->auto_sync_next_read;
                 }
 
