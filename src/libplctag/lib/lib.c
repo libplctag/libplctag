@@ -43,7 +43,6 @@
 #include <libplctag/lib/version.h>
 #include <libplctag/protocols/ab/ab.h>
 #include <libplctag/protocols/mb/modbus.h>
-#include <libplctag/protocols/omron/omron.h>
 #include <limits.h>
 #include <platform.h>
 #include <stdlib.h>
@@ -55,13 +54,13 @@
 #include <utils/random_utils.h>
 #include <utils/rc.h>
 #include <utils/vector.h>
+#include <utils/time_utils.h>
 
 
 #define INITIAL_TAG_TABLE_SIZE (201)
 
-#define TAG_ID_MASK (0xFFFFFFF)
-
-#define MAX_TAG_MAP_ATTEMPTS (50)
+/* IDs use the whole positive int32_t range, so a wrap takes 2^31 creates (#681). */
+#define TAG_ID_MASK (INT32_MAX)
 
 /* these are only internal to the file */
 
@@ -75,12 +74,16 @@ static volatile int32_t next_tag_id = 10; /* MAGIC */
  * tickler thread/condvar. Allocated with rc_alloc() so its lifetime can be shared
  * safely between "the library is running" (current_instance holds the genesis
  * reference) and "a tag that outlives shutdown still needs it"
- * (tag->instance holds one per tag). See docs/library_lifecycle_design.md. */
+ * (tag->instance holds one per tag). */
 struct lib_instance_t {
     hashtable_p tags;
-    mutex_p tag_lookup_mutex;
+    /* hash64() of the tag string -> tag, for tags created with find_or_create_tag=1.  Under tag_lookup_mutex. */
+    hashtable_p reuse;
+    mutex_t tag_lookup_mutex;
     cond_p tag_tickler_wait;
     thread_p tag_tickler_thread;
+    /* set by shutdown before its sweep; a create that finishes later cannot publish.  Under tag_lookup_mutex. */
+    bool closing;
 };
 
 /* Guards current_instance and building_instance/shutting_down_instance below. Must
@@ -94,7 +97,7 @@ static lock_t instance_lock = LOCK_INIT;
 static lib_instance_p current_instance = NULL;
 
 /* Staging for an instance between lib_init() building it and initialize_modules()
- * either publishing it (lib_instance_publish(), once ab_init()/mb_init()/omron_init()
+ * either publishing it (lib_instance_publish(), once ab_init()/mb_init()
  * have also succeeded) or discarding it (lib_instance_discard_pending(), if one of
  * those fails). Not protected by instance_lock: only initialize_modules() touches
  * it, and only while it is the sole thread inside the library's startup CAS. */
@@ -112,18 +115,29 @@ atomic_bool lib_active = false;
 #define TAG_TICKLER_TIMEOUT_MIN_MS (10)
 static int64_t tag_tickler_wait_timeout_end = 0;
 
-// static mutex_p global_library_mutex = NULL;
 
 
 /* helper functions. */
 static plc_tag_p lookup_tag(int32_t id);
-static int add_tag_lookup(plc_tag_p tag);
+static int add_tag_lookup(plc_tag_p tag, const char *reuse_str, plc_tag_p *existing);
+static int64_t reuse_hash(const char *reuse_str);
+static plc_tag_p find_reusable_unsafe(lib_instance_p inst, const char *reuse_str);
+static void forget_reusable_unsafe(lib_instance_p inst, plc_tag_p tag);
+static plc_tag_p remove_tag_unsafe(lib_instance_p inst, int64_t tag_id);
+static int32_t reuse_existing(plc_tag_p tag, int timeout,
+                              void (*tag_callback_func)(int32_t tag_id, int event, int status, void *userdata), void *userdata);
+static int32_t create_failed(plc_tag_p tag, int32_t rc);
 static void destroy_tag_common(plc_tag_p tag);
+static bool tag_idle_expired_unsafe(plc_tag_p tag, int64_t now);
+static void auto_destroy_tag(lib_instance_p inst, plc_tag_p tag);
 static int tag_id_inc(int id);
 static THREAD_FUNC(tag_tickler_func);
 static int plc_tag_abort_impl(plc_tag_p tag);
+static int inherit_byte_order(plc_tag_p tag, plc_tag_p src_tag);
 static int set_tag_byte_order(plc_tag_p tag, attr attribs);
 static int check_byte_order_str(const char *byte_order, int length, int32_t tag_id);
+static int32_t check_string_access_unsafe(plc_tag_p tag);
+static int32_t check_raw_bytes_access_unsafe(plc_tag_p tag, int offset, int count);
 /*
  * Upper bound on the string size attributes (str_max_capacity, str_total_length,
  * str_pad_bytes).
@@ -136,6 +150,9 @@ static int check_byte_order_str(const char *byte_order, int length, int32_t tag_
  */
 #define MAX_STR_SIZE_PARAM (65536)
 
+/* how often a create waiting on a shared tag's create checks it. */
+#define REUSE_WAIT_POLL_MS (5)
+
 static int get_string_total_length_unsafe(plc_tag_p tag, int string_start_offset);
 static int get_string_length_unsafe(plc_tag_p tag, int offset);
 static int resize_tag_buffer_at_offset_unsafe(plc_tag_p tag, int old_split_index, int new_split_index);
@@ -146,7 +163,7 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
                                    void *userdata, int timeout, plc_tag_p src_tag);
 
 
-#ifdef LIBPLCTAGDLL_EXPORTS
+#if defined(LIBPLCTAGDLL_EXPORTS) && !defined(LIBPLCTAG_STATIC)
 #    if defined(_WIN32) || defined(_WIN64)
 #        include <process.h>
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
@@ -202,7 +219,7 @@ static void lib_instance_destructor(void *arg) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "Tag tickler condition var destroyed.");
     }
 
-    if(inst->tag_lookup_mutex) {
+    if(inst->tag_lookup_mutex.initialized) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "About to destroy tag lookup mutex.");
         mutex_destroy(&inst->tag_lookup_mutex);
         pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "Tag lookup mutex destroyed.");
@@ -213,6 +230,8 @@ static void lib_instance_destructor(void *arg) {
         hashtable_destroy(inst->tags);
         pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "Tag hashtable destroyed.");
     }
+
+    if(inst->reuse) { hashtable_destroy(inst->reuse); }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "Done.");
 }
@@ -253,18 +272,10 @@ void lib_instance_publish(void) {
     atomic_set_bool(&lib_active, true);
 
     /*
-     * The tickler thread is started last, only now that the instance is published
-     * and every protocol module has already initialized successfully (this is
-     * called from initialize_modules(), after ab_init()/mb_init()/omron_init()).
-     *
-     * It must not start any earlier: tag_tickler_func()'s "keep running" condition
-     * is "there are tags, or the library is RUNNING" (see docs/library_lifecycle_
-     * design.md section 10). At the moment the instance is first built there are no
-     * tags yet, and library_state does not reach RUNNING until after this function
-     * returns -- so a tickler thread started before this point would see neither
-     * condition hold and exit on its very first check, every single startup. This
-     * is the same ordering mistake fixed once already for lib_active (see the
-     * comment history on that flag); starting the thread last avoids repeating it.
+     * Start the tickler last.  Its "keep running" condition is "there are tags, or the
+     * library is RUNNING".  There are no tags yet here, and library_state does not reach
+     * RUNNING until this function returns, so a thread started earlier exits on its first
+     * check.
      */
     if(thread_create(&inst->tag_tickler_thread, tag_tickler_func, 32 * 1024, inst) != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_ERROR, 0, "Unable to create tag tickler thread! Automatic tag operations will not run.");
@@ -278,7 +289,7 @@ void lib_instance_publish(void) {
  *
  * Builds the tag hashtable, its lookup mutex, and the tag tickler condition
  * variable, and stages the result in building_instance for initialize_modules()
- * to either publish (lib_instance_publish(), once ab_init()/mb_init()/omron_init()
+ * to either publish (lib_instance_publish(), once ab_init()/mb_init()
  * have also succeeded) or discard (lib_instance_discard_pending(), if one of them
  * fails). Deliberately does not start the tickler thread -- see the comment on
  * lib_instance_publish() above.
@@ -305,8 +316,14 @@ int lib_init(void) {
         return PLCTAG_ERR_NO_MEM;
     }
 
+    if((inst->reuse = hashtable_create(INITIAL_TAG_TABLE_SIZE)) == NULL) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_ERROR, 0, "Unable to create tag reuse hashtable!");
+        rc_dec(inst);
+        return PLCTAG_ERR_NO_MEM;
+    }
+
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "Creating tag hashtable mutex.");
-    rc = mutex_create(&(inst->tag_lookup_mutex));
+    rc = mutex_init(&(inst->tag_lookup_mutex));
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_ERROR, 0, "Unable to create tag hashtable mutex!");
         rc_dec(inst);
@@ -382,12 +399,12 @@ int plc_tag_tickler_wake_impl(const char *func, int line_num) {
 int plc_tag_generic_wake_tag_impl(const char *func, int line_num, plc_tag_p tag) {
     int rc = PLCTAG_STATUS_OK;
 
-    pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, tag->tag_id, "Starting. Called from %s:%d.", func, line_num);
-
     if(!tag) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Called from %s:%d when tag is NULL!", func, line_num);
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "Called from %s:%d when tag is NULL!", func, line_num);
         return PLCTAG_ERR_NULL_PTR;
     }
+
+    pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, tag->tag_id, "Starting. Called from %s:%d.", func, line_num);
 
     if(!tag->tag_cond_wait) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Called from %s:%d when tag condition var is NULL!", func, line_num);
@@ -423,6 +440,8 @@ void plc_tag_generic_tickler(plc_tag_p tag) {
             if(tag->vtable && tag->vtable->abort) { tag->vtable->abort(tag); }
 
             pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Aborting ongoing operation if any!");
+
+            if(tag->read_in_flight || tag->write_in_flight) { tag->status = PLCTAG_ERR_ABORT; }
 
             tag->read_complete = 0;
             tag->read_in_flight = 0;
@@ -545,83 +564,90 @@ void plc_tag_generic_tickler(plc_tag_p tag) {
 }
 
 
+bool tag_event_push(plc_tag_p tag, int event, int status) {
+    /* do not stack up events if there is no callback. */
+    if(!tag->callback) { return true; }
+
+    /* the last slot is kept for DESTROYED, which releases the callback. */
+    if(tag->event_count >= ((event == PLCTAG_EVENT_DESTROYED) ? TAG_EVENT_RING_SIZE : TAG_EVENT_RING_SIZE - 1)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_ERROR, tag->tag_id, "Event ring full, dropping event %d with status %s!", event,
+               plc_tag_decode_error(status));
+        return false;
+    }
+
+    tag->events[(tag->event_head + tag->event_count) & TAG_EVENT_RING_MASK] =
+        (tag_event_t){.event = (uint8_t)event, .status = (int8_t)status};
+    tag->event_count++;
+
+    return true;
+}
+
+
+bool tag_push_conn_event(plc_tag_p tag, int32_t event_type, int32_t status, bool io_events) {
+    int event = 0;
+
+    switch(event_type) {
+        case TAG_CONN_EVENT_SEND_REQUEST_STARTED: event = PLCTAG_EVENT_WRITE_STARTED; break;
+        case TAG_CONN_EVENT_SEND_REQUEST_COMPLETED: event = PLCTAG_EVENT_WRITE_COMPLETED; break;
+        case TAG_CONN_EVENT_RECEIVE_RESPONSE_STARTED: event = PLCTAG_EVENT_READ_STARTED; break;
+        case TAG_CONN_EVENT_RECEIVE_RESPONSE_COMPLETED: event = PLCTAG_EVENT_READ_COMPLETED; break;
+        default:
+            if(event_type < PLCTAG_EVENT_CONN_STATUS_OFFSET) {
+                pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Unsupported connection event type %d.", (int)event_type);
+                return true;
+            }
+            return tag_event_push(tag, (int)event_type, PLCTAG_STATUS_OK);
+    }
+
+    if(!io_events) { return true; }
+
+    return tag_event_push(tag, event, (int)status);
+}
+
+
+/* Run the callback for each queued event, oldest first. */
 void plc_tag_generic_handle_event_callbacks(plc_tag_p tag) {
-    /* punt if not needed. */
     if(!tag) { return; }
 
-    critical_block(tag->api_mutex) {
-        /* Check the callback under the API mutex, not before: plc_tag_destroy() clears
-         * the callback (and userdata) under this same mutex while tearing the tag down.
-         * The tag tickler thread holds its own reference and can call this function
-         * after plc_tag_destroy() has returned, so an unsynchronized pre-check here would
-         * race that clear -- benign in practice since this check alone re-runs properly
-         * guarded below, but still a real data race by the C11/TSan memory model. */
-        if(!tag->callback) { break; }
+    critical_block(&tag->api_mutex) {
+        /*
+         * Under the API mutex, not before: plc_tag_destroy() clears the callback under this same
+         * mutex, and a handler thread holding its own reference can get here after that.
+         * A callback may queue more events, or unregister itself; the loop sees both.
+         */
+        /* called from a callback: the outer loop delivers these after it returns. */
+        if(tag->dispatching) { break; }
 
-        /* trigger this if there is any other event. Only once. */
-        if(tag->event_creation_complete) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Tag creation complete with status %s.",
-                   plc_tag_decode_error(tag->event_creation_complete_status));
-            tag->callback(tag->tag_id, PLCTAG_EVENT_CREATED, tag->event_creation_complete_status, tag->userdata);
-            tag->event_creation_complete = 0;
-            tag->event_creation_complete_status = PLCTAG_STATUS_OK;
+        tag->dispatching = true;
+
+        while(tag->event_count > 0) {
+            tag_event_t event = tag->events[tag->event_head];
+
+            if(!tag->callback) {
+                tag->event_count = 0;
+                break;
+            }
+
+            tag->event_head = (uint8_t)((tag->event_head + 1) & TAG_EVENT_RING_MASK);
+            tag->event_count--;
+
+            if(event.event == PLCTAG_EVENT_CREATED) { tag->event_creation_complete = 0; }
+
+            pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Dispatching event %d with status %s.", (int)event.event,
+                   plc_tag_decode_error(event.status));
+
+            tag->callback(tag->tag_id, (int)event.event, (int)event.status, tag->userdata);
+
+            /* DESTROYED is last; userdata may already be freed. */
+            if(event.event == PLCTAG_EVENT_DESTROYED) {
+                tag->callback = NULL;
+                tag->userdata = NULL;
+                tag->event_count = 0;
+            }
         }
 
-        /* was there a read start? */
-        if(tag->event_read_started) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Tag read started with status %s.",
-                   plc_tag_decode_error(tag->event_read_started_status));
-            tag->callback(tag->tag_id, PLCTAG_EVENT_READ_STARTED, tag->event_read_started_status, tag->userdata);
-            tag->event_read_started = 0;
-            tag->event_read_started_status = PLCTAG_STATUS_OK;
-        }
-
-        /* was there a write start? */
-        if(tag->event_write_started) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Tag write started with status %s.",
-                   plc_tag_decode_error(tag->event_write_started_status));
-            tag->callback(tag->tag_id, PLCTAG_EVENT_WRITE_STARTED, tag->event_write_started_status, tag->userdata);
-            tag->event_write_started = 0;
-            tag->event_write_started_status = PLCTAG_STATUS_OK;
-        }
-
-        /* was there an abort? */
-        if(tag->event_operation_aborted) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Tag operation aborted with status %s.",
-                   plc_tag_decode_error(tag->event_operation_aborted_status));
-            tag->callback(tag->tag_id, PLCTAG_EVENT_ABORTED, tag->event_operation_aborted_status, tag->userdata);
-            tag->event_operation_aborted = 0;
-            tag->event_operation_aborted_status = PLCTAG_STATUS_OK;
-        }
-
-        /* was there a read completion? */
-        if(tag->event_read_complete) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Tag read completed with status %s.",
-                   plc_tag_decode_error(tag->event_read_complete_status));
-            tag->callback(tag->tag_id, PLCTAG_EVENT_READ_COMPLETED, tag->event_read_complete_status, tag->userdata);
-            tag->event_read_complete = 0;
-            tag->event_read_complete_status = PLCTAG_STATUS_OK;
-        }
-
-        /* was there a write completion? */
-        if(tag->event_write_complete) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Tag write completed with status %s.",
-                   plc_tag_decode_error(tag->event_write_complete_status));
-            tag->callback(tag->tag_id, PLCTAG_EVENT_WRITE_COMPLETED, tag->event_write_complete_status, tag->userdata);
-            tag->event_write_complete = 0;
-            tag->event_write_complete_status = PLCTAG_STATUS_OK;
-        }
-
-        /* do this last so that we raise all other events first. we only start deletion events. */
-        if(tag->event_deletion_started) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Tag deletion started with status %s.",
-                   plc_tag_decode_error(tag->event_creation_complete_status));
-            tag->callback(tag->tag_id, PLCTAG_EVENT_DESTROYED, tag->event_deletion_started_status, tag->userdata);
-            tag->event_deletion_started = 0;
-            tag->event_deletion_started_status = PLCTAG_STATUS_OK;
-        }
-
-    } /* end of API mutex critical area. */
+        tag->dispatching = false;
+    }
 }
 
 
@@ -639,13 +665,13 @@ int plc_tag_generic_init_tag(plc_tag_p tag, attr attribs,
         return PLCTAG_ERR_OUT_OF_BOUNDS;
     }
 
-    rc = mutex_create(&(tag->ext_mutex));
+    rc = mutex_init(&(tag->ext_mutex));
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Unable to create tag external mutex!");
         return PLCTAG_ERR_CREATE;
     }
 
-    rc = mutex_create(&(tag->api_mutex));
+    rc = mutex_init(&(tag->api_mutex));
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Unable to create tag API mutex!");
         return PLCTAG_ERR_CREATE;
@@ -690,14 +716,18 @@ THREAD_FUNC(tag_tickler_func) {
         int64_t timeout_wait_ms = TAG_TICKLER_TIMEOUT_MS;
 
         /* what is the maximum time we will wait until */
-        tag_tickler_wait_timeout_end = time_ms() + timeout_wait_ms;
+        /* one clock read per pass: the idle check below runs once per tag, thousands of times. */
+        int64_t pass_start_ms = time_ms();
 
-        critical_block(inst->tag_lookup_mutex) {
+        tag_tickler_wait_timeout_end = pass_start_ms + timeout_wait_ms;
+
+        critical_block(&inst->tag_lookup_mutex) {
             max_index = hashtable_capacity(inst->tags);
 
             for(int i = 0; i < max_index; i++) {
                 plc_tag_p tag = hashtable_get_index(inst->tags, i);
 
+                /* a tag that skips the tickler has its own thread, which also checks auto-destroy. */
                 if(tag && !atomic_get_bool(&tag->skip_tickler) && rc_inc(tag) != NULL) {
                     vector_insert(active_tags, vector_length(active_tags), tag);
                 }
@@ -708,11 +738,22 @@ THREAD_FUNC(tag_tickler_func) {
 
         int num_active_tags = vector_length(active_tags);
 
-        for(int tag_index = 0; tag_index < num_active_tags; tag_index++) {
-            plc_tag_p tag = vector_get(active_tags, tag_index);
+        /*
+         * Start each pass at a random tag.  The tags first in a pass queue their requests first,
+         * and when a round trip takes longer than a pass those go out a whole exchange ahead of
+         * the rest.  A fixed order gives the same tags that lead on every pass; a random start
+         * spreads it evenly however many tags there are.
+         */
+        int first_index = num_active_tags > 0 ? (int)random_u64((uint64_t)num_active_tags) : 0;
 
-            /* try to hold the tag API mutex while all this goes on. */
-            if(mutex_try_lock(tag->api_mutex) == PLCTAG_STATUS_OK) {
+        for(int pass_index = 0; pass_index < num_active_tags; pass_index++) {
+            int tag_index = (first_index + pass_index) % num_active_tags;
+            plc_tag_p tag = vector_get(active_tags, tag_index);
+            bool idle_expired = false;
+
+            if(mutex_try_lock(&tag->api_mutex) == PLCTAG_STATUS_OK) {
+                bool op_completed = false;
+
                 pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "calling generic tag tickler.");
 
                 plc_tag_generic_tickler(tag);
@@ -723,6 +764,10 @@ THREAD_FUNC(tag_tickler_func) {
                 if(tag->read_complete) {
                     tag->read_complete = 0;
                     tag->read_in_flight = 0;
+                    op_completed = true;
+                    tag->reads_done++;
+                    tag->last_read_rc = tag->status;
+                    if(tag->status == PLCTAG_STATUS_OK) { tag->read_cache_expire = time_ms() + tag->read_cache_ms; }
 
                     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Raising read complete event.");
 
@@ -737,6 +782,7 @@ THREAD_FUNC(tag_tickler_func) {
                 if(tag->write_complete) {
                     tag->write_complete = 0;
                     tag->write_in_flight = 0;
+                    op_completed = true;
                     tag->auto_sync_next_write = 0;
 
                     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Raising write complete event.");
@@ -749,24 +795,36 @@ THREAD_FUNC(tag_tickler_func) {
                     cond_signal(tag->tag_cond_wait);
                 }
 
+                /* an operation that just completed lets a due auto read or write start in this visit, not the next pass. */
+                if(op_completed) { plc_tag_generic_tickler(tag); }
+
                 /* wake up earlier if the time until the next write wake up is sooner. */
                 if(tag->auto_sync_next_write && tag->auto_sync_next_write < tag_tickler_wait_timeout_end) {
                     tag_tickler_wait_timeout_end = tag->auto_sync_next_write;
                 }
 
-                /* wake up earlier if the time until the next read wake up is sooner. */
-                if(tag->auto_sync_next_read && tag->auto_sync_next_read < tag_tickler_wait_timeout_end) {
+                /*
+                 * wake up earlier if the next read is sooner, but only for a tag that could start it.  A tag
+                 * with an operation in flight waits for the IO thread's wake when it completes; its overdue
+                 * read time would otherwise hold the tickler at its minimum wait.
+                 */
+                if(tag->auto_sync_next_read && tag->auto_sync_next_read < tag_tickler_wait_timeout_end
+                   && !tag->read_in_flight && !tag->write_in_flight && !tag->tag_is_dirty) {
                     tag_tickler_wait_timeout_end = tag->auto_sync_next_read;
                 }
 
+                idle_expired = tag_idle_expired_unsafe(tag, pass_start_ms);
+
                 /* we are done with the tag API mutex now. */
-                mutex_unlock(tag->api_mutex);
+                mutex_unlock(&tag->api_mutex);
 
                 /* call callbacks */
                 plc_tag_generic_handle_event_callbacks(tag);
             } else {
                 pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Skipping tag as it is already locked.");
             }
+
+            if(idle_expired) { auto_destroy_tag(inst, tag); }
 
             if(tag) { rc_dec(tag); }
         }
@@ -812,9 +870,6 @@ static int plc_tag_abort_impl(plc_tag_p tag) {
 
     atomic_set_bool(&tag->abort_requested, true);
 
-    /* if the tag does not use a tickler, then wake the PLC thread */
-    if(tag->vtable && tag->vtable->wake_plc) { rc = tag->vtable->wake_plc(tag); }
-
     /* wake the tag tickler */
     plc_tag_tickler_wake();
 
@@ -822,13 +877,23 @@ static int plc_tag_abort_impl(plc_tag_p tag) {
      * this blocks until we get the mutex by which time any
      * long running operation is done.
      */
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         tag->read_cache_expire = (uint64_t)0;
+        tag->abort_count = (uint8_t)(tag->abort_count + 1); /* wraps; only a change matters. */
+
+        /* an abort before the create ended fails the create for good. */
+        if(!tag->create_done) {
+            tag->create_done = true;
+            tag->create_result = PLCTAG_ERR_ABORT;
+        }
 
         /* Is the abort flag still set? This may be synchronous. */
         if(atomic_get_bool(&tag->abort_requested)) {
             /* Clear the abort flag so the tickler won't process it again */
             atomic_set_bool(&tag->abort_requested, false);
+
+            /* the read start left the status PENDING, and no protocol abort resets it. */
+            if(tag->read_in_flight || tag->write_in_flight) { tag->status = PLCTAG_ERR_ABORT; }
 
             /*
              * Operation-aware cleanup of in-flight flags.
@@ -837,28 +902,23 @@ static int plc_tag_abort_impl(plc_tag_p tag) {
              * abort function may modify these flags. We need to know what
              * was in flight at the time of the abort.
              *
-             * If a read was in flight, we need to signal completion with abort status
-             * so that any waiting thread (e.g. plc_tag_read with timeout) wakes up.
-             *
-             * If no operation was in flight, just clear the flags.
+             * An aborted operation is finished here.  The complete flags are cleared, not
+             * set: a set flag outlives the abort and "completes" the next operation the
+             * moment it starts (#687).  A blocking read waits on reads_done, a blocking
+             * write on the status, so both wake on the signal below.
              */
             if(tag->read_in_flight) {
-                tag->read_in_flight = 0;
-                tag->read_complete = 1;
+                tag->reads_done++;
+                tag->last_read_rc = PLCTAG_ERR_ABORT;
                 tag_raise_event(tag, PLCTAG_EVENT_READ_COMPLETED, PLCTAG_ERR_ABORT);
-            } else {
-                tag->read_in_flight = 0;
-                tag->read_complete = 0;
             }
 
-            if(tag->write_in_flight) {
-                tag->write_in_flight = 0;
-                tag->write_complete = 1;
-                tag_raise_event(tag, PLCTAG_EVENT_WRITE_COMPLETED, PLCTAG_ERR_ABORT);
-            } else {
-                tag->write_in_flight = 0;
-                tag->write_complete = 0;
-            }
+            if(tag->write_in_flight) { tag_raise_event(tag, PLCTAG_EVENT_WRITE_COMPLETED, PLCTAG_ERR_ABORT); }
+
+            tag->read_in_flight = 0;
+            tag->read_complete = 0;
+            tag->write_in_flight = 0;
+            tag->write_complete = 0;
 
             /* Call protocol-specific abort to clean up protocol state */
             if(tag->vtable && tag->vtable->abort) {
@@ -881,6 +941,9 @@ static int plc_tag_abort_impl(plc_tag_p tag) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, tag->tag_id, "Abort flag is not set, so abort already completed.");
             rc = PLCTAG_STATUS_OK;
         }
+
+        /* a tag without a tickler has a PLC thread to wake.  Under api_mutex: a deferred CIP tag swaps its vtable. */
+        if(tag->vtable && tag->vtable->wake_plc) { (void)tag->vtable->wake_plc(tag); }
     }
 
     plc_tag_generic_handle_event_callbacks(tag);
@@ -894,7 +957,7 @@ static int plc_tag_status_impl(plc_tag_p tag) {
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, tag->tag_id, "Starting.");
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         if(tag->vtable && tag->vtable->tickler) { tag->vtable->tickler(tag); }
 
         /* If the vtable tickler just completed a read or write, finalize it
@@ -906,6 +969,7 @@ static int plc_tag_status_impl(plc_tag_p tag) {
         if(tag->read_complete) {
             tag->read_complete = 0;
             tag->read_in_flight = 0;
+            if(tag->status == PLCTAG_STATUS_OK) { tag->read_cache_expire = time_ms() + tag->read_cache_ms; }
             pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Raising read complete event.");
             tag_raise_event(tag, PLCTAG_EVENT_READ_COMPLETED, tag->status);
             cond_signal(tag->tag_cond_wait);
@@ -925,6 +989,9 @@ static int plc_tag_status_impl(plc_tag_p tag) {
         } else {
             rc = PLCTAG_ERR_NOT_IMPLEMENTED;
         }
+
+        /* a failed create stays failed, whatever the tag does afterwards. */
+        if(tag->create_done && tag->create_result != PLCTAG_STATUS_OK) { rc = tag->create_result; }
 
         if(rc == PLCTAG_STATUS_OK) {
             if(tag->read_in_flight || tag->write_in_flight) {
@@ -1095,14 +1162,11 @@ LIB_EXPORT int32_t plc_tag_create_from_tag(int32_t src_tag_id, const char *attri
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    switch(src_tag->protocol_type) {
-        case TAG_PROTOCOL_SYSTEM:
-        case TAG_PROTOCOL_UNKNOWN:
-            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, src_tag_id, "Source tag protocol type %d does not support connection sharing.",
-                   src_tag->protocol_type);
-            rc_dec(src_tag);
-            return PLCTAG_ERR_NOT_ALLOWED;
-        default: break;
+    /* a system tag, or a tag whose connection failed, has nothing to share. */
+    if(!src_tag->conn || !src_tag->create_func) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, src_tag_id, "Source tag has no connection to share.");
+        rc_dec(src_tag);
+        return PLCTAG_ERR_NOT_ALLOWED;
     }
 
     rc = plc_tag_create_impl(attrib_str, tag_callback_func, userdata, timeout, src_tag);
@@ -1120,8 +1184,11 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
     attr attribs = NULL;
     int rc = PLCTAG_STATUS_OK;
     int read_cache_ms = 0;
+    int32_t destroy_idle_sec = 0;
     tag_create_function tag_constructor;
     int debug_level = -1;
+    int32_t reuse = -1;
+    plc_tag_p existing = NULL;
     lib_instance_p inst = NULL;
 
     /* we are creating a tag, there is no ID yet. */
@@ -1166,6 +1233,21 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
     debug_level = attr_get_int(attribs, "debug", -1);
     if(debug_level > DEBUG_NONE) { set_debug_level(debug_level); }
 
+    /* -1 tells a missing attribute from an explicit 0. */
+    reuse = attr_get_int(attribs, "find_or_create_tag", -1);
+    if(reuse < -1 || reuse > 1) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "find_or_create_tag must be 0 or 1!");
+        attr_destroy(attribs);
+        return PLCTAG_ERR_BAD_PARAM;
+    }
+
+    /* a clone is a new tag by design. */
+    if(reuse == 1 && src_tag) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "find_or_create_tag cannot be used with plc_tag_create_from_tag()!");
+        attr_destroy(attribs);
+        return PLCTAG_ERR_NOT_ALLOWED;
+    }
+
     /* Acquire a reference to the running instance and transfer it into tag->instance
      * below once the tag exists. initialize_modules() above guarantees one was
      * published, but a shutdown can race in between -- lib_instance_acquire()
@@ -1177,32 +1259,35 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
         return PLCTAG_ERR_NOT_ALLOWED;
     }
 
+    if(reuse == 1) {
+        /* the key has canonical names, so strings that differ only in how names are spelled share a tag. */
+        char *reuse_key = attr_canonical_str(attrib_str);
+
+        if(!reuse_key) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_ERROR, 0, "Unable to allocate the find_or_create_tag key!");
+            attr_destroy(attribs);
+            rc_dec(inst);
+            return PLCTAG_ERR_NO_MEM;
+        }
+
+        critical_block(&inst->tag_lookup_mutex) { existing = find_reusable_unsafe(inst, reuse_key); }
+
+        mem_free(reuse_key);
+
+        if(existing) {
+            attr_destroy(attribs);
+            rc_dec(inst);
+            return reuse_existing(existing, timeout, tag_callback_func, userdata);
+        }
+    }
+
     /*
      * create the tag, this is protocol specific.
      *
      * If this routine wants to keep the attributes around, it needs
-     * to clone them.
-     *
-     * FIXME - there has to be a better way to do this.  We now have repetitive code
-     * that looks up the tag constructor based on the protocol type.  Is this the sort
-     * of thing that we should be doing with a registry or a vtable entry?
+     * to clone them.  A clone uses its source's constructor, which reads src_tag->conn.
      */
-    if(src_tag) {
-        switch(src_tag->protocol_type) {
-            case TAG_PROTOCOL_AB:
-            case TAG_PROTOCOL_AB_CONNECTION: tag_constructor = ab_tag_create; break;
-
-            case TAG_PROTOCOL_OMRON: tag_constructor = omron_tag_create; break;
-            case TAG_PROTOCOL_OMRON_CONNECTION: tag_constructor = omron_tag_create; break;
-
-            case TAG_PROTOCOL_MODBUS:
-            case TAG_PROTOCOL_MB_CONNECTION: tag_constructor = mb_tag_create; break;
-
-            default: tag_constructor = NULL; break;
-        }
-    } else {
-        tag_constructor = find_tag_create_func(attribs);
-    }
+    tag_constructor = src_tag ? src_tag->create_func : find_tag_create_func(attribs);
 
     if(!tag_constructor) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "Tag creation failed, no tag constructor found for tag type!");
@@ -1273,8 +1358,44 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
         tag->auto_sync_next_write = 0;
     }
 
+    destroy_idle_sec = attr_get_int(attribs, "destroy_tag_after_idle_sec", 0);
+    if(destroy_idle_sec < 0 || (destroy_idle_sec > 0 && destroy_idle_sec < TAG_AUTO_DESTROY_MIN_SEC)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "destroy_tag_after_idle_sec must be zero or at least %d!", TAG_AUTO_DESTROY_MIN_SEC);
+        attr_destroy(attribs);
+        rc_dec(tag);
+        return PLCTAG_ERR_OUT_OF_BOUNDS;
+    }
+
+    if(destroy_idle_sec > 0 && (tag->auto_sync_read_ms > 0 || tag->auto_sync_write_ms > 0)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "destroy_tag_after_idle_sec cannot be used with auto-sync!");
+        attr_destroy(attribs);
+        rc_dec(tag);
+        return PLCTAG_ERR_BAD_PARAM;
+    }
+
+    if(destroy_idle_sec > 0 && !tag_can_auto_destroy(tag)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "destroy_tag_after_idle_sec cannot be used with this kind of tag!");
+        attr_destroy(attribs);
+        rc_dec(tag);
+        return PLCTAG_ERR_BAD_PARAM;
+    }
+
+    /* not yet in the lookup table, so the tickler cannot see it. */
+    tag->last_activity_ms = time_ms();
+    atomic_set_int32(&tag->destroy_idle_sec, destroy_idle_sec);
+
+    tag->find_or_create_tag = (reuse == 1);
+
     /* See if we are allowed to resize fields */
     tag->allow_field_resize = (uint8_t)(attr_get_int(attribs, "allow_field_resize", 0) ? 1 : 0);
+
+    /* a clone starts with its source's data encoding; its own tag string overrides any of it below. */
+    if(src_tag && (rc = inherit_byte_order(tag, src_tag)) != PLCTAG_STATUS_OK) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "Unable to copy the source tag's byte order: %s!", plc_tag_decode_error(rc));
+        attr_destroy(attribs);
+        rc_dec(tag);
+        return rc;
+    }
 
     /* set up the tag byte order if there are any overrides. */
     rc = set_tag_byte_order(tag, attribs);
@@ -1290,15 +1411,38 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
      */
     attr_destroy(attribs);
 
+    /*
+     * The reference the tag was made with goes to the lookup table when it is published.  Take
+     * the creator's own first: a racing plc_tag_shutdown() can take the tag out and drop the
+     * table's reference while this function still uses the tag.
+     */
+    rc_inc(tag);
+
     /* map the tag to a tag ID */
-    id = add_tag_lookup(tag);
+    if(reuse == 1) {
+        char *reuse_key = attr_canonical_str(attrib_str);
+
+        id = (reuse_key ? add_tag_lookup(tag, reuse_key, &existing) : PLCTAG_ERR_NO_MEM);
+
+        mem_free(reuse_key);
+    } else {
+        id = add_tag_lookup(tag, NULL, &existing);
+    }
 
     /* if the mapping failed, then punt */
     if(id < 0) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_ERROR, 0, "Unable to map tag %p to lookup table entry, rc=%s", tag,
+        pdebug(DEBUG_MODULE_LIB, DEBUG_ERROR, 0, "Unable to map tag %p to lookup table entry, rc=%s", (void *)tag,
                plc_tag_decode_error(id));
         rc_dec(tag);
+        rc_dec(tag);
         return id;
+    }
+
+    /* another create entered the same string first; this tag was never published. */
+    if(existing) {
+        rc_dec(tag);
+        rc_dec(tag);
+        return reuse_existing(existing, timeout, tag_callback_func, userdata);
     }
 
     /* tag->tag_id is already set (add_tag_lookup() sets it under tag_lookup_mutex,
@@ -1315,30 +1459,20 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
      * like status()/abort() below do, or its reads/writes of tag fields (e.g. tag->op in
      * mb_activate/mb_read_start) race the handler thread's tickle_tag(), which changes
      * tag->op under api_mutex + plc->mutex (see modbus.c tickle_all_tags). */
-    if(tag->vtable && tag->vtable->activate) {
-        critical_block(tag->api_mutex) { tag->vtable->activate(tag); }
-    }
+    critical_block(&tag->api_mutex) {
+        if(tag->vtable && tag->vtable->activate) { tag->vtable->activate(tag); }
 
-    /* wake up tag's PLC here. */
-    if(tag->vtable && tag->vtable->wake_plc) { tag->vtable->wake_plc(tag); }
+        /* wake up tag's PLC here. */
+        if(tag->vtable && tag->vtable->wake_plc) { tag->vtable->wake_plc(tag); }
 
-    /* get the tag status. */
-    if(tag->vtable && tag->vtable->status) {
-        critical_block(tag->api_mutex) { rc = tag->vtable->status(tag); }
+        /* get the tag status. */
+        if(tag->vtable && tag->vtable->status) { rc = tag->vtable->status(tag); }
     }
 
     /* check to see if there was an error during tag creation. */
     if(rc != PLCTAG_STATUS_OK && rc != PLCTAG_STATUS_PENDING) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Error %s while trying to create tag!", plc_tag_decode_error(rc));
-        if(tag->vtable && tag->vtable->abort) {
-            critical_block(tag->api_mutex) { tag->vtable->abort(tag); }
-        }
-
-        /* remove the tag from the hashtable. */
-        critical_block(tag->instance->tag_lookup_mutex) { hashtable_remove(tag->instance->tags, (int64_t)tag->tag_id); }
-
-        rc_dec(tag);
-        return rc;
+        return create_failed(tag, rc);
     }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Tag status after creation is %s.", plc_tag_decode_error(rc));
@@ -1374,22 +1508,16 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
             if(rc != PLCTAG_STATUS_OK) {
                 pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Error %s while waiting for tag creation to complete!",
                        plc_tag_decode_error(rc));
-                if(tag->vtable && tag->vtable->abort) {
-                    critical_block(tag->api_mutex) { tag->vtable->abort(tag); }
-                }
-
-                /* remove the tag from the hashtable. */
-                critical_block(tag->instance->tag_lookup_mutex) { hashtable_remove(tag->instance->tags, (int64_t)tag->tag_id); }
-
-                rc_dec(tag);
-                return rc;
+                return create_failed(tag, rc);
             }
 
             /* get the tag status. */
-            if(tag->vtable && tag->vtable->status) {
-                critical_block(tag->api_mutex) { rc = tag->vtable->status(tag); }
-            } else {
-                pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Tag does not have a status function!");
+            critical_block(&tag->api_mutex) {
+                if(tag->vtable && tag->vtable->status) {
+                    rc = tag->vtable->status(tag);
+                } else {
+                    pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Tag does not have a status function!");
+                }
             }
 
             /* are we out of time? FIXME - this is too complicated.  Refactor. */
@@ -1399,23 +1527,15 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
         /* check to see if there was an error during tag creation. */
         if(rc != PLCTAG_STATUS_OK) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Error %s while trying to create tag!", plc_tag_decode_error(rc));
-
-            /* the vtable abort() expects the caller to hold api_mutex, and takes plc->mutex itself. */
-            if(tag->vtable && tag->vtable->abort) {
-                critical_block(tag->api_mutex) { tag->vtable->abort(tag); }
-            }
-
-            /* remove the tag from the hashtable. */
-            critical_block(tag->instance->tag_lookup_mutex) { hashtable_remove(tag->instance->tags, (int64_t)tag->tag_id); }
-
-            rc_dec(tag);
-            return rc;
+            return create_failed(tag, rc);
         }
 
         /* clear up any remaining flags.  This should be refactored. */
-        critical_block(tag->api_mutex) {
+        critical_block(&tag->api_mutex) {
             tag->read_in_flight = 0;
             tag->write_in_flight = 0;
+            tag->create_done = true;
+            tag->create_result = (int8_t)PLCTAG_STATUS_OK;
 
             /* raise create event. */
             tag_raise_event(tag, PLCTAG_EVENT_CREATED, (int8_t)rc);
@@ -1428,6 +1548,9 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
     plc_tag_generic_handle_event_callbacks(tag);
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, tag->tag_id, "Done.");
+
+    /* the creator's own reference; the lookup table keeps its own. */
+    rc_dec(tag);
 
     return id;
 }
@@ -1469,12 +1592,16 @@ LIB_EXPORT void plc_tag_shutdown(void) {
     /* close all tags. */
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "Closing all tags.");
 
-    critical_block(inst->tag_lookup_mutex) { tag_table_entries = hashtable_capacity(inst->tags); }
+    /* a create that passed the gate before it closed must not publish behind the sweep. */
+    critical_block(&inst->tag_lookup_mutex) {
+        inst->closing = true;
+        tag_table_entries = hashtable_capacity(inst->tags);
+    }
 
     for(int i = 0; i < tag_table_entries; i++) {
         plc_tag_p tag = NULL;
 
-        critical_block(inst->tag_lookup_mutex) {
+        critical_block(&inst->tag_lookup_mutex) {
             tag_table_entries = hashtable_capacity(inst->tags);
 
             if(i < tag_table_entries && tag_table_entries >= 0) {
@@ -1499,7 +1626,7 @@ LIB_EXPORT void plc_tag_shutdown(void) {
              * public plc_tag_destroy(): its lib_instance_acquire() would correctly
              * (and unhelpfully) fail here, since the gate is deliberately already
              * closed by this point to stop any *new* tag creation. */
-            critical_block(inst->tag_lookup_mutex) { hashtable_remove(inst->tags, (int64_t)tag->tag_id); }
+            critical_block(&inst->tag_lookup_mutex) { remove_tag_unsafe(inst, (int64_t)tag->tag_id); }
             destroy_tag_common(tag);
 
             pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, tag->tag_id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
@@ -1509,10 +1636,8 @@ LIB_EXPORT void plc_tag_shutdown(void) {
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "All tags closed.");
 
-    /* Join the tag tickler thread now, before the protocol modules are torn down:
-     * the tickler calls into protocol vtable functions for every active tag, so it
-     * must not still be running once ab_teardown()/mb_teardown()/omron_teardown()
-     * (called from destroy_modules() below) start freeing protocol-level globals. */
+    /* Join the tag tickler thread now, before destroy_modules() below runs the deferred
+     * destructors: the tickler calls into protocol vtable functions for every active tag. */
     if(inst->tag_tickler_thread) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "Waiting for tag tickler thread to exit.");
         cond_signal(inst->tag_tickler_wait);
@@ -1648,7 +1773,7 @@ LIB_EXPORT int plc_tag_register_callback_ex(int32_t tag_id, tag_extended_callbac
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         if(tag->callback) {
             rc = PLCTAG_ERR_DUPLICATE;
         } else {
@@ -1665,7 +1790,7 @@ LIB_EXPORT int plc_tag_register_callback_ex(int32_t tag_id, tag_extended_callbac
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
     rc_dec(tag);
 
-    pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, tag->tag_id, "Done.");
+    pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, tag_id, "Done.");
 
     return rc;
 }
@@ -1693,7 +1818,7 @@ LIB_EXPORT int plc_tag_unregister_callback(int32_t tag_id) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         if(tag->callback) {
             rc = PLCTAG_STATUS_OK;
             tag->callback = NULL;
@@ -1706,7 +1831,7 @@ LIB_EXPORT int plc_tag_unregister_callback(int32_t tag_id) {
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
     rc_dec(tag);
 
-    pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, tag->tag_id, "Done.");
+    pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, tag_id, "Done.");
 
     return rc;
 }
@@ -1735,11 +1860,11 @@ LIB_EXPORT int plc_tag_unregister_callback(int32_t tag_id) {
 LIB_EXPORT int plc_tag_register_logger(void (*log_callback_func)(int32_t tag_id, int debug_level, const char *message)) {
     int rc = PLCTAG_STATUS_OK;
 
-    pdebug(DEBUG_MODULE_LIB, 0, DEBUG_DETAIL, "Starting.");
+    pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, 0, "Starting.");
 
     rc = debug_register_logger(log_callback_func);
 
-    pdebug(DEBUG_MODULE_LIB, 0, DEBUG_DETAIL, "Done.");
+    pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, 0, "Done.");
 
     return rc;
 }
@@ -1759,11 +1884,11 @@ LIB_EXPORT int plc_tag_register_logger(void (*log_callback_func)(int32_t tag_id,
 LIB_EXPORT int plc_tag_unregister_logger(void) {
     int rc = PLCTAG_STATUS_OK;
 
-    pdebug(DEBUG_MODULE_LIB, 0, DEBUG_DETAIL, "Starting");
+    pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, 0, "Starting");
 
     rc = debug_unregister_logger();
 
-    pdebug(DEBUG_MODULE_LIB, 0, DEBUG_DETAIL, "Done.");
+    pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, 0, "Done.");
 
     return rc;
 }
@@ -1796,7 +1921,7 @@ LIB_EXPORT int plc_tag_lock(int32_t id) {
     /* FIXME - there has to be a better way that this! */
     /* we cannot nest the mutexes otherwise we will deadlock. */
     do {
-        critical_block(tag->api_mutex) { rc = mutex_try_lock(tag->ext_mutex); }
+        critical_block(&tag->api_mutex) { rc = mutex_try_lock(&tag->ext_mutex); }
 
         /* if the mutex is already locked then we get a mutex lock error. */
         if(rc == PLCTAG_ERR_MUTEX_LOCK) {
@@ -1838,7 +1963,7 @@ LIB_EXPORT int plc_tag_unlock(int32_t id) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) { rc = mutex_unlock(tag->ext_mutex); }
+    critical_block(&tag->api_mutex) { rc = mutex_unlock(&tag->ext_mutex); }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
     rc_dec(tag);
@@ -1891,6 +2016,52 @@ LIB_EXPORT int plc_tag_abort(int32_t id) {
  */
 
 
+/*
+ * True when an auto-destroy tag has gone its idle time without a read or write.  A read, write
+ * or create still in progress is activity, so the idle time counts from when it ends.
+ */
+static bool tag_idle_expired_unsafe(plc_tag_p tag, int64_t now) {
+    int32_t idle_sec = atomic_get_int32(&tag->destroy_idle_sec);
+
+    if(idle_sec <= 0) { return false; }
+
+    if(tag->read_in_flight || tag->write_in_flight || tag->status == PLCTAG_STATUS_PENDING) {
+        tag->last_activity_ms = now;
+        return false;
+    }
+
+    return (now - tag->last_activity_ms) >= ((int64_t)idle_sec * 1000);
+}
+
+
+/*
+ * Destroy an idle tag from the tickler.  Removing it from the lookup table decides who destroys
+ * it: if the application or shutdown got there first, the remove finds nothing.
+ */
+static void auto_destroy_tag(lib_instance_p inst, plc_tag_p tag) {
+    plc_tag_p removed = NULL;
+
+    critical_block(&inst->tag_lookup_mutex) { removed = remove_tag_unsafe(inst, (int64_t)tag->tag_id); }
+
+    if(!removed) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Idle tag is already being destroyed.");
+        return;
+    }
+
+    pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, tag->tag_id, "Destroying tag after %" PRId32 " s idle.",
+           atomic_get_int32(&tag->destroy_idle_sec));
+
+    destroy_tag_common(removed);
+}
+
+
+extern void plc_tag_generic_auto_destroy(plc_tag_p tag) {
+    if(!tag || !tag->instance) { return; }
+
+    auto_destroy_tag(tag->instance, tag);
+}
+
+
 /* Common tail of tag destruction, given a tag already found and already removed
  * from the tag hashtable. Factored out so plc_tag_shutdown()'s own tag-destroy
  * loop -- which already holds the instance and does its own hashtable_remove --
@@ -1906,21 +2077,19 @@ static void destroy_tag_common(plc_tag_p tag) {
 
     plc_tag_abort_impl(tag);
 
-    critical_block(tag->api_mutex) { tag_raise_event(tag, PLCTAG_EVENT_DESTROYED, PLCTAG_STATUS_OK); }
-
-    /* wake the tickler */
-    plc_tag_tickler_wake();
-
-    plc_tag_generic_handle_event_callbacks(tag);
-
-    /* The tickler thread can still hold a reference and call
-     * plc_tag_generic_handle_event_callbacks() after this point,
-     * so clear the callback and userdata under the API mutex.
-     * This guarantees no stale callback fires after plc_tag_destroy(). */
-    critical_block(tag->api_mutex) {
-        tag->callback = NULL;
-        tag->userdata = NULL;
+    /*
+     * Delivering DESTROYED releases the callback.  From inside one of this tag's callbacks the
+     * delivery waits for that callback to return, in the dispatch loop that called it.  A handler
+     * thread can still hold a reference and queue an event after this; with no callback it is
+     * dropped.
+     */
+    critical_block(&tag->api_mutex) {
+        tag_raise_event(tag, PLCTAG_EVENT_DESTROYED, PLCTAG_STATUS_OK);
+        plc_tag_generic_handle_event_callbacks(tag);
     }
+
+    /* wake the tickler, unless it skips this tag: a wake is a full scan of every tag. */
+    if(!atomic_get_bool(&tag->skip_tickler)) { plc_tag_tickler_wake(); }
 
     /* release the reference outside the mutex. */
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "rc_dec: Releasing reference to tag %" PRId32 " and tag mutex not locked.",
@@ -1937,7 +2106,8 @@ LIB_EXPORT int plc_tag_destroy(int32_t tag_id) {
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, tag_id, "Starting.");
 
-    if(tag_id <= 0 || tag_id >= TAG_ID_MASK) {
+    /* every positive int32_t is a valid ID, up to TAG_ID_MASK itself (#681). */
+    if(tag_id <= 0) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "Called with zero or invalid tag!");
         return PLCTAG_ERR_NULL_PTR;
     }
@@ -1950,7 +2120,7 @@ LIB_EXPORT int plc_tag_destroy(int32_t tag_id) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(inst->tag_lookup_mutex) { tag = hashtable_remove(inst->tags, tag_id); }
+    critical_block(&inst->tag_lookup_mutex) { tag = remove_tag_unsafe(inst, tag_id); }
     rc_dec(inst);
 
     if(!tag) {
@@ -1976,6 +2146,9 @@ LIB_EXPORT int plc_tag_destroy(int32_t tag_id) {
  */
 
 LIB_EXPORT int plc_tag_read(int32_t id, int timeout) {
+    uint32_t reads_done_before = 0;
+    bool own_read_done = false;
+    bool cache_hit = false;
     int rc = PLCTAG_STATUS_OK;
     plc_tag_p tag = lookup_tag(id);
     int is_done = 0;
@@ -1994,14 +2167,27 @@ LIB_EXPORT int plc_tag_read(int32_t id, int timeout) {
         return PLCTAG_ERR_BAD_PARAM;
     }
 
-    critical_block(tag->api_mutex) {
-        tag_raise_event(tag, PLCTAG_EVENT_READ_STARTED, PLCTAG_STATUS_OK);
-        plc_tag_generic_handle_event_callbacks(tag);
+    critical_block(&tag->api_mutex) {
+        uint8_t abort_count = 0;
+
+        tag->last_activity_ms = time_ms();
 
         /* check read cache, if not expired, return existing data. */
         if(tag->read_cache_expire > time_ms()) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, id, "Returning cached data.");
+
+            /* a cached read still counts as a read for the callback. */
+            tag_raise_event(tag, PLCTAG_EVENT_READ_STARTED, PLCTAG_STATUS_OK);
+            plc_tag_generic_handle_event_callbacks(tag);
+
             rc = PLCTAG_STATUS_OK;
+            cache_hit = true;
+            is_done = 1;
+            break;
+        }
+
+        if(tag->create_done && tag->create_result != PLCTAG_STATUS_OK) {
+            rc = tag->create_result;
             is_done = 1;
             break;
         }
@@ -2020,8 +2206,22 @@ LIB_EXPORT int plc_tag_read(int32_t id, int timeout) {
             break;
         }
 
+        /* not raised for a refused read. */
+        abort_count = tag->abort_count;
+
+        tag_raise_event(tag, PLCTAG_EVENT_READ_STARTED, PLCTAG_STATUS_OK);
+        plc_tag_generic_handle_event_callbacks(tag);
+
+        /* the callback aborted or destroyed the tag, so the read must not start. */
+        if(tag->abort_count != abort_count) {
+            rc = PLCTAG_ERR_ABORT;
+            is_done = 1;
+            break;
+        }
+
         tag->read_in_flight = 1;
         tag->status = PLCTAG_STATUS_PENDING;
+        reads_done_before = tag->reads_done;
 
         /* clear the condition var */
         cond_clear(tag->tag_cond_wait);
@@ -2073,6 +2273,13 @@ LIB_EXPORT int plc_tag_read(int32_t id, int timeout) {
              * a bad-parameter error instead of the timeout that actually
              * happened, so stop here and report the timeout itself.
              */
+            /* this call's read has ended, even if the callback has already started the next one. */
+            critical_block(&tag->api_mutex) {
+                own_read_done = (tag->reads_done != reads_done_before);
+                if(own_read_done) { rc = tag->last_read_rc; }
+            }
+            if(own_read_done) { break; }
+
             if(timeout_left <= 0) {
                 rc = PLCTAG_ERR_TIMEOUT;
                 break;
@@ -2082,6 +2289,14 @@ LIB_EXPORT int plc_tag_read(int32_t id, int timeout) {
 
             /* wait for something to happen */
             rc = cond_wait(tag->tag_cond_wait, (int)timeout_left);
+
+            /* a read started by the callback clears the wake-up, so check before taking a timeout. */
+            critical_block(&tag->api_mutex) {
+                own_read_done = (tag->reads_done != reads_done_before);
+                if(own_read_done) { rc = tag->last_read_rc; }
+            }
+            if(own_read_done) { break; }
+
             if(rc != PLCTAG_STATUS_OK) {
                 pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Error %s while waiting for tag read to complete!",
                        plc_tag_decode_error(rc));
@@ -2100,7 +2315,7 @@ LIB_EXPORT int plc_tag_read(int32_t id, int timeout) {
             }
         } while(rc == PLCTAG_STATUS_PENDING && time_ms() < end_time);
 
-        if(rc != PLCTAG_STATUS_OK && time_ms() >= end_time) {
+        if(!own_read_done && rc != PLCTAG_STATUS_OK && time_ms() >= end_time) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Timeout expired waiting for tag read to complete!");
 
             /*
@@ -2113,8 +2328,10 @@ LIB_EXPORT int plc_tag_read(int32_t id, int timeout) {
             rc = PLCTAG_ERR_TIMEOUT;
         }
 
-        /* the read is not in flight anymore. */
-        critical_block(tag->api_mutex) {
+        /* the read is not in flight anymore.  When the tickler ended it, the next read may be. */
+        critical_block(&tag->api_mutex) {
+            if(own_read_done) { break; }
+
             tag->read_in_flight = 0;
             tag->read_complete = 0;
             /* is_done = 1; */
@@ -2124,9 +2341,13 @@ LIB_EXPORT int plc_tag_read(int32_t id, int timeout) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, id, "elapsed time %" PRId64 "ms", (time_ms() - start_time));
     }
 
-    if(rc == PLCTAG_STATUS_OK) {
-        /* set up the cache time.  This works when read_cache_ms is zero as it is already expired. */
-        tag->read_cache_expire = time_ms() + tag->read_cache_ms;
+    /*
+     * The window starts when data arrives from the PLC, never on a cache hit, or a tag read
+     * more often than read_cache_ms would never be read again (#683).  Async completions set
+     * it where they finish the read.  Zero read_cache_ms leaves it already expired.
+     */
+    if(rc == PLCTAG_STATUS_OK && !cache_hit) {
+        critical_block(&tag->api_mutex) { tag->read_cache_expire = time_ms() + tag->read_cache_ms; }
     }
 
     /* fire any events that are pending. */
@@ -2209,7 +2430,15 @@ LIB_EXPORT int plc_tag_write(int32_t id, int timeout) {
         return PLCTAG_ERR_BAD_PARAM;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
+        tag->last_activity_ms = time_ms();
+
+        if(tag->create_done && tag->create_result != PLCTAG_STATUS_OK) {
+            rc = tag->create_result;
+            is_done = 1;
+            break;
+        }
+
         if(tag->read_in_flight || tag->write_in_flight) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag already has an operation in flight!");
             is_done = 1;
@@ -2234,8 +2463,18 @@ LIB_EXPORT int plc_tag_write(int32_t id, int timeout) {
          * application code to fill in the tag data buffer right before
          * we start the write process.
          */
+        uint8_t abort_count = tag->abort_count;
+
         tag_raise_event(tag, PLCTAG_EVENT_WRITE_STARTED, tag->status);
         plc_tag_generic_handle_event_callbacks(tag);
+
+        /* the callback aborted or destroyed the tag, so the write must not start. */
+        if(tag->abort_count != abort_count) {
+            tag->write_in_flight = 0;
+            rc = PLCTAG_ERR_ABORT;
+            is_done = 1;
+            break;
+        }
 
         /* the protocol implementation does not do the timeout. */
         if(tag->vtable && tag->vtable->write) {
@@ -2320,7 +2559,7 @@ LIB_EXPORT int plc_tag_write(int32_t id, int timeout) {
         }
 
         /* the write is not in flight anymore. */
-        critical_block(tag->api_mutex) {
+        critical_block(&tag->api_mutex) {
             tag->write_in_flight = 0;
             tag->write_complete = 0;
             is_done = 1;
@@ -2330,7 +2569,7 @@ LIB_EXPORT int plc_tag_write(int32_t id, int timeout) {
     }
 
     if(is_done) {
-        critical_block(tag->api_mutex) { tag_raise_event(tag, PLCTAG_EVENT_WRITE_COMPLETED, (int8_t)rc); }
+        critical_block(&tag->api_mutex) { tag_raise_event(tag, PLCTAG_EVENT_WRITE_COMPLETED, (int8_t)rc); }
     }
 
     /* fire any events that are pending. */
@@ -2364,17 +2603,12 @@ LIB_EXPORT int plc_tag_get_int_attribute(int32_t id, const char *attrib_name, in
 
     /* get library attributes */
     if(id == 0) {
-        if(str_cmp_i(attrib_name, "version_major") == 0) {
-            res = (int)version_major;
-        } else if(str_cmp_i(attrib_name, "version_minor") == 0) {
-            res = (int)version_minor;
-        } else if(str_cmp_i(attrib_name, "version_patch") == 0) {
-            res = (int)version_patch;
-        } else if(str_cmp_i(attrib_name, "debug") == 0) {
-            res = (int)get_debug_level();
-        } else if(str_cmp_i(attrib_name, "debug_level") == 0) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Deprecated attribute \"debug_level\" used, use \"debug\" instead.");
-            res = (int)get_debug_level();
+        const attr_def_t *def = attr_find_lib(attrib_name);
+
+        if(def && def->type == ATTR_TYPE_INT && def->get_int) {
+            int32_t value = 0;
+
+            res = (def->get_int(NULL, &value) == PLCTAG_STATUS_OK ? (int)value : default_value);
         } else {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute \"%s\" is not supported at the library level!", attrib_name);
             res = default_value;
@@ -2387,41 +2621,100 @@ LIB_EXPORT int plc_tag_get_int_attribute(int32_t id, const char *attrib_name, in
             return default_value;
         }
 
-        critical_block(tag->api_mutex) {
-            /* match the generic ones first. */
-            if(str_cmp_i(attrib_name, "size") == 0) {
-                tag->status = PLCTAG_STATUS_OK;
-                res = (int)tag->size;
-            } else if(str_cmp_i(attrib_name, "read_cache_ms") == 0) {
-                /* FIXME - what happens if this overflows? */
-                tag->status = PLCTAG_STATUS_OK;
-                res = (int)tag->read_cache_ms;
-            } else if(str_cmp_i(attrib_name, "auto_sync_read_ms") == 0) {
-                tag->status = PLCTAG_STATUS_OK;
-                res = (int)tag->auto_sync_read_ms;
-            } else if(str_cmp_i(attrib_name, "auto_sync_write_ms") == 0) {
-                tag->status = PLCTAG_STATUS_OK;
-                res = (int)tag->auto_sync_write_ms;
-            } else if(str_cmp_i(attrib_name, "bit_num") == 0) {
-                tag->status = PLCTAG_STATUS_OK;
-                res = (int)(unsigned int)(tag->bit);
-            } else if(str_cmp_i(attrib_name, "connection_group_id") == 0) {
-                pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "Getting the connection_group_id for tag %" PRId32 ".", id);
-                tag->status = PLCTAG_STATUS_OK;
-                res = tag->connection_group_id;
-            } else {
-                if(tag->vtable && tag->vtable->get_int_attrib) {
-                    res = tag->vtable->get_int_attrib(tag, attrib_name, default_value);
-                } else {
+        critical_block(&tag->api_mutex) {
+            const attr_def_t *def = attr_find(tag, attrib_name);
+
+            if(def) {
+                if(def->type != ATTR_TYPE_INT) {
+                    pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute \"%s\" does not hold an integer value!", attrib_name);
+                    tag->status = PLCTAG_ERR_UNSUPPORTED;
                     res = default_value;
-                    tag->status = PLCTAG_ERR_NOT_IMPLEMENTED;
+                } else if(def->get_int) {
+                    int32_t value = 0;
+                    int32_t rc = def->get_int(tag, &value);
+
+                    tag->status = (int8_t)rc;
+                    res = (rc == PLCTAG_STATUS_OK ? (int)value : default_value);
+                } else {
+                    /* the name exists but is write only, or the protocol suppressed it. */
+                    tag->status = PLCTAG_ERR_UNSUPPORTED;
+                    res = default_value;
                 }
+            } else {
+                pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Unsupported attribute \"%s\"!", attrib_name);
+                res = default_value;
+                tag->status = PLCTAG_ERR_UNSUPPORTED;
             }
         }
 
         pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
         rc_dec(tag);
     }
+
+    pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "Done.");
+
+    return res;
+}
+
+
+LIB_EXPORT int64_t plc_tag_get_int64_attribute(int32_t id, const char *attrib_name, int64_t default_value) {
+    int64_t res = default_value;
+    plc_tag_p tag = NULL;
+
+    pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "Starting.");
+
+    if(!attrib_name || str_length(attrib_name) == 0) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute name must not be null or zero-length!");
+        return default_value;
+    }
+
+    /* get library attributes */
+    if(id == 0) {
+        const attr_def_t *def = attr_find_lib(attrib_name);
+
+        if(def && def->type == ATTR_TYPE_INT64 && def->get_int64) {
+            int64_t value = 0;
+
+            res = (def->get_int64(NULL, &value) == PLCTAG_STATUS_OK ? value : default_value);
+        } else {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute \"%s\" is not a 64-bit attribute at the library level!",
+                   attrib_name);
+            res = default_value;
+        }
+
+        return res;
+    }
+
+    tag = lookup_tag(id);
+
+    if(!tag) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag not found.");
+        return default_value;
+    }
+
+    critical_block(&tag->api_mutex) {
+        const attr_def_t *def = attr_find(tag, attrib_name);
+
+        if(!def) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Unsupported attribute \"%s\"!", attrib_name);
+            tag->status = PLCTAG_ERR_UNSUPPORTED;
+        } else if(def->type != ATTR_TYPE_INT64) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute \"%s\" does not hold a 64-bit integer value!", attrib_name);
+            tag->status = PLCTAG_ERR_UNSUPPORTED;
+        } else if(def->get_int64) {
+            int64_t value = 0;
+            int32_t rc = def->get_int64(tag, &value);
+
+            tag->status = (int8_t)rc;
+            res = (rc == PLCTAG_STATUS_OK ? value : default_value);
+        } else {
+            /* the name exists but is write only, or the protocol suppressed it. */
+            tag->status = PLCTAG_ERR_UNSUPPORTED;
+        }
+    }
+
+    pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
+    rc_dec(tag);
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "Done.");
 
@@ -2440,27 +2733,17 @@ LIB_EXPORT int plc_tag_set_int_attribute(int32_t id, const char *attrib_name, in
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "Starting for int attribute %s.", attrib_name);
 
-    /* get library attributes */
+    /* set library attributes */
     if(id == 0) {
-        if(str_cmp_i(attrib_name, "debug") == 0) {
-            if(new_value >= DEBUG_ERROR && new_value < DEBUG_SPEW) {
-                set_debug_level(new_value);
-                res = PLCTAG_STATUS_OK;
-            } else {
-                res = PLCTAG_ERR_OUT_OF_BOUNDS;
-            }
-        } else if(str_cmp_i(attrib_name, "debug_level") == 0) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Deprecated attribute \"debug_level\" used, use \"debug\" instead.");
-            if(new_value >= DEBUG_ERROR && new_value < DEBUG_SPEW) {
-                set_debug_level(new_value);
-                res = PLCTAG_STATUS_OK;
-            } else {
-                res = PLCTAG_ERR_OUT_OF_BOUNDS;
-            }
-        } else {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute \"%s\" is not support at the library level!", attrib_name);
+        const attr_def_t *def = attr_find_lib(attrib_name);
+
+        if(!def || def->type != ATTR_TYPE_INT || !def->set_int) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute \"%s\" is not supported at the library level!", attrib_name);
             return PLCTAG_ERR_UNSUPPORTED;
         }
+
+        /* there is no tag at library scope, so this must not fall through to the rc_dec() below. */
+        return (int)def->set_int(NULL, (int32_t)new_value);
     } else {
         tag = lookup_tag(id);
 
@@ -2469,50 +2752,25 @@ LIB_EXPORT int plc_tag_set_int_attribute(int32_t id, const char *attrib_name, in
             return PLCTAG_ERR_NOT_FOUND;
         }
 
-        critical_block(tag->api_mutex) {
-            /* match the generic ones first. */
-            if(str_cmp_i(attrib_name, "read_cache_ms") == 0) {
-                if(new_value >= 0) {
-                    /* expire the cache. */
-                    tag->read_cache_expire = (int64_t)0;
-                    tag->read_cache_ms = (int64_t)new_value;
-                    tag->status = PLCTAG_STATUS_OK;
-                    res = PLCTAG_STATUS_OK;
+        critical_block(&tag->api_mutex) {
+            const attr_def_t *def = attr_find(tag, attrib_name);
+
+            if(def) {
+                if(def->type != ATTR_TYPE_INT) {
+                    pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute \"%s\" does not hold an integer value!", attrib_name);
+                    res = PLCTAG_ERR_UNSUPPORTED;
+                } else if(def->set_int) {
+                    res = (int)def->set_int(tag, (int32_t)new_value);
                 } else {
-                    tag->status = PLCTAG_ERR_OUT_OF_BOUNDS;
-                    res = PLCTAG_ERR_OUT_OF_BOUNDS;
+                    /* the name exists but is read only, or the protocol suppressed it. */
+                    res = PLCTAG_ERR_UNSUPPORTED;
                 }
-            } else if(str_cmp_i(attrib_name, "auto_sync_read_ms") == 0) {
-                if(new_value >= 0) {
-                    tag->auto_sync_read_ms = new_value;
-                    tag->status = PLCTAG_STATUS_OK;
-                    res = PLCTAG_STATUS_OK;
-                } else {
-                    pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "auto_sync_read_ms must be greater than or equal to zero!");
-                    tag->status = PLCTAG_ERR_OUT_OF_BOUNDS;
-                    res = PLCTAG_ERR_OUT_OF_BOUNDS;
-                }
-            } else if(str_cmp_i(attrib_name, "auto_sync_write_ms") == 0) {
-                if(new_value >= 0) {
-                    tag->auto_sync_write_ms = new_value;
-                    tag->status = PLCTAG_STATUS_OK;
-                    res = PLCTAG_STATUS_OK;
-                } else {
-                    pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "auto_sync_write_ms must be greater than or equal to zero!");
-                    tag->status = PLCTAG_ERR_OUT_OF_BOUNDS;
-                    res = PLCTAG_ERR_OUT_OF_BOUNDS;
-                }
-            } else if(str_cmp_i(attrib_name, "allow_field_resize") == 0) {
-                tag->allow_field_resize = (new_value > 0 ? 1 : 0);
-                tag->status = PLCTAG_STATUS_OK;
-                res = PLCTAG_STATUS_OK;
+
+                tag->status = (int8_t)res;
             } else {
-                if(tag->vtable && tag->vtable->set_int_attrib) {
-                    res = tag->vtable->set_int_attrib(tag, attrib_name, new_value);
-                    tag->status = (int8_t)res;
-                } else {
-                    tag->status = PLCTAG_ERR_NOT_IMPLEMENTED;
-                }
+                pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Unsupported attribute \"%s\"!", attrib_name);
+                res = PLCTAG_ERR_UNSUPPORTED;
+                tag->status = (int8_t)res;
             }
         }
     }
@@ -2547,6 +2805,18 @@ LIB_EXPORT int plc_tag_get_byte_array_attribute(int32_t id, const char *attrib_n
         return PLCTAG_ERR_BAD_PARAM;
     }
 
+    if(id == 0) {
+        const attr_def_t *def = attr_find_lib(attrib_name);
+
+        if(def && (def->type == ATTR_TYPE_BYTES || def->type == ATTR_TYPE_STRING) && def->get_bytes) {
+            return (int)def->get_bytes(NULL, buffer, (int32_t)buffer_length);
+        }
+
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute \"%s\" is not supported at the library level!", attrib_name);
+
+        return PLCTAG_ERR_UNSUPPORTED;
+    }
+
     tag = lookup_tag(id);
 
     if(!tag) {
@@ -2554,12 +2824,85 @@ LIB_EXPORT int plc_tag_get_byte_array_attribute(int32_t id, const char *attrib_n
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) {
-        if(tag->vtable && tag->vtable->get_byte_array_attrib) {
-            rc = tag->vtable->get_byte_array_attrib(tag, attrib_name, buffer, buffer_length);
+    critical_block(&tag->api_mutex) {
+        const attr_def_t *def = attr_find(tag, attrib_name);
+
+        if(def) {
+            if(def->type != ATTR_TYPE_BYTES && def->type != ATTR_TYPE_STRING) {
+                pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute \"%s\" does not hold a byte array value!", attrib_name);
+                rc = PLCTAG_ERR_UNSUPPORTED;
+            } else if(def->get_bytes) {
+                rc = (int)def->get_bytes(tag, buffer, (int32_t)buffer_length);
+            } else {
+                /* the name exists but is write only, or the protocol suppressed it. */
+                rc = PLCTAG_ERR_UNSUPPORTED;
+            }
         } else {
-            rc = PLCTAG_ERR_NOT_IMPLEMENTED;
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Unsupported attribute \"%s\"!", attrib_name);
+            rc = PLCTAG_ERR_UNSUPPORTED;
         }
+    }
+
+    pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
+    rc_dec(tag);
+
+    pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "Done.");
+
+    return rc;
+}
+
+
+LIB_EXPORT int plc_tag_get_attribute_size(int32_t id, const char *attrib_name) {
+    int rc = PLCTAG_STATUS_OK;
+    plc_tag_p tag = NULL;
+
+    pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "Starting.");
+
+    if(!attrib_name || str_length(attrib_name) == 0) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute name must not be null or zero-length!");
+        return PLCTAG_ERR_BAD_PARAM;
+    }
+
+    if(id == 0) {
+        const attr_def_t *def = attr_find_lib(attrib_name);
+
+        if(!def) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute \"%s\" is not supported at the library level!", attrib_name);
+            return PLCTAG_ERR_UNSUPPORTED;
+        }
+
+        if(def->type == ATTR_TYPE_INT) { return (int)sizeof(int32_t); }
+        if(def->type == ATTR_TYPE_INT64) { return (int)sizeof(int64_t); }
+
+        return (def->get_bytes_size ? (int)def->get_bytes_size(NULL) : PLCTAG_ERR_UNSUPPORTED);
+    }
+
+    tag = lookup_tag(id);
+
+    if(!tag) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag not found.");
+        return PLCTAG_ERR_NOT_FOUND;
+    }
+
+    critical_block(&tag->api_mutex) {
+        const attr_def_t *def = attr_find(tag, attrib_name);
+
+        if(!def) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute \"%s\" is not known to the library!", attrib_name);
+            rc = PLCTAG_ERR_UNSUPPORTED;
+        } else if(def->type == ATTR_TYPE_INT64) {
+            rc = (int)sizeof(int64_t);
+        } else if(def->type != ATTR_TYPE_INT) {
+            if(def->get_bytes_size) {
+                rc = (int)def->get_bytes_size(tag);
+            } else {
+                rc = PLCTAG_ERR_UNSUPPORTED;
+            }
+        } else {
+            rc = (int)sizeof(int32_t);
+        }
+
+        tag->status = (int8_t)(rc < 0 ? rc : PLCTAG_STATUS_OK);
     }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
@@ -2582,7 +2925,7 @@ LIB_EXPORT int plc_tag_get_size(int32_t id) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         result = tag->size;
         tag->status = PLCTAG_STATUS_OK;
     }
@@ -2607,14 +2950,7 @@ LIB_EXPORT int plc_tag_set_size(int32_t id, int new_size) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    if(new_size < 0) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Illegal new size %d bytes for tag is illegal.  Tag size must be positive.");
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        return PLCTAG_ERR_BAD_PARAM;
-    }
-
-    critical_block(tag->api_mutex) { rc = resize_tag_buffer_unsafe(tag, new_size); }
+    critical_block(&tag->api_mutex) { rc = tag_set_size_unsafe(tag, (int32_t)new_size); }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
     rc_dec(tag);
@@ -2704,7 +3040,7 @@ LIB_EXPORT int plc_tag_get_bit(int32_t id, int offset_bit) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) { res = plc_tag_get_bit_impl(tag, offset_bit); }
+    critical_block(&tag->api_mutex) { res = plc_tag_get_bit_impl(tag, offset_bit); }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
     rc_dec(tag);
@@ -2784,7 +3120,7 @@ LIB_EXPORT int plc_tag_set_bit(int32_t id, int offset_bit, int val) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) { res = plc_tag_set_bit_impl(tag, offset_bit, val); }
+    critical_block(&tag->api_mutex) { res = plc_tag_set_bit_impl(tag, offset_bit, val); }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
     rc_dec(tag);
@@ -2804,7 +3140,7 @@ LIB_EXPORT uint64_t plc_tag_get_uint64(int32_t id, int offset) {
         return res;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -2856,7 +3192,7 @@ LIB_EXPORT int plc_tag_set_uint64(int32_t id, int offset, uint64_t val) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -2912,7 +3248,7 @@ LIB_EXPORT int64_t plc_tag_get_int64(int32_t id, int offset) {
         return res;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -2922,7 +3258,7 @@ LIB_EXPORT int64_t plc_tag_get_int64(int32_t id, int offset) {
         }
 
         if(!tag->is_bit) {
-            critical_block(tag->api_mutex) {
+            critical_block(&tag->api_mutex) {
                 if(tag_range_is_valid(tag, offset, (int)sizeof(int64_t))) {
                     res = (int64_t)(((uint64_t)(tag->data[offset + tag->byte_order->int64_order[0]]) << 0)
                                     + ((uint64_t)(tag->data[offset + tag->byte_order->int64_order[1]]) << 8)
@@ -2966,7 +3302,7 @@ LIB_EXPORT int plc_tag_set_int64(int32_t id, int offset, int64_t ival) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3020,7 +3356,7 @@ LIB_EXPORT uint32_t plc_tag_get_uint32(int32_t id, int offset) {
         return res;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3066,7 +3402,7 @@ LIB_EXPORT int plc_tag_set_uint32(int32_t id, int offset, uint32_t val) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3117,7 +3453,7 @@ LIB_EXPORT int32_t plc_tag_get_int32(int32_t id, int offset) {
         return res;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3164,7 +3500,7 @@ LIB_EXPORT int plc_tag_set_int32(int32_t id, int offset, int32_t ival) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3215,7 +3551,7 @@ LIB_EXPORT uint16_t plc_tag_get_uint16(int32_t id, int offset) {
         return res;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3261,7 +3597,7 @@ LIB_EXPORT int plc_tag_set_uint16(int32_t id, int offset, uint16_t val) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3311,7 +3647,7 @@ LIB_EXPORT int16_t plc_tag_get_int16(int32_t id, int offset) {
         return res;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3357,7 +3693,7 @@ LIB_EXPORT int plc_tag_set_int16(int32_t id, int offset, int16_t ival) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3407,7 +3743,7 @@ LIB_EXPORT uint8_t plc_tag_get_uint8(int32_t id, int offset) {
         return res;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3451,7 +3787,7 @@ LIB_EXPORT int plc_tag_set_uint8(int32_t id, int offset, uint8_t val) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3500,7 +3836,7 @@ LIB_EXPORT int8_t plc_tag_get_int8(int32_t id, int offset) {
         return res;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3545,7 +3881,7 @@ LIB_EXPORT int plc_tag_set_int8(int32_t id, int offset, int8_t ival) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3593,7 +3929,7 @@ LIB_EXPORT double plc_tag_get_float64(int32_t id, int offset) {
         return res;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3649,7 +3985,7 @@ LIB_EXPORT int plc_tag_set_float64(int32_t id, int offset, double fval) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3708,7 +4044,7 @@ LIB_EXPORT float plc_tag_get_float32(int32_t id, int offset) {
         return res;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3760,7 +4096,7 @@ LIB_EXPORT int plc_tag_set_float32(int32_t id, int offset, float fval) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3804,6 +4140,54 @@ LIB_EXPORT int plc_tag_set_float32(int32_t id, int offset, float fval) {
 }
 
 
+/*
+ * Can the tag's buffer hold strings right now?  Caller holds api_mutex.  Sets tag->status on
+ * failure.
+ */
+int32_t check_string_access_unsafe(plc_tag_p tag) {
+    int32_t rc = PLCTAG_STATUS_OK;
+
+    if(!tag->byte_order || !tag->byte_order->str_is_defined) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Tag has no definitions for strings!");
+        rc = PLCTAG_ERR_UNSUPPORTED;
+    } else if(!tag->data) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Tag has no data!");
+        rc = PLCTAG_ERR_NO_DATA;
+    } else if(tag->is_bit) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Strings are not supported on a bit tag!");
+        rc = PLCTAG_ERR_UNSUPPORTED;
+    }
+
+    if(rc != PLCTAG_STATUS_OK) { tag->status = (int8_t)rc; }
+
+    return rc;
+}
+
+
+/*
+ * Can count raw bytes at offset be read or written right now?  Caller holds api_mutex.  Sets
+ * tag->status on failure.
+ */
+int32_t check_raw_bytes_access_unsafe(plc_tag_p tag, int offset, int count) {
+    int32_t rc = PLCTAG_STATUS_OK;
+
+    if(!tag->data) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Tag has no data!");
+        rc = PLCTAG_ERR_NO_DATA;
+    } else if(tag->is_bit) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Raw bytes are not supported on a bit tag!");
+        rc = PLCTAG_ERR_UNSUPPORTED;
+    } else if(!tag_range_is_valid(tag, offset, count)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Data offset out of bounds!");
+        rc = PLCTAG_ERR_OUT_OF_BOUNDS;
+    }
+
+    if(rc != PLCTAG_STATUS_OK) { tag->status = (int8_t)rc; }
+
+    return rc;
+}
+
+
 LIB_EXPORT int plc_tag_get_string(int32_t tag_id, int string_start_offset, char *buffer, int buffer_length) {
     int rc = PLCTAG_STATUS_OK;
     plc_tag_p tag = lookup_tag(tag_id);
@@ -3816,44 +4200,19 @@ LIB_EXPORT int plc_tag_get_string(int32_t tag_id, int string_start_offset, char 
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    /* are strings defined for this tag? */
-    if(!tag->byte_order || !tag->byte_order->str_is_defined) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "Tag has no definitions for strings!");
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        return PLCTAG_ERR_UNSUPPORTED;
-    }
+    critical_block(&tag->api_mutex) {
+        if((rc = check_string_access_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
 
-    /* is there data? */
-    if(!tag->data) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "Tag has no data!");
-        tag->status = PLCTAG_ERR_NO_DATA;
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        return PLCTAG_ERR_NO_DATA;
-    }
+        if(!buffer || buffer_length < 0) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "Buffer is null or has a negative length!");
+            rc = PLCTAG_ERR_BAD_PARAM;
+            tag->status = (int8_t)rc;
+            break;
+        }
 
-    if(tag->is_bit) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "Getting a string value from a bit tag is not supported!");
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        return PLCTAG_ERR_UNSUPPORTED;
-    }
+        /* set all buffer bytes to zero. */
+        mem_set(buffer, 0, buffer_length);
 
-    if(!buffer || buffer_length < 0) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "Buffer is null or has a negative length!");
-        tag->status = PLCTAG_ERR_BAD_PARAM;
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        return PLCTAG_ERR_BAD_PARAM;
-    }
-
-    /* set all buffer bytes to zero. */
-    mem_set(buffer, 0, buffer_length);
-
-    critical_block(tag->api_mutex) {
         int string_length = get_string_length_unsafe(tag, string_start_offset);
 
         /* a bad start offset shows up as a negative length here.  Do not treat it as a count. */
@@ -3923,50 +4282,31 @@ LIB_EXPORT int plc_tag_set_string(int32_t tag_id, int string_start_offset, const
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    /* are strings defined for this tag? */
-    if(!tag->byte_order || !tag->byte_order->str_is_defined) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "Tag has no definitions for strings!");
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        return PLCTAG_ERR_UNSUPPORTED;
-    }
-
-    if(!string_val) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "New string value pointer is null!");
-        tag->status = PLCTAG_ERR_NULL_PTR;
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        return PLCTAG_ERR_NULL_PTR;
-    }
-
-    /* note that passing a zero-length string is valid. */
-
-    if(tag->is_bit) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "Setting a string value on a bit tag is not supported!");
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        return PLCTAG_ERR_UNSUPPORTED;
-    }
-
-    string_length = (unsigned int)str_length(string_val);
-
-    /* will the string fit in the space on the PLC?  If we have a max capacity we check. */
-    if(tag->byte_order->str_max_capacity && string_length > tag->byte_order->str_max_capacity) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "String is longer, %u bytes, than the maximum capacity, %u!", string_length,
-               tag->byte_order->str_max_capacity);
-        rc = PLCTAG_ERR_TOO_LARGE;
-        tag->status = (int8_t)rc;
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        return rc;
-    }
-
     /* we may be changing things, so take the mutex */
-    critical_block(tag->api_mutex) {
+    critical_block(&tag->api_mutex) {
         int old_string_size_in_buffer = 0;
         int new_string_size_in_buffer = 0;
+
+        if((rc = check_string_access_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+
+        /* note that passing a zero-length string is valid. */
+        if(!string_val) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "New string value pointer is null!");
+            rc = PLCTAG_ERR_NULL_PTR;
+            tag->status = (int8_t)rc;
+            break;
+        }
+
+        string_length = (unsigned int)str_length(string_val);
+
+        /* will the string fit in the space on the PLC?  If we have a max capacity we check. */
+        if(tag->byte_order->str_max_capacity && string_length > tag->byte_order->str_max_capacity) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "String is longer, %u bytes, than the maximum capacity, %u!",
+                   string_length, tag->byte_order->str_max_capacity);
+            rc = PLCTAG_ERR_TOO_LARGE;
+            tag->status = (int8_t)rc;
+            break;
+        }
 
         old_string_size_in_buffer = get_string_total_length_unsafe(tag, string_start_offset);
         if(old_string_size_in_buffer < 0) {
@@ -3989,6 +4329,13 @@ LIB_EXPORT int plc_tag_set_string(int32_t tag_id, int string_start_offset, const
         if(!tag->allow_field_resize && (new_string_size_in_buffer != old_string_size_in_buffer)) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "This tag does not allow resizing of fields.");
             rc = PLCTAG_ERR_NOT_ALLOWED;
+            break;
+        }
+
+        /* the I/O thread uses the buffer while an op is in flight. */
+        if(new_string_size_in_buffer != old_string_size_in_buffer && (tag->read_in_flight || tag->write_in_flight)) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "Cannot resize the string while an operation is in flight!");
+            rc = PLCTAG_ERR_BUSY;
             break;
         }
 
@@ -4156,34 +4503,10 @@ LIB_EXPORT int plc_tag_get_string_capacity(int32_t id, int string_start_offset) 
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    /* are strings defined for this tag? */
-    if(!tag->byte_order || !tag->byte_order->str_is_defined) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no definitions for strings!");
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-        return PLCTAG_ERR_UNSUPPORTED;
-    }
+    critical_block(&tag->api_mutex) {
+        if((string_capacity = check_string_access_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
 
-    /* is there data? */
-    if(!tag->data) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
-        tag->status = PLCTAG_ERR_NO_DATA;
-        return PLCTAG_ERR_NO_DATA;
-    }
-
-    if(tag->is_bit) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Getting string capacity from a bit tag is not supported!");
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-        return PLCTAG_ERR_UNSUPPORTED;
-    }
-
-    /* FIXME - there is no capacity that is valid if it str_max_capacity is not set.  Should return 0 or an error. */
-    critical_block(tag->api_mutex) {
+        /* FIXME - there is no capacity that is valid if it str_max_capacity is not set.  Should return 0 or an error. */
         string_capacity = (tag->byte_order->str_max_capacity ? (int)(tag->byte_order->str_max_capacity) :
                                                                get_string_length_unsafe(tag, string_start_offset));
     }
@@ -4208,33 +4531,11 @@ LIB_EXPORT int plc_tag_get_string_length(int32_t id, int string_start_offset) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    /* are strings defined for this tag? */
-    if(!tag->byte_order || !tag->byte_order->str_is_defined) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no definitions for strings!");
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-        return PLCTAG_ERR_UNSUPPORTED;
-    }
+    critical_block(&tag->api_mutex) {
+        if((string_length = check_string_access_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
 
-    /* is there data? */
-    if(!tag->data) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
-        tag->status = PLCTAG_ERR_NO_DATA;
-        return PLCTAG_ERR_NO_DATA;
+        string_length = get_string_length_unsafe(tag, string_start_offset);
     }
-
-    if(tag->is_bit) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Getting string length from a bit tag is not supported!");
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-        return PLCTAG_ERR_UNSUPPORTED;
-    }
-
-    critical_block(tag->api_mutex) { string_length = get_string_length_unsafe(tag, string_start_offset); }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
     rc_dec(tag);
@@ -4256,34 +4557,12 @@ LIB_EXPORT int plc_tag_get_string_total_length(int32_t id, int string_start_offs
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    /* are strings defined for this tag? */
-    if(!tag->byte_order || !tag->byte_order->str_is_defined) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no definitions for strings!");
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-        return PLCTAG_ERR_UNSUPPORTED;
-    }
+    critical_block(&tag->api_mutex) {
+        if((total_length = check_string_access_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
 
-    /* is there data? */
-    if(!tag->data) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
-        tag->status = PLCTAG_ERR_NO_DATA;
-        return PLCTAG_ERR_NO_DATA;
+        /* FIXME - what about byte swapping?  If the string length is not even, what happens? */
+        total_length = get_string_total_length_unsafe(tag, string_start_offset);
     }
-
-    if(tag->is_bit) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Getting a string total length from a bit tag is not supported!");
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-        return PLCTAG_ERR_UNSUPPORTED;
-    }
-
-    /* FIXME - what about byte swapping?  If the string length is not even, what happens? */
-    critical_block(tag->api_mutex) { total_length = get_string_total_length_unsafe(tag, string_start_offset); }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
     rc_dec(tag);
@@ -4296,57 +4575,34 @@ LIB_EXPORT int plc_tag_get_string_total_length(int32_t id, int string_start_offs
 
 LIB_EXPORT int plc_tag_set_raw_bytes(int32_t id, int offset, uint8_t *buffer, int buffer_size) {
     int rc = PLCTAG_STATUS_OK;
-    plc_tag_p tag = lookup_tag(id);
+    plc_tag_p tag = NULL;
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "Starting.");
 
-    if(!tag) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag not found.");
-        return PLCTAG_ERR_NOT_FOUND;
-    }
-
-    /* is there data? */
-    if(!tag->data) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
-        tag->status = PLCTAG_ERR_NO_DATA;
-        return PLCTAG_ERR_NO_DATA;
-    }
-
     if(!buffer) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Buffer is null!");
         return PLCTAG_ERR_NULL_PTR;
     }
 
     if(buffer_size <= 0) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "The buffer must have some capacity for data.");
         return PLCTAG_ERR_BAD_PARAM;
     }
 
-    if(!tag->is_bit) {
-        critical_block(tag->api_mutex) {
-            if(tag_range_is_valid(tag, offset, buffer_size)) {
-                if(tag->auto_sync_write_ms > 0) { tag_set_dirty(tag); }
+    tag = lookup_tag(id);
+    if(!tag) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag not found.");
+        return PLCTAG_ERR_NOT_FOUND;
+    }
 
-                int i;
-                for(i = 0; i < buffer_size; i++) { tag->data[offset + i] = buffer[i]; }
+    critical_block(&tag->api_mutex) {
+        if((rc = check_raw_bytes_access_unsafe(tag, offset, buffer_size)) == PLCTAG_STATUS_OK) {
+            if(tag->auto_sync_write_ms > 0) { tag_set_dirty(tag); }
 
-                tag->status = PLCTAG_STATUS_OK;
-            } else {
-                pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Data offset out of bounds!");
-                tag->status = PLCTAG_ERR_OUT_OF_BOUNDS;
-                rc = PLCTAG_ERR_OUT_OF_BOUNDS;
-            }
+            for(int i = 0; i < buffer_size; i++) { tag->data[offset + i] = buffer[i]; }
+
+            tag->status = PLCTAG_STATUS_OK;
         }
-    } else {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Trying to write a list of values on a Tag bit.");
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-        rc = PLCTAG_ERR_UNSUPPORTED;
     }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
@@ -4358,55 +4614,32 @@ LIB_EXPORT int plc_tag_set_raw_bytes(int32_t id, int offset, uint8_t *buffer, in
 
 LIB_EXPORT int plc_tag_get_raw_bytes(int32_t id, int offset, uint8_t *buffer, int buffer_size) {
     int rc = PLCTAG_STATUS_OK;
-    plc_tag_p tag = lookup_tag(id);
+    plc_tag_p tag = NULL;
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "Starting.");
 
-    if(!tag) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag not found.");
-        return PLCTAG_ERR_NOT_FOUND;
-    }
-
-    /* is there data? */
-    if(!tag->data) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
-        tag->status = PLCTAG_ERR_NO_DATA;
-        return PLCTAG_ERR_NO_DATA;
-    }
-
     if(!buffer) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Buffer is null!");
         return PLCTAG_ERR_NULL_PTR;
     }
 
     if(buffer_size <= 0) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "The buffer must have some capacity for data.");
         return PLCTAG_ERR_BAD_PARAM;
     }
 
-    if(!tag->is_bit) {
-        critical_block(tag->api_mutex) {
-            if(tag_range_is_valid(tag, offset, buffer_size)) {
-                int i;
-                for(i = 0; i < buffer_size; i++) { buffer[i] = tag->data[offset + i]; }
+    tag = lookup_tag(id);
+    if(!tag) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag not found.");
+        return PLCTAG_ERR_NOT_FOUND;
+    }
 
-                tag->status = PLCTAG_STATUS_OK;
-            } else {
-                pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Data offset out of bounds!");
-                tag->status = PLCTAG_ERR_OUT_OF_BOUNDS;
-                rc = PLCTAG_ERR_OUT_OF_BOUNDS;
-            }
+    critical_block(&tag->api_mutex) {
+        if((rc = check_raw_bytes_access_unsafe(tag, offset, buffer_size)) == PLCTAG_STATUS_OK) {
+            for(int i = 0; i < buffer_size; i++) { buffer[i] = tag->data[offset + i]; }
+
+            tag->status = PLCTAG_STATUS_OK;
         }
-    } else {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Trying to read a list of values from a Tag bit.");
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-        rc = PLCTAG_ERR_UNSUPPORTED;
     }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
@@ -4419,6 +4652,32 @@ LIB_EXPORT int plc_tag_get_raw_bytes(int32_t id, int offset, uint8_t *buffer, in
 /*****************************************************************************************************
  *****************************  Support routines for extra indirection *******************************
  ****************************************************************************************************/
+
+/*
+ * plc_tag_create_from_tag(): the new tag takes the source's data encoding (byte orders, string layout, write padding).
+ * Only a source with overrides of its own has anything to pass on; otherwise the new tag keeps the default its
+ * constructor chose for the same PLC.  The source's encoding is fixed at its create, so reading it here is safe.
+ */
+static int inherit_byte_order(plc_tag_p tag, plc_tag_p src_tag) {
+    if(!tag->byte_order || !src_tag->byte_order || !src_tag->byte_order->is_allocated) { return PLCTAG_STATUS_OK; }
+
+    if(!tag->byte_order->is_allocated) {
+        tag_byte_order_t *new_byte_order = mem_alloc((int)(unsigned int)sizeof(*(tag->byte_order)));
+
+        if(!new_byte_order) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Unable to allocate byte order struct for tag!");
+            return PLCTAG_ERR_NO_MEM;
+        }
+
+        tag->byte_order = new_byte_order;
+    }
+
+    *(tag->byte_order) = *(src_tag->byte_order);
+    tag->byte_order->is_allocated = 1;
+
+    return PLCTAG_STATUS_OK;
+}
+
 
 int set_tag_byte_order(plc_tag_p tag, attr attribs)
 
@@ -4456,28 +4715,31 @@ int set_tag_byte_order(plc_tag_p tag, attr attribs)
 
     if(attr_get_str(attribs, "str_pad_bytes", NULL) != NULL) { use_default = 0; }
 
-    if(attr_get_str(attribs, "str_pad_to_multiple_bytes_EXPERIMENTAL", NULL) != NULL) { use_default = 0; }
+    if(attr_get_str(attribs, "write_pad_alignment_bytes", NULL) != NULL) { use_default = 0; }
 
     /* if we need to override something, build a new byte order structure. */
     if(!use_default) {
         const char *byte_order_str = NULL;
         int str_param = 0;
         int rc = PLCTAG_STATUS_OK;
-        tag_byte_order_t *new_byte_order = mem_alloc((int)(unsigned int)sizeof(*(tag->byte_order)));
 
-        if(!new_byte_order) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Unable to allocate byte order struct for tag!");
-            return PLCTAG_ERR_NO_MEM;
+        /* a byte order the tag already owns is overridden in place; replacing it would leak it. */
+        if(!tag->byte_order->is_allocated) {
+            tag_byte_order_t *new_byte_order = mem_alloc((int)(unsigned int)sizeof(*(tag->byte_order)));
+
+            if(!new_byte_order) {
+                pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Unable to allocate byte order struct for tag!");
+                return PLCTAG_ERR_NO_MEM;
+            }
+
+            /* copy the defaults. */
+            *new_byte_order = *(tag->byte_order);
+
+            /* mark it as allocated so that we free it later. */
+            new_byte_order->is_allocated = 1;
+
+            tag->byte_order = new_byte_order;
         }
-
-        /* copy the defaults. */
-        *new_byte_order = *(tag->byte_order);
-
-        /* replace the old byte order. */
-        tag->byte_order = new_byte_order;
-
-        /* mark it as allocated so that we free it later. */
-        tag->byte_order->is_allocated = 1;
 
         /* 16-bit ints. */
         byte_order_str = attr_get_str(attribs, "int16_byte_order", NULL);
@@ -4698,8 +4960,9 @@ int set_tag_byte_order(plc_tag_p tag, attr attribs)
 
         /* Should we pad the string to a multiple of 1 (no padding), 2, or 4 bytes. Adding padding causes issues when writing
            OmronNJ strings, 2 byte padding is required for certain AB PLCs*/
-        if(attr_get_str(attribs, "str_pad_to_multiple_bytes_EXPERIMENTAL", NULL)) {
-            str_param = attr_get_int(attribs, "str_pad_to_multiple_bytes_EXPERIMENTAL", 0);
+        const char *pad_attr = "write_pad_alignment_bytes";
+        if(attr_get_str(attribs, pad_attr, NULL)) {
+            str_param = attr_get_int(attribs, pad_attr, 0);
             if(str_param == 0 || str_param == 1 || str_param == 2 || str_param == 4) {
                 if(str_param == 0) {
                     str_param = 1;
@@ -4707,7 +4970,7 @@ int set_tag_byte_order(plc_tag_p tag, attr attribs)
                 tag->byte_order->str_pad_to_multiple_bytes = (unsigned int)str_param;
             } else {
                 pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id,
-                       "Tag string attribute str_pad_to_multiple_bytes must be missing, 1, 2 or 4!");
+                       "Tag string attribute %s must be missing, 1, 2 or 4!", pad_attr);
                 return PLCTAG_ERR_BAD_PARAM;
             }
         }
@@ -4821,11 +5084,11 @@ plc_tag_p lookup_tag(int32_t tag_id) {
         return NULL;
     }
 
-    critical_block(inst->tag_lookup_mutex) {
+    critical_block(&inst->tag_lookup_mutex) {
         tag = hashtable_get(inst->tags, (int64_t)tag_id);
 
         if(tag && tag->tag_id == tag_id) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, tag_id, "Found tag %p with id %d.", tag, tag->tag_id);
+            pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, tag_id, "Found tag %p with id %d.", (void *)tag, tag->tag_id);
             pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "rc_inc: Acquiring reference to tag %" PRId32 ".", tag->tag_id);
             tag = rc_inc(tag);
         } else {
@@ -4848,32 +5111,65 @@ int tag_id_inc(int id) {
         id = (TAG_ID_MASK / 2);
     }
 
-    id = (id + 1) & TAG_ID_MASK;
-
-    if(id == 0) { id = 1; /* skip zero intentionally! Can't return an ID of zero because it looks like a NULL pointer */ }
+    /* wrap to 1 before id + 1 overflows, and skip zero: an ID of zero looks like a NULL pointer. */
+    id = (id >= TAG_ID_MASK) ? 1 : id + 1;
 
     return id;
 }
 
 
-int add_tag_lookup(plc_tag_p tag) {
+/*
+ * Publish the tag.  With reuse_str, also enter it in the reuse table.  If another create already
+ * entered the same string, publish nothing: *existing gets a reference to that tag and its id is
+ * returned.
+ */
+int add_tag_lookup(plc_tag_p tag, const char *reuse_str, plc_tag_p *existing) {
     int rc = PLCTAG_ERR_NOT_FOUND;
     int new_id = 0;
 
+    *existing = NULL;
+
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, 0, "Starting.");
 
-    critical_block(tag->instance->tag_lookup_mutex) {
+    critical_block(&tag->instance->tag_lookup_mutex) {
         int attempts = 0;
+        int32_t max_attempts = 0;
+
+        if(tag->instance->closing) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "The library is shutting down, the tag cannot be published.");
+            rc = PLCTAG_ERR_NOT_ALLOWED;
+            break;
+        }
+
+        if(reuse_str) {
+            *existing = find_reusable_unsafe(tag->instance, reuse_str);
+
+            if(*existing) {
+                pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, (*existing)->tag_id, "Lost the create race, using the existing tag.");
+                rc = PLCTAG_STATUS_OK;
+                new_id = (*existing)->tag_id;
+                break;
+            }
+
+            /* ponytail: two strings with one 64-bit hash; the second is not shared.  Never seen yet. */
+            if(hashtable_get(tag->instance->reuse, reuse_hash(reuse_str))) { reuse_str = NULL; }
+        }
 
         /* only get this when we hold the mutex. */
         new_id = next_tag_id;
+
+        /*
+         * After the counter wraps it lands on IDs long-lived tags still hold.  Live tags never
+         * outnumber the table, so this many IDs in a row always include a free one (#681).
+         */
+        max_attempts = hashtable_capacity(tag->instance->tags) + 1;
 
         do {
             new_id = tag_id_inc(new_id);
 
             if(new_id <= 0) {
                 pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "ID %d is illegal!", new_id);
-                attempts = MAX_TAG_MAP_ATTEMPTS;
+                attempts = max_attempts;
                 break;
             }
 
@@ -4885,9 +5181,9 @@ int add_tag_lookup(plc_tag_p tag) {
             }
 
             attempts++;
-        } while(attempts < MAX_TAG_MAP_ATTEMPTS);
+        } while(attempts < max_attempts);
 
-        if(attempts < MAX_TAG_MAP_ATTEMPTS) {
+        if(attempts < max_attempts) {
             /* Set tag->tag_id before the tag is published into the hashtable (in
              * the same tag_lookup_mutex critical section as the hashtable_put()
              * below), not after: any thread that can observe this tag at all had
@@ -4900,6 +5196,14 @@ int add_tag_lookup(plc_tag_p tag) {
              * this lock. */
             tag->tag_id = new_id;
             rc = hashtable_put(tag->instance->tags, (int64_t)new_id, tag);
+
+            /* a tag that cannot be entered is still a working tag, only not shared. */
+            if(rc == PLCTAG_STATUS_OK && reuse_str && (tag->reuse_key = str_dup(reuse_str))) {
+                if(hashtable_put(tag->instance->reuse, reuse_hash(reuse_str), tag) != PLCTAG_STATUS_OK) {
+                    mem_free(tag->reuse_key);
+                    tag->reuse_key = NULL;
+                }
+            }
         } else {
             rc = PLCTAG_ERR_NO_RESOURCES;
         }
@@ -5156,6 +5460,20 @@ int get_new_string_total_length_unsafe(plc_tag_p tag, const char *string_val) {
 }
 
 
+extern int32_t tag_set_size_unsafe(plc_tag_p tag, int32_t new_size) {
+    if(new_size < 0) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Illegal new size %" PRId32 " bytes.  Tag size must be positive.",
+               new_size);
+        return PLCTAG_ERR_BAD_PARAM;
+    }
+
+    /* the I/O thread uses the buffer while an op is in flight. */
+    if(tag->read_in_flight || tag->write_in_flight) { return PLCTAG_ERR_BUSY; }
+
+    return (int32_t)resize_tag_buffer_unsafe(tag, (int)new_size);
+}
+
+
 int resize_tag_buffer_unsafe(plc_tag_p tag, int new_size) {
     int rc = PLCTAG_STATUS_OK;
 
@@ -5163,6 +5481,12 @@ int resize_tag_buffer_unsafe(plc_tag_p tag, int new_size) {
 
     do {
         uint8_t *new_data = NULL;
+
+        if(tag->data_is_fixed) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "This tag's data buffer cannot be resized!");
+            rc = PLCTAG_ERR_UNSUPPORTED;
+            break;
+        }
 
         pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, tag->tag_id, "Changing the tag buffer size from %d to %d.", tag->size, new_size);
 
@@ -5263,5 +5587,157 @@ int resize_tag_buffer_at_offset_unsafe(plc_tag_p tag, int old_split_index, int n
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Done with status %s.", plc_tag_decode_error(rc));
 
+    return rc;
+}
+
+
+/* The hashtable treats key 0 as an empty slot. */
+int64_t reuse_hash(const char *reuse_str) {
+    int64_t key = (int64_t)hash64((const uint8_t *)reuse_str, (size_t)(unsigned int)str_length(reuse_str));
+
+    return (key ? key : 1);
+}
+
+
+/* A new reference to the reusable tag created with exactly this string, or NULL.  Holds tag_lookup_mutex. */
+plc_tag_p find_reusable_unsafe(lib_instance_p inst, const char *reuse_str) {
+    plc_tag_p tag = hashtable_get(inst->reuse, reuse_hash(reuse_str));
+
+    return ((tag && str_cmp(tag->reuse_key, reuse_str) == 0) ? rc_inc(tag) : NULL);
+}
+
+
+/* Stop handing the tag out to creates.  Its holders keep it.  Holds tag_lookup_mutex. */
+void forget_reusable_unsafe(lib_instance_p inst, plc_tag_p tag) {
+    if(!tag->reuse_key) { return; }
+
+    hashtable_remove(inst->reuse, reuse_hash(tag->reuse_key));
+    mem_free(tag->reuse_key);
+    tag->reuse_key = NULL;
+}
+
+
+/* Unpublish a tag, from the reuse table too.  Holds tag_lookup_mutex. */
+plc_tag_p remove_tag_unsafe(lib_instance_p inst, int64_t tag_id) {
+    plc_tag_p tag = hashtable_remove(inst->tags, tag_id);
+
+    if(tag) { forget_reusable_unsafe(inst, tag); }
+
+    return tag;
+}
+
+
+/* A synchronous create failed: stop the tag, unpublish it and drop the create's reference. */
+int32_t create_failed(plc_tag_p tag, int32_t rc) {
+    plc_tag_p removed = NULL;
+
+    critical_block(&tag->api_mutex) {
+        /* a create waiting in reuse_existing() reads this. */
+        tag->create_done = true;
+        tag->create_result = (int8_t)rc;
+
+        /* the vtable abort() expects the caller to hold api_mutex, and takes plc->mutex itself. */
+        if(tag->vtable && tag->vtable->abort) { tag->vtable->abort(tag); }
+    }
+
+    critical_block(&tag->instance->tag_lookup_mutex) { removed = remove_tag_unsafe(tag->instance, (int64_t)tag->tag_id); }
+
+    /*
+     * Shutdown already took the tag out, dropped the table's reference and raises DESTROYED for
+     * this id, so hand the id back: every event the caller sees is for an id it holds.
+     */
+    if(!removed) {
+        int32_t id = tag->tag_id;
+
+        rc_dec(tag);
+        return id;
+    }
+
+    critical_block(&tag->api_mutex) {
+        /*
+         * The app frees userdata once create returns an error.  A thread that still holds the tag
+         * can tickle it and dispatch its events later; dispatch runs callbacks under this mutex
+         * and skips them once the callback is gone, so none can run after this (#684).
+         */
+        tag->callback = NULL;
+        tag->userdata = NULL;
+    }
+
+    /* the table's reference, then the creator's. */
+    rc_dec(tag);
+    rc_dec(tag);
+    return rc;
+}
+
+
+/*
+ * Return the handle of a reusable tag to a create that found it, and drop the find's reference.
+ * A create still running is waited for, as a new one would be.  A failed create stays failed, so
+ * it leaves the reuse table and the next create makes a new tag.  A callback is registered as
+ * plc_tag_register_callback_ex() does: PLCTAG_ERR_DUPLICATE if the tag already has one.
+ *
+ * ponytail: the first status that is not PENDING stands in for the end of the create.  A read
+ * that fails after an async create nobody checked is taken as a failed create; record the result
+ * in each protocol if that matters.
+ */
+int32_t reuse_existing(plc_tag_p tag, int timeout,
+                       void (*tag_callback_func)(int32_t tag_id, int event, int status, void *userdata), void *userdata) {
+    int32_t rc = PLCTAG_STATUS_PENDING;
+    int64_t end_time = time_ms() + timeout;
+
+    do {
+        critical_block(&tag->api_mutex) {
+            if(!tag->create_done && tag->vtable && tag->vtable->status) {
+                int32_t status = tag->vtable->status(tag);
+
+                if(status != PLCTAG_STATUS_PENDING) {
+                    tag->create_done = true;
+                    tag->create_result = (int8_t)status;
+                }
+            }
+
+            rc = (tag->create_done ? tag->create_result : PLCTAG_STATUS_PENDING);
+        }
+
+        if(rc != PLCTAG_STATUS_PENDING || timeout == 0) { break; }
+
+        if(time_ms() >= end_time) {
+            rc = PLCTAG_ERR_TIMEOUT;
+            break;
+        }
+
+        plc_tag_tickler_wake();
+        sleep_ms(REUSE_WAIT_POLL_MS);
+    } while(true);
+
+    /* an async create returns its handle while it is still pending. */
+    if(rc == PLCTAG_STATUS_PENDING || rc == PLCTAG_STATUS_OK) {
+        rc = tag->tag_id;
+
+        if(tag_callback_func) {
+            critical_block(&tag->api_mutex) {
+                if(tag->callback) {
+                    rc = PLCTAG_ERR_DUPLICATE;
+                } else {
+                    tag->callback = tag_callback_func;
+                    tag->userdata = userdata;
+                }
+            }
+        }
+
+        if(rc == PLCTAG_ERR_DUPLICATE) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Reused tag already has a callback!");
+        } else {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, rc, "Reusing tag %" PRId32 ".", rc);
+        }
+    } else {
+        if(rc != PLCTAG_ERR_TIMEOUT) {
+            critical_block(&tag->instance->tag_lookup_mutex) { forget_reusable_unsafe(tag->instance, tag); }
+        }
+
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Reused tag failed with %s.", plc_tag_decode_error(rc));
+    }
+
+    rc_dec(tag);
     return rc;
 }

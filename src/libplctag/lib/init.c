@@ -36,7 +36,6 @@
 #include <libplctag/lib/tag.h>
 #include <libplctag/protocols/ab/ab.h>
 #include <libplctag/protocols/mb/modbus.h>
-#include <libplctag/protocols/omron/omron.h>
 #include <libplctag/protocols/system/system.h>
 #include <utils/rc.h>
 #include <platform.h>
@@ -44,6 +43,7 @@
 #include <utils/attr.h>
 #include <utils/debug.h>
 #include <utils/atomic_utils.h>
+#include <utils/time_utils.h>
 
 
 /*
@@ -58,11 +58,17 @@ struct {
     const char *model;
     const tag_create_function tag_constructor;
 } tag_type_map[] = {
-    /* System tags */
+    /* System tags - DEPRECATED */
     {.protocol = NULL, .make = "system", .family = "library", .model = NULL, .tag_constructor = system_tag_create},
+
+    /* System tags */
+    {.protocol = "system", .make = NULL, .family = NULL, .model = NULL, .tag_constructor = system_tag_create},
+
     /* Allen-Bradley PLCs */
     {.protocol = "ab-eip", .make = NULL, .family = NULL, .model = NULL, .tag_constructor = ab_tag_create},
     {.protocol = "ab_eip", .make = NULL, .family = NULL, .model = NULL, .tag_constructor = ab_tag_create},
+
+    /* Modbus TCP */
     {.protocol = "modbus-tcp", .make = NULL, .family = NULL, .model = NULL, .tag_constructor = mb_tag_create},
     {.protocol = "modbus_tcp", .make = NULL, .family = NULL, .model = NULL, .tag_constructor = mb_tag_create}};
 
@@ -160,24 +166,23 @@ void destroy_modules(void) {
         return;
     }
 
-    pdebug(DEBUG_MODULE_INIT, DEBUG_INFO, 0, "Tearing down AB module.");
-    ab_teardown();
-
+    /*
+     * Every other module first, the refcount module dead last.  Its cleanup thread runs until the
+     * queue is empty, so nothing else may still be able to drop a reference by then: the Modbus
+     * handlers are joined here.  An AB session handler only drops request references, whose
+     * destructor is safe on any thread; a session's destructor joins its handler.  The AB and
+     * Modbus list locks live for the process, so a destructor that runs later, from a reference
+     * held across shutdown, still finds them.  Tags hold the instance, so dropping its last
+     * reference here frees it only after them.
+     */
     pdebug(DEBUG_MODULE_INIT, DEBUG_INFO, 0, "Tearing down Modbus module.");
     mb_teardown();
 
-    pdebug(DEBUG_MODULE_INIT, DEBUG_INFO, 0, "Tearing down Omron module.");
-    omron_teardown();
-
-    /* Drain deferred destructors (refcount cleanup) BEFORE tearing down the library
-     * module: those destructors run tag teardown that touches the tag table, lookup
-     * mutex and tickler condvar which lib_teardown() destroys, so the refcount cleanup
-     * thread must be stopped and its queue drained while those are still alive. */
-    pdebug(DEBUG_MODULE_INIT, DEBUG_INFO, 0, "Tearing down refcount infrastructure.");
-    refcount_teardown();
-
     pdebug(DEBUG_MODULE_INIT, DEBUG_INFO, 0, "Tearing down library module.");
     lib_teardown();
+
+    pdebug(DEBUG_MODULE_INIT, DEBUG_INFO, 0, "Running deferred destructors.");
+    refcount_teardown();
 
     pdebug(DEBUG_MODULE_INIT, DEBUG_INFO, 0, "Unregistering logger.");
     plc_tag_unregister_logger();
@@ -286,15 +291,6 @@ int initialize_modules(void) {
     rc = mb_init();
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_INIT, DEBUG_ERROR, 0, "Unable to initialize Modbus module!");
-        lib_instance_discard_pending();
-        atomic_set_int32(&library_state, LIB_STATE_UNINITIALIZED);
-        return rc;
-    }
-
-    pdebug(DEBUG_MODULE_INIT, DEBUG_INFO, 0, "Initializing Omron module.");
-    rc = omron_init();
-    if(rc != PLCTAG_STATUS_OK) {
-        pdebug(DEBUG_MODULE_INIT, DEBUG_ERROR, 0, "Unable to initialize Omron module!");
         lib_instance_discard_pending();
         atomic_set_int32(&library_state, LIB_STATE_UNINITIALIZED);
         return rc;

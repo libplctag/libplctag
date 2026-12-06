@@ -1,0 +1,11 @@
+a tags=6400 rc=0 total_s=11 Create/prime:   380 / 228 ms reads=57600 unmatched=0
+b tags=6400 rc=0 total_s=11 Create/prime:   279 / 200 ms reads=57599 unmatched=0
+a tags=12800 rc=0 total_s=15 Create/prime:   1259 / 639 ms reads=117163 unmatched=0
+b tags=12800 rc=0 total_s=12 Create/prime:   645 / 377 ms reads=116097 unmatched=0
+a tags=19200 rc=0 total_s=27 Create/prime:   3687 / 1271 ms reads=185599 unmatched=3
+b tags=19200 rc=0 total_s=15 Create/prime:   1516 / 977 ms reads=191973 unmatched=0
+a tags=25600 rc=0 total_s=62 Create/prime:   8786 / 6701 ms reads=255644 unmatched=2
+b tags=25600 rc=0 total_s=18 Create/prime:   3635 / 2588 ms reads=252078 unmatched=0
+a tags=38400 rc=137 total_s=382  reads= unmatched=0
+b tags=38400 rc=124 total_s=438 Create/prime:   349881 / 6323 ms reads=0 unmatched=0
+DONE

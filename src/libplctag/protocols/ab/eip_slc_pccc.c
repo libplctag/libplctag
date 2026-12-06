@@ -34,17 +34,15 @@
 #include <libplctag/protocols/ab/tag.h>
 
 
-struct tag_vtable_t slc_vtable = {.abort = (tag_vtable_func)ab_tag_abort_request, /* shared */
-                                  .read = (tag_vtable_func)pccc_tag_read_start,
-                                  .status = (tag_vtable_func)pccc_tag_status,
-                                  .tickler = (tag_vtable_func)pccc_tag_tickler,
-                                  .write = (tag_vtable_func)pccc_tag_write_start,
-                                  .wake_plc = (tag_vtable_func)NULL, /* wake_plc */
+struct tag_vtable_t slc_vtable = {.abort = ab_tag_vtable_abort, /* shared */
+                                  .read = pccc_tag_read_start,
+                                  .status = pccc_tag_status,
+                                  .tickler = pccc_tag_tickler,
+                                  .write = pccc_tag_write_start,
+                                  .wake_plc = NULL, /* wake_plc */
 
                                   /* data accessors */
-                                  .get_int_attrib = ab_get_int_attrib,
-                                  .set_int_attrib = ab_set_int_attrib,
-                                  .get_byte_array_attrib = ab_get_byte_array_attrib};
+                                  .attribs = ab_attribs};
 
 
 /* default string types used for PLC-5 PLCs. */

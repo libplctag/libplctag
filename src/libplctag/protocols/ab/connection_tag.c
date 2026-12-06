@@ -32,6 +32,8 @@
  ***************************************************************************/
 
 #include "connection_tag.h"
+#include <libplctag/protocols/ab/ab.h>
+#include <libplctag/lib/conn_stats.h>
 #include <libplctag/lib/tag.h>
 #include <libplctag/lib/libplctag.h>
 #include <libplctag/protocols/ab/tag.h>
@@ -45,7 +47,7 @@
 
 typedef struct ab_connection_tag_s {
     TAG_BASE_STRUCT;
-    ab_session_p session;
+    cip_conn_p session;
     int32_t use_connected_msg;    /* sets up a CIP connection with Forward Open if set */
     int32_t last_conn_state;      /* previous value; used to detect changes */
     int32_t io_events;            /* 1 = fire READ/WRITE events for session IO, 0 = suppress */
@@ -58,9 +60,69 @@ typedef ab_connection_tag_t *ab_connection_tag_p;
 static int connection_tag_abort(plc_tag_p tag);
 static int connection_tag_status(plc_tag_p tag);
 static int connection_tag_tickler(plc_tag_p tag);
-static int connection_get_int_attrib(plc_tag_p tag, const char *attrib_name, int default_value);
+static int32_t connection_get_connection_status(plc_tag_p tag, int32_t *result);
+static int32_t connection_get_inactivity_timeout_ms(plc_tag_p tag, int32_t *result);
+static int32_t connection_set_inactivity_timeout_ms(plc_tag_p tag, int32_t value);
+static int32_t connection_get_retry_max_delay_ms(plc_tag_p tag, int32_t *result);
+static int32_t connection_set_retry_max_delay_ms(plc_tag_p tag, int32_t value);
+static int32_t connection_get_only_use_old_forward_open(plc_tag_p tag, int32_t *result);
+static int32_t connection_set_only_use_old_forward_open(plc_tag_p tag, int32_t value);
+static int32_t connection_get_io_events(plc_tag_p tag, int32_t *result);
+static int32_t connection_set_io_events(plc_tag_p tag, int32_t value);
+static int32_t connection_get_forward_open_size(plc_tag_p tag, int32_t *result);
+static int32_t connection_get_connection_id_ot(plc_tag_p tag, int64_t *result);
+static int32_t connection_get_connection_id_to(plc_tag_p tag, int64_t *result);
 static void ab_connection_tag_destructor(void *ptr);
 static const char *conn_status_name(int32_t conn_status);
+
+/* A connection tag carries no PLC data: its runtime attributes are the link state and the connection's settings. */
+static const attr_def_t connection_tag_attribs[] = {
+    {.name = "connectionstatus",
+     .type = ATTR_TYPE_INT,
+     .description = "The state of the session this connection tag monitors, as a plc_tag_conn_status_t.",
+     .get_int = connection_get_connection_status},
+
+    {.name = "connectioninactivitytimeoutms",
+     .type = ATTR_TYPE_INT,
+     .description = "Disconnect the session after this many milliseconds without traffic.",
+     .get_int = connection_get_inactivity_timeout_ms,
+     .set_int = connection_set_inactivity_timeout_ms},
+
+    {.name = "connectionretrymaxdelayms",
+     .type = ATTR_TYPE_INT,
+     .description = "The longest wait between reconnect attempts, in milliseconds.",
+     .get_int = connection_get_retry_max_delay_ms,
+     .set_int = connection_set_retry_max_delay_ms},
+
+    {.name = "connonlyuseoldforwardopen",
+     .type = ATTR_TYPE_INT,
+     .description = "The session uses the original Forward Open only, never the large one.",
+     .get_int = connection_get_only_use_old_forward_open,
+     .set_int = connection_set_only_use_old_forward_open},
+
+    {.name = "ioevents",
+     .type = ATTR_TYPE_INT,
+     .description = "1 raises read and write events for the session's IO on this tag, 0 does not.",
+     .get_int = connection_get_io_events,
+     .set_int = connection_set_io_events},
+
+    {.name = "forwardopensize",
+     .type = ATTR_TYPE_INT,
+     .description = "The connection size the PLC accepted in the open Forward Open; 0 while there is none.",
+     .get_int = connection_get_forward_open_size},
+
+    {.name = "connectionidot",
+     .type = ATTR_TYPE_INT64,
+     .description = "The O->T connection ID the PLC gave the open Forward Open, which requests carry; 0 while there is none.",
+     .get_int64 = connection_get_connection_id_ot},
+
+    {.name = "connectionidto",
+     .type = ATTR_TYPE_INT64,
+     .description = "The T->O connection ID of the open Forward Open, which replies carry; 0 while there is none.",
+     .get_int64 = connection_get_connection_id_to},
+
+    {.name = NULL},
+};
 
 static struct tag_vtable_t connection_tag_vtable = {
     .abort = connection_tag_abort,               /* Not used */
@@ -70,8 +132,7 @@ static struct tag_vtable_t connection_tag_vtable = {
     .write = NULL,                               /* Not used */
     .wake_plc = NULL,                            /* Not used */
     .tag_data_written = NULL,                    /* Not used */
-    .get_int_attrib = connection_get_int_attrib, /* get connection status attribute */
-    .set_int_attrib = NULL,                      /* Not used */
+    .attribs = connection_tag_attribs,
 };
 
 
@@ -84,12 +145,11 @@ extern plc_tag_p ab_connection_tag_create(attr attribs,
     if(!tag) { return NULL; }
 
     tag->last_conn_state = PLCTAG_CONN_STATUS_DOWN;
-    tag->io_events = attr_get_int(attribs, "io_events", 1); /* FIXME does not do anything yet. */
+    tag->io_events = attr_get_int(attribs, "io_events", 1);
     tag->use_connected_msg = attr_get_int(attribs, "use_connected_msg", 1);
 
     /* set the vtable to the device tag vtable. */
     tag->vtable = &connection_tag_vtable;
-    tag->protocol_type = TAG_PROTOCOL_AB_CONNECTION;
 
     /* set up the generic parts. */
     int32_t rc = plc_tag_generic_init_tag((plc_tag_p)tag, attribs, tag_callback_func, userdata);
@@ -100,31 +160,42 @@ extern plc_tag_p ab_connection_tag_create(attr attribs,
         return (plc_tag_p)NULL;
     }
 
+    if(attr_get_str(attribs, "data_format", NULL)) {
+        pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_WARN, 0, "data_format is only supported on @tags and @udt/N tags!");
+        tag->status = PLCTAG_ERR_UNSUPPORTED;
+        return (plc_tag_p)tag;
+    }
+
     /* get a session */
     int new_session = 0;
 
     if(src_tag) {
-        switch(src_tag->protocol_type) {
-            case TAG_PROTOCOL_AB:
-            case TAG_PROTOCOL_OMRON: tag->session = rc_inc(((ab_tag_p)src_tag)->session); break;
-
-            case TAG_PROTOCOL_AB_CONNECTION: tag->session = rc_inc(((ab_connection_tag_p)src_tag)->session); break;
-
-            default: tag->session = NULL; break;
-        }
+        tag->session = rc_inc((cip_conn_p)src_tag->conn);
 
         if(!tag->session) {
             pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_WARN, 0, "Unable to reuse source session.");
             tag->status = PLCTAG_ERR_NOT_ALLOWED;
             return (plc_tag_p)tag;
         }
+
+        /* counted while the tag holds the session; the destructor takes it off. */
+        conn_stats_tag_added(&tag->session->stats);
     } else {
-        if(session_find_or_create(&tag->session, attribs, &new_session) != PLCTAG_STATUS_OK) {
+        int32_t session_rc = session_find_or_create(&tag->session, attribs, &new_session);
+
+        /* counted while the tag holds the session; the destructor takes it off. */
+        if(tag->session) { conn_stats_tag_added(&tag->session->stats); }
+
+        if(session_rc != PLCTAG_STATUS_OK) {
             pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_INFO, 0, "Unable to create session!");
-            tag->status = PLCTAG_ERR_BAD_GATEWAY;
+            tag->status = (int8_t)session_rc;
             return (plc_tag_p)tag;
         }
     }
+
+    tag->conn = tag->session;
+    tag->create_func = ab_tag_create;
+    tag->conn_stats = &tag->session->stats;
 
     if(new_session) {
         /* We just created this session (session_find_or_create() initializes
@@ -145,13 +216,13 @@ extern plc_tag_p ab_connection_tag_create(attr attribs,
          * session->session_mutex so we get a real, consistent point-in-time state
          * rather than a read_idx from before a transition paired with a status from
          * after it -- see the comment in session_set_connection_status(). */
-        critical_block(tag->session->session_mutex) {
+        critical_block(&tag->session->session_mutex) {
             tag->status_ring_read_idx = atomic_get_int32(&tag->session->conn_status_ring_write_idx);
             tag->last_conn_state = atomic_get_int32(&tag->session->connection_status);
         }
     }
 
-    pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_DETAIL, 0, "using session=%p", tag->session);
+    pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_DETAIL, 0, "using session=%p", (void *)tag->session);
 
     tag->first_tickler_run = true;
 
@@ -196,10 +267,6 @@ static int connection_tag_tickler(plc_tag_p raw_tag) {
      * Wait until the CREATED event has been dispatched before firing any connection state events.
      * The generic tickler calls vtable->tickler before plc_tag_generic_handle_event_callbacks,
      * so draining the ring buffer here would dispatch CONNECTING before CREATED.
-     *
-     * FIXME:
-     * This event system is getting far too complicated and should be refactored.
-     * Maybe using a ring buffer as we do for the session connection status?
      */
     if(raw_tag->event_creation_complete) { return PLCTAG_STATUS_OK; }
 
@@ -210,71 +277,127 @@ static int connection_tag_tickler(plc_tag_p raw_tag) {
      * synthesise the creation-time state so the tag is not silently stuck. */
     if(conn_tag->first_tickler_run) {
         conn_tag->first_tickler_run = false;
-        if(conn_tag->last_conn_state != PLCTAG_CONN_STATUS_DOWN && conn_tag->callback) {
-            conn_tag->callback(conn_tag->tag_id, conn_tag->last_conn_state + PLCTAG_EVENT_CONN_STATUS_OFFSET, PLCTAG_STATUS_OK,
-                               conn_tag->userdata);
+        if(conn_tag->last_conn_state != PLCTAG_CONN_STATUS_DOWN) {
+            tag_event_push(raw_tag, conn_tag->last_conn_state + PLCTAG_EVENT_CONN_STATUS_OFFSET, PLCTAG_STATUS_OK);
         }
     }
 
-    /* drain all unread ring buffer entries; write_idx points to the last written slot */
-    while(read_idx != write_idx) {
-        read_idx = (read_idx + 1) & SESSION_CONN_STATUS_RING_SIZE_MASK;
-        int32_t event_type = conn_tag->session->conn_status_ring[read_idx].event_type;
-        int32_t status = conn_tag->session->conn_status_ring[read_idx].status;
-        // int32_t reason = conn_tag->session->conn_status_ring[read_idx].reason;
+    /* a full event queue leaves the rest for the next pass.  session_mutex: see session_publish_event(). */
+    critical_block(&conn_tag->session->session_mutex) {
+        while(read_idx != write_idx) {
+            int32_t next_idx = (read_idx + 1) & SESSION_CONN_STATUS_RING_SIZE_MASK;
+            int32_t event_type = conn_tag->session->conn_status_ring[next_idx].event_type;
 
-        /* api_mutex is already held by the generic tickler so dispatch each entry directly */
-        if(conn_tag->callback) {
-            switch(event_type) {
-                case TAG_CONN_EVENT_SEND_REQUEST_STARTED:
-                    if(conn_tag->io_events) {
-                        conn_tag->callback(conn_tag->tag_id, PLCTAG_EVENT_WRITE_STARTED, (int)status, conn_tag->userdata);
-                    }
-                    break;
-
-                case TAG_CONN_EVENT_SEND_REQUEST_COMPLETED:
-                    if(conn_tag->io_events) {
-                        conn_tag->callback(conn_tag->tag_id, PLCTAG_EVENT_WRITE_COMPLETED, (int)status, conn_tag->userdata);
-                    }
-                    break;
-
-                case TAG_CONN_EVENT_RECEIVE_RESPONSE_STARTED:
-                    if(conn_tag->io_events) {
-                        conn_tag->callback(conn_tag->tag_id, PLCTAG_EVENT_READ_STARTED, (int)status, conn_tag->userdata);
-                    }
-                    break;
-
-                case TAG_CONN_EVENT_RECEIVE_RESPONSE_COMPLETED:
-                    if(conn_tag->io_events) {
-                        conn_tag->callback(conn_tag->tag_id, PLCTAG_EVENT_READ_COMPLETED, (int)status, conn_tag->userdata);
-                    }
-                    break;
-
-                default:
-                    if(event_type >= PLCTAG_EVENT_CONN_STATUS_OFFSET) {
-                        conn_tag->last_conn_state = event_type - PLCTAG_EVENT_CONN_STATUS_OFFSET;
-                        conn_tag->callback(conn_tag->tag_id, event_type, PLCTAG_STATUS_OK, conn_tag->userdata);
-                    } else {
-                        pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_WARN, conn_tag->tag_id, "Unsupported ring event type %d.",
-                               (int)event_type);
-                    }
-                    break;
+            if(!tag_push_conn_event(raw_tag, event_type, conn_tag->session->conn_status_ring[next_idx].status,
+                                    conn_tag->io_events)) {
+                break;
             }
+
+            if(event_type >= PLCTAG_EVENT_CONN_STATUS_OFFSET) { conn_tag->last_conn_state = event_type - PLCTAG_EVENT_CONN_STATUS_OFFSET; }
+
+            read_idx = next_idx;
         }
     }
 
-    conn_tag->status_ring_read_idx = write_idx;
+    conn_tag->status_ring_read_idx = read_idx;
 
     return PLCTAG_STATUS_OK;
 }
 
 
-static int connection_get_int_attrib(plc_tag_p tag, const char *attrib_name, int default_value) {
+static int32_t connection_get_connection_status(plc_tag_p tag, int32_t *result) {
     ab_connection_tag_t *conn_tag = (ab_connection_tag_t *)tag;
 
-    if(str_cmp(attrib_name, "connection_status") == 0) { return conn_tag->last_conn_state; }
+    *result = (int32_t)conn_tag->last_conn_state;
 
-    return default_value;
+    return PLCTAG_STATUS_OK;
+}
+
+static int32_t connection_get_forward_open_size(plc_tag_p tag, int32_t *result) {
+    ab_connection_tag_t *conn_tag = (ab_connection_tag_t *)tag;
+
+    *result = (conn_tag->session ? atomic_get_int32(&conn_tag->session->fo_conn_size) : 0);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+static int32_t connection_get_connection_id_ot(plc_tag_p tag, int64_t *result) {
+    ab_connection_tag_t *conn_tag = (ab_connection_tag_t *)tag;
+
+    *result = (conn_tag->session ? atomic_get_int64(&conn_tag->session->fo_conn_id_ot) : 0);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+static int32_t connection_get_connection_id_to(plc_tag_p tag, int64_t *result) {
+    ab_connection_tag_t *conn_tag = (ab_connection_tag_t *)tag;
+
+    *result = (conn_tag->session ? atomic_get_int64(&conn_tag->session->fo_conn_id_to) : 0);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/* no session means the session that will be created uses the default. */
+static int32_t connection_get_inactivity_timeout_ms(plc_tag_p tag, int32_t *result) {
+    ab_connection_tag_t *conn_tag = (ab_connection_tag_t *)tag;
+
+    *result = (conn_tag->session ? atomic_get_int32(&conn_tag->session->connection_inactivity_timeout_ms)
+                                 : (int32_t)SESSION_DISCONNECT_TIMEOUT);
+
+    return PLCTAG_STATUS_OK;
+}
+
+static int32_t connection_set_inactivity_timeout_ms(plc_tag_p tag, int32_t value) {
+    ab_connection_tag_t *conn_tag = (ab_connection_tag_t *)tag;
+
+    return session_set_inactivity_timeout_ms(conn_tag->session, tag->tag_id, value);
+}
+
+static int32_t connection_get_retry_max_delay_ms(plc_tag_p tag, int32_t *result) {
+    ab_connection_tag_t *conn_tag = (ab_connection_tag_t *)tag;
+
+    *result = (conn_tag->session ? atomic_get_int32(&conn_tag->session->connection_retry_max_delay_ms) : (int32_t)RETRY_WAIT_MAX_MS);
+
+    return PLCTAG_STATUS_OK;
+}
+
+static int32_t connection_set_retry_max_delay_ms(plc_tag_p tag, int32_t value) {
+    ab_connection_tag_t *conn_tag = (ab_connection_tag_t *)tag;
+
+    return session_set_retry_max_delay_ms(conn_tag->session, tag->tag_id, value);
+}
+
+static int32_t connection_get_only_use_old_forward_open(plc_tag_p tag, int32_t *result) {
+    ab_connection_tag_t *conn_tag = (ab_connection_tag_t *)tag;
+
+    return session_get_only_use_old_forward_open(conn_tag->session, result);
+}
+
+static int32_t connection_set_only_use_old_forward_open(plc_tag_p tag, int32_t value) {
+    ab_connection_tag_t *conn_tag = (ab_connection_tag_t *)tag;
+
+    return session_set_only_use_old_forward_open(conn_tag->session, tag->tag_id, value);
+}
+
+static int32_t connection_get_io_events(plc_tag_p tag, int32_t *result) {
+    *result = ((ab_connection_tag_t *)tag)->io_events;
+
+    return PLCTAG_STATUS_OK;
+}
+
+/* the tickler reads it under the tag's api_mutex, which the set holds too. */
+static int32_t connection_set_io_events(plc_tag_p tag, int32_t value) {
+    if(value != 0 && value != 1) {
+        pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_WARN, tag->tag_id, "io_events must be 0 or 1, not %d.", value);
+        return PLCTAG_ERR_OUT_OF_BOUNDS;
+    }
+
+    ((ab_connection_tag_t *)tag)->io_events = value;
+
+    return PLCTAG_STATUS_OK;
 }
 
 static void ab_connection_tag_destructor(void *ptr) {
@@ -283,20 +406,19 @@ static void ab_connection_tag_destructor(void *ptr) {
 
     if(tag->session) {
         pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_DETAIL, tag->tag_id, "Removing tag from session.");
+        conn_stats_tag_removed(&tag->session->stats);
         rc_dec(tag->session);
         tag->session = NULL;
     } else {
         pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_WARN, tag->tag_id, "No session pointer!");
     }
 
-    if(tag->ext_mutex) {
+    if(tag->ext_mutex.initialized) {
         mutex_destroy(&(tag->ext_mutex));
-        tag->ext_mutex = NULL;
     }
 
-    if(tag->api_mutex) {
+    if(tag->api_mutex.initialized) {
         mutex_destroy(&(tag->api_mutex));
-        tag->api_mutex = NULL;
     }
 
     if(tag->tag_cond_wait) {

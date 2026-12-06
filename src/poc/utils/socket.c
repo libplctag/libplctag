@@ -425,12 +425,22 @@ util_err_t socket_set_broadcast(socket_t sock, bool broadcast) {
 #endif
 }
 
+/* shortcut: a plain volatile int, enough for one flag set once from a signal handler; no atomics needed. */
+static volatile int socket_shutting_down = 0;
+
+void socket_set_shutdown(void) { socket_shutting_down = 1; }
+
+
 /* ================================================================
  * Connection
  * ================================================================ */
 
 util_err_t socket_accept(socket_t server, socket_t *out_client,
                         socket_address_t *out_client_addr) {
+    if (socket_shutting_down) {
+        return UTIL_ESHUTDOWN;
+    }
+
     if (server == INVALID_SOCKET || out_client == NULL) {
         return UTIL_EINVAL;
     }
@@ -510,6 +520,10 @@ util_err_t socket_connect(socket_t sock, socket_address_t *address) {
  * ================================================================ */
 
 util_err_t socket_send_buf(socket_t sock, buf_t *out) {
+    if (socket_shutting_down) {
+        return UTIL_ESHUTDOWN;
+    }
+
     if (sock == INVALID_SOCKET || out == NULL) {
         return UTIL_EINVAL;
     }
@@ -551,6 +565,10 @@ util_err_t socket_send_buf(socket_t sock, buf_t *out) {
 }
 
 util_err_t socket_sendv_buf(socket_t sock, buf_t **segments, size_t segment_count) {
+    if (socket_shutting_down) {
+        return UTIL_ESHUTDOWN;
+    }
+
     if (!segments || segment_count == 0) {
         return UTIL_EABORT;
     }
@@ -895,6 +913,10 @@ util_err_t socket_sendtov_buf(socket_t sock, socket_address_t *addr, buf_t **seg
 }
 
 util_err_t socket_recv_buf(socket_t sock, buf_t *in) {
+    if (socket_shutting_down) {
+        return UTIL_ESHUTDOWN;
+    }
+
     if (sock == INVALID_SOCKET || in == NULL) {
         return UTIL_EINVAL;
     }

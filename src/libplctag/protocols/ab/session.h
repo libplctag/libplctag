@@ -38,6 +38,7 @@
 
 #    include <libplctag/protocols/ab/ab_common.h>
 #    include <libplctag/protocols/ab/defs.h>
+#    include <libplctag/lib/conn_stats.h>
 #    include <utils/atomic_utils.h>
 #    include <utils/rc.h>
 #    include <utils/vector.h>
@@ -45,9 +46,25 @@
 /* #define MAX_SESSION_HOST    (128) */
 
 #    define SESSION_DEFAULT_TIMEOUT (2000)
-#    define SESSION_DISCONNECT_TIMEOUT (AB_EIP_CONN_TIMEOUT_MS - 1000)
+/* the default ceiling of the reconnect wait, the connection_retry_max_delay_ms attribute. */
+#    define RETRY_WAIT_MAX_MS (10000)
+/* idle timeout, as for Modbus: 2 s under the ~32 s the Forward Open asks for. */
+#    define SESSION_DISCONNECT_TIMEOUT (30000)
 
 #    define MAX_PACKET_SIZE_EX (44 + 4002)
+
+/* one buffer size for every CIP PLC: wastes a little on old PLCs, none on Logix. */
+#    define SESSION_DATA_CAPACITY (4096)
+
+#    define MAX_CIP_LGX_MSG_SIZE (0x01FF & 504)
+#    define MAX_CIP_LGX_MSG_SIZE_EX (0xFFFF & 4000)
+#    define MAX_CIP_MICRO800_MSG_SIZE (0x01FF & 504)
+#    define MAX_CIP_MICRO800_MSG_SIZE_EX (0xFFFF & 4000)
+#    define MAX_CIP_OMRON_MSG_SIZE (0x01FF & 502)
+#    define MAX_CIP_OMRON_MSG_SIZE_EX (0xFFFF & 1990)
+
+/* maximum for PCCC embedded within CIP. */
+#    define MAX_CIP_PCCC_MSG_SIZE (244)
 
 #    define SESSION_MIN_REQUESTS (10)
 #    define SESSION_INC_REQUESTS (10)
@@ -70,6 +87,10 @@
 #    define SESSION_CONN_STATUS_RING_SIZE_MASK (SESSION_CONN_STATUS_RING_SIZE - 1)
 
 
+/* a connection's state machine; the state it keeps is private to session.c. */
+struct session_sm_s;
+typedef void (*cip_conn_step_func)(cip_conn_p conn, struct session_sm_s *sm);
+
 typedef struct session_conn_status_entry_s {
     int32_t event_type;
     int32_t status;
@@ -77,10 +98,9 @@ typedef struct session_conn_status_entry_s {
 } session_conn_status_entry_t;
 
 
-struct ab_session_t {
-    //    int status;
-    int failed;
+struct cip_conn_t {
     int on_list;
+    struct cip_conn_t *next; /* the global session list, under the module's session_mutex. */
 
     /* gateway connection related info */
     char *host;
@@ -90,9 +110,7 @@ struct ab_session_t {
 
     /* connection variables. */
     bool use_connected_msg;
-    bool only_use_old_forward_open;
-    int fo_conn_size;    /* old FO max connection size */
-    int fo_ex_conn_size; /* extended FO max connection size */
+    atomic_bool only_use_old_forward_open; /* any tag can set it; the handler reads it at each Forward Open. */
     uint16_t max_payload_guess;
     uint16_t max_payload_size;
 
@@ -101,10 +119,25 @@ struct ab_session_t {
     uint16_t conn_seq_num;
     uint16_t conn_serial_number;
 
+    /* AB_PLC_NONE until identify picks it when no plc= was given.  Under session_mutex. */
     plc_type_t plc_type;
 
+    /* identify_step until the type is known, then connected_step or unconnected_step.  Handler thread only after create. */
+    cip_conn_step_func step;
+
+    /* why the PLC refused this session for good (identify or the route), or OK.  Under session_mutex. */
+    int32_t refused_rc;
+
+    /* the Forward Open path: the route, then the Message Router when connected. */
     uint8_t *conn_path;
     uint8_t conn_path_size;
+
+    /* the longest wait between reconnects, from the connection_retry_max_delay_ms attribute. */
+    atomic_int32_t connection_retry_max_delay_ms;
+
+    /* the route alone, which an Unconnected Send carries. */
+    uint8_t *route_path;
+    uint8_t route_path_size;
     uint16_t dhp_dest;
     int is_dhp;
 
@@ -135,16 +168,12 @@ struct ab_session_t {
     uint32_t data_offset;
     uint32_t data_capacity;
     uint32_t data_size;
-    uint8_t *data;
-    bool data_buffer_is_static;
-    // uint8_t data[MAX_PACKET_SIZE_EX];
 
     uint64_t packet_count;
 
     thread_p handler_thread;
     atomic_int32_t terminating;
-    mutex_p session_mutex;
-    cond_p session_wait_cond;
+    mutex_t session_mutex;
 
     /* connection status - readable by tags via atomics */
     atomic_int32_t connection_status;        /* plc_tag_conn_status_t values */
@@ -157,6 +186,19 @@ struct ab_session_t {
 
     /* connection inactivity timeout - readable/writable by tags via atomics */
     atomic_int32_t connection_inactivity_timeout_ms; /* milliseconds */
+
+    /* statistics read by @connection tags; the handler thread writes them. */
+    conn_stats_t stats;
+
+    /* the open Forward Open, for @connection tags: the connection size and both connection IDs
+     * (O->T, which we send with, and T->O, which the PLC sends with).  0 while there is none.
+     * The handler thread writes them. */
+    atomic_int32_t fo_conn_size;
+    atomic_int64_t fo_conn_id_ot;
+    atomic_int64_t fo_conn_id_to;
+
+    /* the packet being sent or received.  Big enough for the largest PLC type. */
+    uint8_t data[SESSION_DATA_CAPACITY];
 };
 
 
@@ -170,11 +212,27 @@ struct ab_request_t {
     int resp_received;
     atomic_int32_t abort_request;
 
+    /* true while the session holds it, queued or in a batch.  Cleared just before the session's rc_dec. */
+    atomic_bool in_session;
+
     /* debugging info */
     int tag_id;
 
+    /*
+     * data holds only the CIP request, and gets back only the CIP reply.  The session writes
+     * the EIP and CPF framing.  connected sends it over the CIP connection.
+     */
+    bool connected;
+
     /* allow requests to be packed in the session */
     int allow_packing;
+
+    /*
+     * The CIP reply this request expects, header included, or 0 when unknown.  Only a PLC
+     * without the fragmented services needs it: its reply cannot be cut short and continued,
+     * so a packed request must leave room for every reply too.
+     */
+    int reply_size;
     int packing_num;
 
     /* time stamp for debugging output */
@@ -186,17 +244,54 @@ struct ab_request_t {
     uint8_t *data;
 };
 
+/*
+ * A tag's spare request is off limits until session_reuse_request() or the tag's destroy takes it.
+ * Under ASan it is poisoned, so a stale pointer into it is reported instead of reading a reused
+ * request.  The rc header before it stays unpoisoned: rc_inc()/rc_dec() still work.
+ */
+#if defined(__SANITIZE_ADDRESS__)
+#    include <sanitizer/asan_interface.h>
+#    define REQUEST_SPARE_POISON(r)                                                         \
+        do {                                                                                \
+            ASAN_POISON_MEMORY_REGION((r)->data, (size_t)(r)->request_capacity);            \
+            ASAN_POISON_MEMORY_REGION((r), sizeof(*(r)));                                   \
+        } while(0)
+#    define REQUEST_SPARE_UNPOISON(r)                                                       \
+        do {                                                                                \
+            ASAN_UNPOISON_MEMORY_REGION((r), sizeof(*(r)));                                 \
+            ASAN_UNPOISON_MEMORY_REGION((r)->data, (size_t)(r)->request_capacity);          \
+        } while(0)
+#else
+#    define REQUEST_SPARE_POISON(r) ((void)(r))
+#    define REQUEST_SPARE_UNPOISON(r) ((void)(r))
+#endif
 
-uint64_t session_get_new_seq_id_unsafe(ab_session_p sess);
-uint64_t session_get_new_seq_id(ab_session_p sess);
+
+/* the next PCCC TNS: 16 bits, never 0. */
+uint16_t session_get_new_seq_id(cip_conn_p sess);
 
 extern int session_startup(void);
-extern void session_teardown(void);
 
-extern int session_find_or_create(ab_session_p *session, attr attribs, int *is_new_session);
-extern int session_get_max_payload(ab_session_p session);
-extern int session_get_available_cip_payload_space(ab_session_p session);
-extern int session_create_request(ab_session_p session, int tag_id, ab_request_p *request);
-extern int session_add_request(ab_session_p sess, ab_request_p req);
+extern int session_find_or_create(cip_conn_p *session, attr attribs, int *is_new_session);
+
+/* clamp, set on the shared connection, and return PLCTAG_ERR_OUT_OF_BOUNDS if clamped; any tag, any time. */
+extern int32_t session_set_inactivity_timeout_ms(cip_conn_p session, int32_t tag_id, int32_t value);
+extern int32_t session_set_retry_max_delay_ms(cip_conn_p session, int32_t tag_id, int32_t value);
+/* 0 or 1, else PLCTAG_ERR_OUT_OF_BOUNDS; used from the next Forward Open, so after a reconnect from scratch. */
+extern int32_t session_set_only_use_old_forward_open(cip_conn_p session, int32_t tag_id, int32_t value);
+/* the setting, or 1 when the PLC type has no Large Forward Open. */
+extern int32_t session_get_only_use_old_forward_open(cip_conn_p session, int32_t *result);
+/* true when an identified connection is connected and the tag asks for unconnected, or the reverse. */
+extern bool session_connected_conflicts(cip_conn_p session, int use_connected_msg);
+/* true when the connection is identified and connected.  An unidentified one is unconnected for now. */
+extern bool session_is_connected(cip_conn_p session);
+extern int session_get_available_cip_payload_space(cip_conn_p session);
+extern int session_create_request(cip_conn_p session, int tag_id, ab_request_p *request);
+/* reuses spare, a request the session no longer holds, when it is big enough; else releases it and creates one. */
+extern int session_reuse_request(cip_conn_p session, ab_request_p spare, int tag_id, ab_request_p *request);
+extern int session_add_request(cip_conn_p sess, ab_request_p req);
+
+/* The PLC type, AB_PLC_NONE while identify runs; *refused_rc is set when the PLC refused the session. */
+extern plc_type_t session_plc_type(cip_conn_p session, int32_t *refused_rc);
 
 #endif

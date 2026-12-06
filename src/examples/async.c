@@ -31,148 +31,224 @@
  *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
  ***************************************************************************/
 
-
 /*
- * This example reads from a large DINT array.  It creates many tags that each read from one element of the
- * array. It fires off all the tags at once and waits for them to complete the reads. In this case, it waits
- * a fixed amount of time and then tries to read the tags.
+ * Create many tags and read them all at once, without waiting on each one.  A callback tells the
+ * program when each create and each read is done.
+ *
+ *     async --tag=<tag string with %d> [--count=N]
+ *
+ * The %d in the tag string is replaced by 0 to N-1, giving N tags; N is 10 if not given.  For
+ * example, to read elements 0 to 9 of a DINT array in ab_server, one tag each:
+ *
+ *     ab_server --plc=ControlLogix --path=1,0 --tag=TestBigArray:DINT[10]
+ *     async '--tag=protocol=ab-eip&gateway=127.0.0.1&path=1,0&plc=ControlLogix&name=TestBigArray[%d]'
+ *
+ * Other kinds of PLC: name=N7:%d on PLC/5, SLC 500 and MicroLogix, name=hr%d on Modbus.
+ * README.txt has full tag strings.
+ *
+ * Starting every operation before waiting for any lets the library pack requests together and
+ * keep several in flight, which is much faster than reading one tag after another.
+ *
+ * The callback runs on a library thread, with the tag's mutex held.  It must not block or wait
+ * for anything, so it only records what happened; main() does the rest.
  */
-
 
 #include "compat_utils.h"
 #include <libplctag/lib/libplctag.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#define REQUIRED_VERSION 2, 4, 0
 
-#define REQUIRED_VERSION 2, 1, 0
-#define TAG_ATTRIBS "protocol=ab_eip&gateway=10.206.1.40&path=1,4&cpu=LGX&elem_type=DINT&elem_count=%d&name=TestBigArray[%d]"
-#define NUM_TAGS (30)
-#define NUM_ELEMS (1000)
+#define DEFAULT_COUNT (10)
+#define MAX_COUNT (1000)
 #define DATA_TIMEOUT (5000)
+#define MAX_TAG_STRING (1024)
 
-int main(void) {
-    int32_t tag[NUM_TAGS];
-    int rc;
-    int i;
-    int64_t timeout = DATA_TIMEOUT + compat_time_ms();
-    int failed = 0;
-    int done = 0;
+
+/* what the callback records for one tag.  Set on a library thread, read in main(). */
+typedef struct {
+    compat_atomic_int32_t create_status;
+    compat_atomic_int32_t read_status;
+} tag_state_t;
+
+static tag_state_t state[MAX_COUNT];
+
+/* how many creates and reads have ended, well or not. */
+static compat_atomic_int32_t creates_done = {0};
+static compat_atomic_int32_t reads_done = {0};
+
+
+static void tag_callback(int32_t tag_id, int event, int status, void *userdata);
+static int32_t wait_for(compat_atomic_int32_t *counter, int32_t count, const char *what);
+static int32_t make_tag_string(char *buf, size_t buf_size, const char *pattern, int32_t index);
+
+
+int main(int argc, char **argv) {
+    const char *pattern = NULL;
+    int32_t count = DEFAULT_COUNT;
+    int32_t tags[MAX_COUNT] = {0};
+    int32_t rc = PLCTAG_STATUS_OK;
     int64_t start = 0;
-    int64_t end = 0;
-    int num_elems_per_tag = NUM_ELEMS / NUM_TAGS;
 
-    /* check the library version. */
     if(plc_tag_check_lib_version(REQUIRED_VERSION) != PLCTAG_STATUS_OK) {
-        // NOLINTNEXTLINE
-        fprintf(stderr, "Required compatible library version %d.%d.%d not available!", REQUIRED_VERSION);
-        exit(1);
+        fprintf(stderr, "Required compatible library version %d.%d.%d not available!\n", REQUIRED_VERSION);
+        return 1;
     }
 
+    for(int32_t i = 1; i < argc; i++) {
+        if(strncmp(argv[i], "--tag=", 6) == 0) {
+            pattern = argv[i] + 6;
+        } else if(strncmp(argv[i], "--count=", 8) == 0) {
+            count = (int32_t)strtol(argv[i] + 8, NULL, 10);
+        } else {
+            pattern = NULL;
+            break;
+        }
+    }
+
+    if(!pattern) {
+        fprintf(stderr, "Usage: %s --tag=<tag string with %%d> [--count=N]\n", argv[0]);
+        return 1;
+    }
+
+    if(count < 1 || count > MAX_COUNT || !strstr(pattern, "%d")) {
+        fprintf(stderr, "ERROR: the count must be 1 to %d and the tag string must contain %%d.\n", MAX_COUNT);
+        return 1;
+    }
+
+    start = compat_time_ms();
+
     do {
-        /* create the tags */
-        for(i = 0; i < NUM_TAGS; i++) {
-            char tmp_tag_path[256] = {
-                0,
-            };
+        /*
+         * Timeout 0: each create returns its handle at once and the library connects in the
+         * background.  The index goes in as the user data, so the callback knows which tag it is.
+         */
+        for(int32_t i = 0; i < count; i++) {
+            char tag_string[MAX_TAG_STRING] = {0};
 
-            // NOLINTNEXTLINE
-            compat_snprintf(tmp_tag_path, sizeof tmp_tag_path, TAG_ATTRIBS, num_elems_per_tag, i);
+            if((rc = make_tag_string(tag_string, sizeof(tag_string), pattern, i)) != PLCTAG_STATUS_OK) { break; }
 
-            // NOLINTNEXTLINE
-            fprintf(stderr, "Attempting to create tag with attribute string '%s'\n", tmp_tag_path);
+            compat_atomic_store_int32(&state[i].create_status, PLCTAG_STATUS_PENDING);
+            compat_atomic_store_int32(&state[i].read_status, PLCTAG_STATUS_PENDING);
 
-            tag[i] = plc_tag_create(tmp_tag_path, 0);
-
-            if(tag[i] < 0) {
-                // NOLINTNEXTLINE
-                fprintf(stderr, "Error %s: could not create tag %d\n", plc_tag_decode_error(tag[i]), i);
-                tag[i] = 0;
-                failed = 1;
-            }
-        }
-
-        /* did any tags fail? */
-        if(failed) {
-            rc = PLCTAG_ERR_CREATE;
-            break;
-        }
-
-        /* wait for all the tags to complete creation. */
-        do {
-            done = 1;
-
-            for(i = 0; i < NUM_TAGS; i++) {
-                rc = plc_tag_status(tag[i]);
-                if(rc != PLCTAG_STATUS_OK) { done = 0; }
-            }
-
-            if(!done) { compat_sleep_ms(10, NULL); }
-        } while(timeout > compat_time_ms() && !done);
-
-        if(!done) {
-            // NOLINTNEXTLINE
-            fprintf(stderr, "Timeout waiting for tags to be ready!\n");
-            rc = PLCTAG_ERR_TIMEOUT;
-            break;
-        }
-
-        start = compat_time_ms();
-
-        /* get the data */
-        for(i = 0; i < NUM_TAGS; i++) {
-            rc = plc_tag_read(tag[i], 0);
-
-            if(rc != PLCTAG_STATUS_OK && rc != PLCTAG_STATUS_PENDING) {
-                // NOLINTNEXTLINE
-                fprintf(stderr, "ERROR: Unable to read the data! Got error code %d: %s\n", rc, plc_tag_decode_error(rc));
+            tags[i] = plc_tag_create_ex(tag_string, tag_callback, (void *)(intptr_t)i, 0);
+            if(tags[i] < 0) {
+                fprintf(stderr, "ERROR %s: could not create tag %d!\n", plc_tag_decode_error(tags[i]), (int)i);
+                rc = tags[i];
+                tags[i] = 0;
                 break;
             }
         }
 
-        /* wait for all to finish */
-        do {
-            done = 1;
+        if(rc != PLCTAG_STATUS_OK) { break; }
 
-            for(i = 0; i < NUM_TAGS; i++) {
-                rc = plc_tag_status(tag[i]);
-                if(rc != PLCTAG_STATUS_OK) { done = 0; }
+        if((rc = wait_for(&creates_done, count, "creates")) != PLCTAG_STATUS_OK) { break; }
+
+        for(int32_t i = 0; i < count; i++) {
+            if((rc = compat_atomic_load_int32(&state[i].create_status)) != PLCTAG_STATUS_OK) {
+                fprintf(stderr, "ERROR %s: tag %d was not created!\n", plc_tag_decode_error(rc), (int)i);
+                break;
             }
-
-            if(!done) { compat_sleep_ms(10, NULL); }
-        } while(timeout > compat_time_ms() && !done);
-
-        if(!done) {
-            // NOLINTNEXTLINE
-            fprintf(stderr, "Timeout waiting for tags to finish reading!\n");
-            rc = PLCTAG_ERR_TIMEOUT;
-            break;
         }
 
-        end = compat_time_ms();
+        if(rc != PLCTAG_STATUS_OK) { break; }
 
-        /* get any data we can */
-        for(i = 0; i < NUM_TAGS; i++) {
-            /* read complete! */
-            // NOLINTNEXTLINE
-            fprintf(stderr, "Tag %d data[0]=%d\n", i, plc_tag_get_int32(tag[i], 0));
+        printf("Created %d tags in %lld ms.\n", (int)count, (long long)(compat_time_ms() - start));
+
+        /* start every read, then wait for the callbacks.  PENDING means the read is under way. */
+        start = compat_time_ms();
+
+        for(int32_t i = 0; i < count; i++) {
+            rc = plc_tag_read(tags[i], 0);
+
+            if(rc != PLCTAG_STATUS_OK && rc != PLCTAG_STATUS_PENDING) {
+                fprintf(stderr, "ERROR %s: could not start the read of tag %d!\n", plc_tag_decode_error(rc), (int)i);
+                break;
+            }
+
+            rc = PLCTAG_STATUS_OK;
+        }
+
+        if(rc != PLCTAG_STATUS_OK) { break; }
+
+        if((rc = wait_for(&reads_done, count, "reads")) != PLCTAG_STATUS_OK) { break; }
+
+        printf("Read %d tags in %lld ms.\n", (int)count, (long long)(compat_time_ms() - start));
+
+        /* the reads are over, so the data is safe to use. */
+        for(int32_t i = 0; i < count; i++) {
+            int32_t status = compat_atomic_load_int32(&state[i].read_status);
+
+            if(status != PLCTAG_STATUS_OK) {
+                printf("  tag %d: %s\n", (int)i, plc_tag_decode_error(status));
+                rc = status;
+            } else if(plc_tag_get_size(tags[i]) >= 4) {
+                printf("  tag %d: %d\n", (int)i, (int)plc_tag_get_int32(tags[i], 0));
+            } else {
+                printf("  tag %d: %d\n", (int)i, (int)plc_tag_get_int16(tags[i], 0));
+            }
         }
     } while(0);
 
-
-    /* we are done */
-    for(i = 0; i < NUM_TAGS; i++) {
-        if(tag[i] != 0) { plc_tag_destroy(tag[i]); }
+    for(int32_t i = 0; i < count; i++) {
+        if(tags[i] > 0) { plc_tag_destroy(tags[i]); }
     }
 
-    if(rc == PLCTAG_STATUS_OK) {
-        // NOLINTNEXTLINE
-        fprintf(stderr, "Read %d tags in %dms\n", NUM_TAGS, (int)(end - start));
-    } else {
-        // NOLINTNEXTLINE
-        fprintf(stderr, "Error found: %s\n", plc_tag_decode_error(rc));
+    return (rc == PLCTAG_STATUS_OK) ? 0 : 1;
+}
+
+
+/* record the end of a create or a read.  Nothing here blocks. */
+void tag_callback(int32_t tag_id, int event, int status, void *userdata) {
+    int32_t i = (int32_t)(intptr_t)userdata;
+
+    (void)tag_id;
+
+    switch(event) {
+        case PLCTAG_EVENT_CREATED:
+            compat_atomic_store_int32(&state[i].create_status, (int32_t)status);
+            compat_atomic_inc_int32(&creates_done);
+            break;
+
+        case PLCTAG_EVENT_READ_COMPLETED:
+            compat_atomic_store_int32(&state[i].read_status, (int32_t)status);
+            compat_atomic_inc_int32(&reads_done);
+            break;
+
+        default: break;
+    }
+}
+
+
+/* wait until the callbacks have counted every tag. */
+int32_t wait_for(compat_atomic_int32_t *counter, int32_t count, const char *what) {
+    int64_t end_time = compat_time_ms() + DATA_TIMEOUT;
+
+    while(compat_atomic_load_int32(counter) < count) {
+        if(compat_time_ms() > end_time) {
+            fprintf(stderr, "ERROR: only %d of %d %s finished in time!\n", (int)compat_atomic_load_int32(counter), (int)count, what);
+            return PLCTAG_ERR_TIMEOUT;
+        }
+
+        compat_sleep_ms(1, NULL);
     }
 
-    return rc;
+    return PLCTAG_STATUS_OK;
+}
+
+
+/* the pattern with its first %d replaced by the index.  The pattern is never used as a format. */
+int32_t make_tag_string(char *buf, size_t buf_size, const char *pattern, int32_t index) {
+    const char *mark = strstr(pattern, "%d");
+    int32_t len = compat_snprintf(buf, buf_size, "%.*s%d%s", (int)(mark - pattern), pattern, (int)index, mark + 2);
+
+    if(len < 0 || (size_t)len >= buf_size) {
+        fprintf(stderr, "ERROR: the tag string is too long!\n");
+        return PLCTAG_ERR_TOO_LARGE;
+    }
+
+    return PLCTAG_STATUS_OK;
 }

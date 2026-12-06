@@ -44,6 +44,8 @@
 #    include <libplctag/protocols/ab/ab_common.h>
 #    include <libplctag/protocols/ab/pccc.h>
 #    include <libplctag/protocols/ab/session.h>
+#    include <stdbool.h>
+#    include <stdint.h>
 
 typedef enum {
     AB_TYPE_BOOL,
@@ -65,6 +67,9 @@ typedef enum {
     AB_TYPE_TAG_IDENTITY /* CIP Identity Object data */
 } elem_type_t;
 
+/* how a @tags or @udt/N tag lays out its data: the PLC's listing bytes, or JSON. */
+typedef enum { AB_DATA_FORMAT_RAW, AB_DATA_FORMAT_JSON } ab_data_format_t;
+
 
 struct ab_tag_t {
     /*struct plc_tag_t p_tag;*/
@@ -73,8 +78,11 @@ struct ab_tag_t {
     /* how do we talk to this device? */
     plc_type_t plc_type;
 
+    /* a copy of the attributes while the tag waits for identify to name the PLC type. */
+    attr deferred_attribs;
+
     /* pointers back to session */
-    ab_session_p session;
+    cip_conn_p session;
     int use_connected_msg;
 
     /* this contains the encoded name */
@@ -93,6 +101,12 @@ struct ab_tag_t {
      * whatever operation is in flight now.
      */
     uint16_t req_pccc_seq_num;
+
+    /*
+     * The parsed PCCC address.  A tag too large for one request is moved in several, each
+     * addressed at the element where the one before it stopped.
+     */
+    pccc_addr_t pccc_addr;
 
     /* number of elements and size of each in the tag. */
     pccc_file_t file_type;
@@ -113,6 +127,24 @@ struct ab_tag_t {
     uint8_t udt_get_fields;
     uint16_t udt_id;
 
+    /* data_format, set at create. */
+    ab_data_format_t data_format;
+
+    /* JSON @tags: protocol, gateway, path and plc, the start of every entry's tag string. */
+    char *tag_string_base;
+
+    /*
+     * JSON controller @tags also lists each program's tags.  Offsets into the listing data:
+     * where the controller entries end (-1 until they are in), the program entry being listed
+     * (-1 before the first) and where that program's entries start; and the entry count before
+     * them, so a program that cannot be listed can be dropped.
+     */
+    bool list_programs;
+    int32_t controller_end;
+    int32_t program_entry;
+    int32_t program_start;
+    int program_elem_count;
+
     /*
      * Consecutive fragment responses that carried no payload.
      *
@@ -124,11 +156,16 @@ struct ab_tag_t {
      */
     int fragment_retry_count;
 
+    /* the next read asks the PLC for the variable's size, so it can be read in segments. */
+    bool size_probe;
+
     /* requests */
     // int abort_requested;
     int pre_write_read;
     int first_read;
     ab_request_p req;
+    /* the last finished request, kept so the next one does not allocate. */
+    ab_request_p spare_req;
     int offset;
 
     int allow_packing;

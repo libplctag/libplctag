@@ -1,0 +1,6 @@
+b tags=6400 rc=0 total_s=10 Create/prime:   190 / 172 ms reads=57600 unmatched=0
+b tags=12800 rc=0 total_s=12 Create/prime:   415 / 380 ms reads=115200 unmatched=0
+b tags=19200 rc=0 total_s=13 Create/prime:   849 / 719 ms reads=192000 unmatched=0
+b tags=25600 rc=0 total_s=14 Create/prime:   977 / 900 ms reads=256000 unmatched=0
+b tags=38400 rc=0 total_s=15 Create/prime:   1653 / 1609 ms reads=307849 unmatched=0
+DONE

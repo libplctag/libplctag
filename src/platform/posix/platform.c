@@ -45,6 +45,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <platform.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdint.h>
@@ -59,7 +60,9 @@
 #include <unistd.h>
 
 #include <libplctag/lib/libplctag.h>
+#include <utils/atomic_utils.h>
 #include <utils/debug.h>
+#include <utils/time_utils.h>
 
 
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__bsdi__) \
@@ -72,667 +75,70 @@
 
 
 /***************************************************************************
- ******************************* Memory ************************************
- **************************************************************************/
-
-
-/*
- * mem_alloc
- *
- * This is a wrapper around the platform's memory allocation routine.
- * It will zero out memory before returning it.
- *
- * It will return NULL on failure.
- */
-extern void *mem_alloc(int size) {
-    if(size <= 0) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Allocation size must be greater than zero bytes!");
-        return NULL;
-    }
-
-    return calloc((size_t)(unsigned int)size, 1);
-}
-
-
-/*
- * mem_realloc
- *
- * This is a wrapper around the platform's memory re-allocation routine.
- *
- * It will return NULL on failure.
- */
-extern void *mem_realloc(void *orig, int size) {
-    if(size <= 0) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "New allocation size must be greater than zero bytes!");
-        return NULL;
-    }
-
-    return realloc(orig, (size_t)(ssize_t)size);
-}
-
-
-/*
- * mem_free
- *
- * Free the allocated memory passed in.  If the passed pointer is
- * null, do nothing.
- */
-extern void mem_free(const void *mem) {
-    if(mem) { free((void *)mem); }
-}
-
-
-/*
- * mem_set
- *
- * set memory to the passed argument.
- */
-extern void mem_set(void *dest, int c, int size) {
-    if(!dest) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Destination pointer is NULL!");
-        return;
-    }
-
-    if(size <= 0) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Size to set must be a positive number!");
-        return;
-    }
-
-    // NOLINTNEXTLINE
-    memset(dest, c, (size_t)(ssize_t)size);
-}
-
-
-/*
- * mem_copy
- *
- * copy memory from one pointer to another for the passed number of bytes.
- */
-extern void mem_copy(void *dest, void *src, int size) {
-    if(!dest) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Destination pointer is NULL!");
-        return;
-    }
-
-    if(!src) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Source pointer is NULL!");
-        return;
-    }
-
-    if(size < 0) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Size to copy must be a positive number!");
-        return;
-    }
-
-    if(size == 0) {
-        /* nothing to do. */
-        return;
-    }
-
-    // NOLINTNEXTLINE
-    memcpy(dest, src, (size_t)(unsigned int)size);
-}
-
-
-/*
- * mem_move
- *
- * move memory from one pointer to another for the passed number of bytes.
- */
-extern void mem_move(void *dest, void *src, int size) {
-    if(!dest) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Destination pointer is NULL!");
-        return;
-    }
-
-    if(!src) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Source pointer is NULL!");
-        return;
-    }
-
-    if(size < 0) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Size to move must be a positive number!");
-        return;
-    }
-
-    if(size == 0) {
-        /* nothing to do. */
-        return;
-    }
-
-    // NOLINTNEXTLINE
-    memmove(dest, src, (size_t)(unsigned int)size);
-}
-
-
-int mem_cmp(void *src1, int src1_size, void *src2, int src2_size) {
-    if(!src1 || src1_size <= 0) {
-        if(!src2 || src2_size <= 0) {
-            /* both are NULL or zero length, but that is "equal" for our purposes. */
-            return 0;
-        } else {
-            /* first one is "less" than second. */
-            return -1;
-        }
-    } else {
-        if(!src2 || src2_size <= 0) {
-            /* first is "greater" than second */
-            return 1;
-        } else {
-            /* both pointers are non-NULL and the lengths are positive. */
-
-            /* short circuit the comparison if the blocks are different lengths */
-            if(src1_size != src2_size) { return (src1_size - src2_size); }
-
-            return memcmp(src1, src2, (size_t)(unsigned int)src1_size);
-        }
-    }
-}
-
-
-/***************************************************************************
- ******************************* Strings ***********************************
- **************************************************************************/
-
-
-/*
- * str_cmp
- *
- * Return -1, 0, or 1 depending on whether the first string is "less" than the
- * second, the same as the second, or "greater" than the second.  This routine
- * just passes through to POSIX strcmp.
- *
- * Handle edge cases when NULL or zero length strings are passed.
- */
-extern int str_cmp(const char *first, const char *second) {
-    int first_zero = !str_length(first);
-    int second_zero = !str_length(second);
-
-    if(first_zero) {
-        if(second_zero) {
-            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "NULL or zero length strings passed.");
-            return 0;
-        } else {
-            /* first is "less" than second. */
-            return -1;
-        }
-    } else {
-        if(second_zero) {
-            /* first is "more" than second. */
-            return 1;
-        } else {
-            /* both are non-zero length. */
-            return strcmp(first, second);
-        }
-    }
-}
-
-
-/*
- * str_cmp_i
- *
- * Returns -1, 0, or 1 depending on whether the first string is "less" than the
- * second, the same as the second, or "greater" than the second.  The comparison
- * is done case insensitive.
- *
- * Handle the usual edge cases.
- */
-extern int str_cmp_i(const char *first, const char *second) {
-    int first_zero = !str_length(first);
-    int second_zero = !str_length(second);
-
-    if(first_zero) {
-        if(second_zero) {
-            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "NULL or zero length strings passed.");
-            return 0;
-        } else {
-            /* first is "less" than second. */
-            return -1;
-        }
-    } else {
-        if(second_zero) {
-            /* first is "more" than second. */
-            return 1;
-        } else {
-            /* both are non-zero length. */
-            return strcasecmp(first, second);
-        }
-    }
-}
-
-
-/*
- * str_cmp_i_n
- *
- * Returns -1, 0, or 1 depending on whether the first string is "less" than the
- * second, the same as the second, or "greater" than the second.  The comparison
- * is done case insensitive.  Compares only the first count characters.
- *
- * It just passes this through to POSIX strncasecmp.
- */
-extern int str_cmp_i_n(const char *first, const char *second, int count) {
-    int first_zero = !str_length(first);
-    int second_zero = !str_length(second);
-
-    if(count < 0) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Illegal negative count!");
-        return -1;
-    }
-
-    if(count == 0) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Called with comparison count of zero!");
-        return 0;
-    }
-
-    if(first_zero) {
-        if(second_zero) {
-            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "NULL or zero length strings passed.");
-            return 0;
-        } else {
-            /* first is "less" than second. */
-            return -1;
-        }
-    } else {
-        if(second_zero) {
-            /* first is "more" than second. */
-            return 1;
-        } else {
-            /* both are non-zero length. */
-            return strncasecmp(first, second, (size_t)(unsigned int)count);
-        }
-    }
-    return strncasecmp(first, second, (size_t)(unsigned int)count);
-}
-
-
-/*
- * str_str_cmp_i
- *
- * Returns a pointer to the location of the needle string in the haystack string
- * or NULL if there is no match.  The comparison is done case-insensitive.
- *
- * Handle the usual edge cases.
- */
-extern char *str_str_cmp_i(const char *haystack, const char *needle) {
-    int haystack_zero = !str_length(haystack);
-    int needle_zero = !str_length(needle);
-
-    if(haystack_zero) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Haystack string is NULL or zero length.");
-        return NULL;
-    }
-
-    if(needle_zero) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Needle string is NULL or zero length.");
-        return NULL;
-    }
-
-    return strcasestr(haystack, needle);
-}
-
-
-/*
- * str_copy
- *
- * Returns
- */
-extern int str_copy(char *dst, int dst_size, const char *src) {
-    if(!dst) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Destination string pointer is NULL!");
-        return PLCTAG_ERR_NULL_PTR;
-    }
-
-    if(!src) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Source string pointer is NULL!");
-        return PLCTAG_ERR_NULL_PTR;
-    }
-
-    if(dst_size <= 0) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Destination size is negative or zero!");
-        return PLCTAG_ERR_TOO_SMALL;
-    }
-
-    /*
-     * Refuse rather than truncate.  strncpy() writes no terminator when the source fills the
-     * destination exactly, so a caller that ignored a truncation would be left holding an
-     * unterminated buffer -- every later str_length() or print of it runs off the end.  There
-     * is no safe partial result here, so do not produce one.
-     */
-    if(str_length(src) >= dst_size) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Source string of %d bytes does not fit a destination of %d bytes!",
-               str_length(src), dst_size);
-        return PLCTAG_ERR_TOO_LARGE;
-    }
-
-    // NOLINTNEXTLINE
-    strncpy(dst, src, (size_t)(unsigned int)dst_size);
-
-    return PLCTAG_STATUS_OK;
-}
-
-
-/*
- * str_length
- *
- * Return the length of the string.  If a null pointer is passed, return
- * null.
- */
-extern int str_length(const char *str) {
-    if(!str) { return 0; }
-
-    return (int)strlen(str);
-}
-
-
-/*
- * str_dup
- *
- * Copy the passed string and return a pointer to the copy.
- * The caller is responsible for freeing the memory.
- */
-extern char *str_dup(const char *str) {
-    if(!str) { return NULL; }
-
-    return strdup(str);
-}
-
-
-/*
- * str_to_int
- *
- * Convert the characters in the passed string into
- * an int.  Return an int in integer in the passed
- * pointer and a status from the function.
- */
-extern int str_to_int(const char *str, int *val) {
-    char *endptr;
-    long int tmp_val;
-
-    /*
-     * strtol() only ever sets errno, it never clears it, so a stale ERANGE left
-     * behind by any earlier library or system call would be read back below as
-     * this conversion's own failure. Clear it first so the check means something.
-     */
-    errno = 0;
-
-    tmp_val = strtol(str, &endptr, 0);
-
-    if(errno == ERANGE && (tmp_val == LONG_MAX || tmp_val == LONG_MIN)) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "strtol returned %ld with errno %d", tmp_val, errno);
-        return -1;
-    }
-
-    if(endptr == str) { return -1; }
-
-    /*
-     * long is wider than int on most 64-bit platforms, so strtol() happily returns values
-     * that do not survive the cast.  Without this check "4294967296" converts to zero on
-     * LP64 and the caller has no way to tell that from a real zero.  Reject instead.
-     */
-    if(tmp_val > (long int)INT_MAX || tmp_val < (long int)INT_MIN) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Value %ld does not fit in an int!", tmp_val);
-        return -1;
-    }
-
-    *val = (int)tmp_val;
-
-    return 0;
-}
-
-
-extern int str_to_float(const char *str, float *val) {
-    char *endptr;
-    float tmp_val;
-
-    /*
-     * See str_to_int() above. This one matters more: the ERANGE test also covers
-     * underflow-to-zero, so a stale ERANGE would reject a plain "0" as an error.
-     */
-    errno = 0;
-
-    tmp_val = strtof(str, &endptr);
-
-    if(errno == ERANGE && (tmp_val == HUGE_VALF || tmp_val == -HUGE_VALF || tmp_val == 0)) { return -1; }
-
-    if(endptr == str) { return -1; }
-
-    /* FIXME - this will truncate long values. */
-    *val = tmp_val;
-
-    return 0;
-}
-
-
-extern char **str_split(const char *str, const char *sep) {
-    int sub_str_count = 0;
-    int size = 0;
-    const char *sub;
-    const char *tmp;
-    char **res;
-
-    /* first, count the sub strings */
-    tmp = str;
-    sub = strstr(tmp, sep);
-
-    while(sub && *sub) {
-        /* separator could be at the front, ignore that. */
-        if(sub != tmp) { sub_str_count++; }
-
-        tmp = sub + str_length(sep);
-        sub = strstr(tmp, sep);
-    }
-
-    if(tmp && *tmp && (!sub || !*sub)) { sub_str_count++; }
-
-    /* calculate total size for string plus pointers */
-    size = ((int)sizeof(char *) * (sub_str_count + 1) + str_length(str) + 1);
-
-    /* allocate enough memory */
-    res = mem_alloc(size);
-
-    if(!res) { return NULL; }
-
-    /* calculate the beginning of the string */
-    tmp = (char *)res + sizeof(char *) * (size_t)(sub_str_count + 1);
-
-    /* copy the string into the new buffer past the first part with the array of char pointers. */
-    str_copy((char *)tmp, (int)(size - ((char *)tmp - (char *)res)), str);
-
-    /* set up the pointers */
-    sub_str_count = 0;
-    sub = strstr(tmp, sep);
-
-    while(sub && *sub) {
-        /* separator could be at the front, ignore that. */
-        if(sub != tmp) {
-            /* store the pointer */
-            res[sub_str_count] = (char *)tmp;
-
-            sub_str_count++;
-        }
-
-        /* zero out the separator chars */
-        mem_set((char *)sub, 0, str_length(sep));
-
-        /* point past the separator (now zero) */
-        tmp = sub + str_length(sep);
-
-        /* find the next separator */
-        sub = strstr(tmp, sep);
-    }
-
-    /* if there is a chunk at the end, store it. */
-    if(tmp && *tmp && (!sub || !*sub)) { res[sub_str_count] = (char *)tmp; }
-
-    return res;
-}
-
-
-char *str_concat_impl(int num_args, ...) {
-    va_list arg_list;
-    int total_length = 0;
-    char *result = NULL;
-    char *tmp = NULL;
-
-    /* first loop to find the length */
-    va_start(arg_list, num_args);
-    for(int i = 0; i < num_args; i++) {
-        tmp = va_arg(arg_list, char *);
-        if(tmp) { total_length += str_length(tmp); }
-    }
-    va_end(arg_list);
-
-    /* make a buffer big enough */
-    total_length += 1;
-
-    result = mem_alloc(total_length);
-    if(!result) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_ERROR, 0, "Unable to allocate new string buffer!");
-        return NULL;
-    }
-
-    /* loop to copy the strings */
-    result[0] = 0;
-    va_start(arg_list, num_args);
-    for(int i = 0; i < num_args; i++) {
-        tmp = va_arg(arg_list, char *);
-        if(tmp) {
-            int len = str_length(result);
-            str_copy(&result[len], total_length - len, tmp);
-        }
-    }
-    va_end(arg_list);
-
-    return result;
-}
-
-
-/***************************************************************************
  ******************************* Mutexes ***********************************
  **************************************************************************/
 
-struct mutex_t {
-    pthread_mutex_t p_mutex;
-    int initialized;
-};
-
-int mutex_create(mutex_p *m) {
+int mutex_init(mutex_p m) {
     pthread_mutexattr_t mutex_attribs;
+    int rc = PLCTAG_STATUS_OK;
 
-    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Starting.");
-
-    if(*m) { pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Called with non-NULL pointer!"); }
-
-    *m = (struct mutex_t *)mem_alloc(sizeof(struct mutex_t));
-
-    if(!*m) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_ERROR, 0, "null mutex pointer.");
-        return PLCTAG_ERR_NULL_PTR;
-    }
+    if(!m) { return PLCTAG_ERR_NULL_PTR; }
 
     /* set up for recursive locking. */
     pthread_mutexattr_init(&mutex_attribs);
     pthread_mutexattr_settype(&mutex_attribs, PTHREAD_MUTEX_RECURSIVE);
 
-    if(pthread_mutex_init(&((*m)->p_mutex), &mutex_attribs)) {
-        pthread_mutexattr_destroy(&mutex_attribs);
-        mem_free(*m);
-        *m = NULL;
+    if(pthread_mutex_init(&(m->p_mutex), &mutex_attribs)) {
         pdebug(DEBUG_MODULE_PLATFORM, DEBUG_ERROR, 0, "Error initializing mutex.");
-        return PLCTAG_ERR_MUTEX_INIT;
+        rc = PLCTAG_ERR_MUTEX_INIT;
+    } else {
+        m->initialized = true;
     }
-
-    (*m)->initialized = 1;
 
     pthread_mutexattr_destroy(&mutex_attribs);
 
-    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Done creating mutex %p.", *m);
-
-    return PLCTAG_STATUS_OK;
+    return rc;
 }
 
 
-int mutex_lock_impl(const char *func, int line, mutex_p m) {
-    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "locking mutex %p, called from %s:%d.", m, func, line);
+void mutex_lock_impl(const char *func, int line, mutex_p m) {
+    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "locking mutex %p, called from %s:%d.", (void *)m, func, line);
 
-    if(!m) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "null mutex pointer.");
-        return PLCTAG_ERR_NULL_PTR;
-    }
-
-    if(!m->initialized) { return PLCTAG_ERR_MUTEX_INIT; }
-
+    /* a recursive mutex fails only on a bad mutex or too much recursion; both are bugs. */
     if(pthread_mutex_lock(&(m->p_mutex))) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "error locking mutex.");
-        return PLCTAG_ERR_MUTEX_LOCK;
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_ERROR, 0, "Error locking mutex %p, called from %s:%d!", (void *)m, func, line);
     }
-
-    return PLCTAG_STATUS_OK;
 }
 
 
 int mutex_try_lock_impl(const char *func, int line, mutex_p m) {
-    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "trying to lock mutex %p, called from %s:%d.", m, func, line);
+    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "trying to lock mutex %p, called from %s:%d.", (void *)m, func, line);
 
-    if(!m) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "null mutex pointer.");
-        return PLCTAG_ERR_NULL_PTR;
-    }
-
-    if(!m->initialized) { return PLCTAG_ERR_MUTEX_INIT; }
-
-    if(pthread_mutex_trylock(&(m->p_mutex))) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "error locking mutex.");
-        return PLCTAG_ERR_MUTEX_LOCK;
-    }
-
-    /*pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0,"Done.");*/
-
-    return PLCTAG_STATUS_OK;
+    return pthread_mutex_trylock(&(m->p_mutex)) ? PLCTAG_ERR_MUTEX_LOCK : PLCTAG_STATUS_OK;
 }
 
 
 int mutex_unlock_impl(const char *func, int line, mutex_p m) {
-    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "unlocking mutex %p, called from %s:%d.", m, func, line);
+    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "unlocking mutex %p, called from %s:%d.", (void *)m, func, line);
 
-    if(!m) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "null mutex pointer.");
-        return PLCTAG_ERR_NULL_PTR;
-    }
-
-    if(!m->initialized) { return PLCTAG_ERR_MUTEX_INIT; }
-
+    /* a recursive mutex reports EPERM when this thread does not hold it. */
     if(pthread_mutex_unlock(&(m->p_mutex))) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "error unlocking mutex.");
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Unable to unlock mutex %p, called from %s:%d!", (void *)m, func, line);
         return PLCTAG_ERR_MUTEX_UNLOCK;
     }
-
-    // pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0,"Done.");
 
     return PLCTAG_STATUS_OK;
 }
 
 
-int mutex_destroy(mutex_p *m) {
-    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Starting to destroy mutex %p.", m);
+void mutex_destroy(mutex_p m) {
+    if(!m || !m->initialized) { return; }
 
-    if(!m || !*m) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "null mutex pointer.");
-        return PLCTAG_ERR_NULL_PTR;
+    if(pthread_mutex_destroy(&(m->p_mutex))) {
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Error destroying mutex %p.", (void *)m);
     }
 
-    if(pthread_mutex_destroy(&((*m)->p_mutex))) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "error while attempting to destroy mutex.");
-        return PLCTAG_ERR_MUTEX_DESTROY;
-    }
-
-    mem_free(*m);
-
-    *m = NULL;
-
-    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Done.");
-
-    return PLCTAG_STATUS_OK;
+    m->initialized = false;
 }
 
 
@@ -784,31 +190,6 @@ extern int thread_create(thread_p *t, thread_func_t func, int stacksize, void *a
 
 
 /*
- * platform_thread_stop()
- *
- * Stop the current thread.  Does not take arguments.  Note: the thread
- * ends completely and this function does not return!
- */
-void thread_stop(void) { pthread_exit((void *)0); }
-
-
-/*
- * thread_kill()
- *
- * Kill another thread.
- */
-
-void thread_kill(thread_p t) {
-    if(t) {
-#ifdef __ANDROID__
-        pthread_kill(t->p_thread, 0);
-#else
-        pthread_cancel(t->p_thread);
-#endif /* __ANDROID__ */
-    }
-}
-
-/*
  * thread_join()
  *
  * Wait for the argument thread to stop and then continue.
@@ -840,19 +221,6 @@ int thread_join(thread_p t) {
     }
 
     pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Done.");
-
-    return PLCTAG_STATUS_OK;
-}
-
-
-/*
- * thread_detach
- *
- * Detach the thread.  You cannot call thread_join on a detached thread!
- */
-
-extern int thread_detach(void) {
-    pthread_detach(pthread_self());
 
     return PLCTAG_STATUS_OK;
 }
@@ -997,8 +365,9 @@ int cond_create(cond_p *c) {
 int cond_wait_impl(const char *func, int line_num, cond_p c, int timeout_ms) {
     int rc = PLCTAG_STATUS_OK;
     int64_t start_time = time_ms();
-    int64_t end_time = start_time + timeout_ms;
+    int64_t end_time = 0;
     struct timespec timeout;
+    struct timespec wall;
 
     pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Starting. Called from %s:%d.", func, line_num);
 
@@ -1022,8 +391,12 @@ int cond_wait_impl(const char *func, int line_num, cond_p c, int timeout_ms) {
     /*
      * set up timeout.
      *
-     * NOTE: the time is _ABSOLUTE_!  This is not a relative delay.
+     * NOTE: the time is _ABSOLUTE_ on CLOCK_REALTIME, the clock pthread_cond_timedwait() uses
+     * by default.  time_ms() is monotonic, so it cannot be used here.
      */
+    clock_gettime(CLOCK_REALTIME, &wall);
+    end_time = ((int64_t)wall.tv_sec * 1000) + ((int64_t)wall.tv_nsec / 1000000) + timeout_ms;
+
     timeout.tv_sec = (time_t)(end_time / 1000);
     timeout.tv_nsec = (long)1000000 * (long)(end_time % 1000);
 
@@ -1186,12 +559,38 @@ struct sock_t {
     int wake_read_fd;
     int wake_write_fd;
     int port;
+    atomic_bool wake_pending; /* see socket_wake() */
 };
 
 
 static int sock_create_event_wakeup_channel(sock_p sock);
+static void socket_set_cloexec(int fd);
+static int32_t wait_on_fds(struct pollfd *fds, nfds_t num_fds, int timeout_ms);
 
 #define MAX_IPS (8)
+
+
+/*
+ * Keep socket descriptors out of child processes.
+ *
+ * A descriptor without FD_CLOEXEC survives fork()/exec(), so a child process
+ * holds the connection open after this process closes it.  SOCK_CLOEXEC sets
+ * the flag atomically where it exists; macOS has no SOCK_CLOEXEC, so there
+ * the flag is set right after creation and a fork() from another thread in
+ * between still leaks the descriptor.
+ */
+static void socket_set_cloexec(int fd) {
+    int flags = fcntl(fd, F_GETFD, 0);
+
+    if(flags < 0) {
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Unable to get descriptor flags, errno: %d", errno);
+        return;
+    }
+
+    if(fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Unable to set FD_CLOEXEC, errno: %d", errno);
+    }
+}
 
 extern int socket_create(sock_p *s) {
     int32_t rc = PLCTAG_STATUS_OK;
@@ -1213,6 +612,7 @@ extern int socket_create(sock_p *s) {
     (*s)->fd = INVALID_SOCKET;
     (*s)->wake_read_fd = INVALID_SOCKET;
     (*s)->wake_write_fd = INVALID_SOCKET;
+    atomic_set_bool(&(*s)->wake_pending, false);
 
     pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Setting up wake pipe.");
     rc = sock_create_event_wakeup_channel((*s));
@@ -1241,7 +641,11 @@ int socket_connect_tcp_start(sock_p s, const char *host, int port) {
     pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Starting.");
 
     /* Open a socket for communication with the gateway. */
+#ifdef SOCK_CLOEXEC
+    fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+#else
     fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#endif
 
     pdebug(DEBUG_MODULE_PLATFORM, DEBUG_INFO, 0, "socket() created fd=%d", fd);
 
@@ -1250,6 +654,10 @@ int socket_connect_tcp_start(sock_p s, const char *host, int port) {
         pdebug(DEBUG_MODULE_PLATFORM, DEBUG_ERROR, 0, "Socket creation failed, errno: %d", errno);
         return PLCTAG_ERR_OPEN;
     }
+
+#ifndef SOCK_CLOEXEC
+    socket_set_cloexec(fd);
+#endif
 
     /* set up our socket to allow reuse if we crash suddenly. */
     sock_opt = 1;
@@ -1272,10 +680,10 @@ int socket_connect_tcp_start(sock_p s, const char *host, int port) {
 #endif
 
     /* NOTE: We do NOT set SO_RCVTIMEO or SO_SNDTIMEO here because:
-     * 1. We use non-blocking mode with select() for timeout handling
-     * 2. SO_RCVTIMEO + non-blocking mode can cause select() to not report readability correctly
-     * 3. select() provides finer control over timeout behavior than SO_RCVTIMEO/SO_SNDTIMEO
-     * Instead, timeout handling is done via select() in socket_wait_event() and socket_read()
+     * 1. We use non-blocking mode with poll() for timeout handling
+     * 2. SO_RCVTIMEO + non-blocking mode can cause poll() to not report readability correctly
+     * 3. poll() provides finer control over timeout behavior than SO_RCVTIMEO/SO_SNDTIMEO
+     * Instead, timeout handling is done via poll() in socket_wait_event() and socket_read()
      */
 
     /* make the socket non-blocking. */
@@ -1405,11 +813,69 @@ int socket_connect_tcp_start(sock_p s, const char *host, int port) {
 }
 
 
+/*
+ * Wait for events on a small set of descriptors.
+ *
+ * poll() and not select(): a POSIX fd_set is a bitmap indexed by descriptor value, so
+ * FD_SET() with a descriptor at or above FD_SETSIZE writes past the object.  Each
+ * connection here holds three descriptors -- the socket and both ends of the wake
+ * channel -- so a host application with its own open files reaches that limit long
+ * before it has many PLCs.  poll() accepts descriptor values of any magnitude.
+ *
+ * A signal delivered to the calling thread is the host application's business and not
+ * an error in ours, so EINTR is retried against the original deadline.
+ *
+ * Returns the number of ready descriptors, zero on timeout, or a negative status code.
+ * poll() reports a bad descriptor as POLLNVAL in revents rather than as an error, so
+ * callers must check for it.
+ */
+static int32_t wait_on_fds(struct pollfd *fds, nfds_t num_fds, int timeout_ms) {
+    int64_t deadline = time_ms() + (int64_t)timeout_ms;
+
+    while(1) {
+        int32_t poll_rc = (int32_t)poll(fds, num_fds, timeout_ms);
+
+        if(poll_rc >= 0) { return poll_rc; }
+
+        if(errno == EINTR) {
+            int64_t remaining_ms = deadline - time_ms();
+
+            if(remaining_ms <= 0) {
+                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "poll() was interrupted by a signal and the timeout expired.");
+                return 0;
+            }
+
+            timeout_ms = (int)remaining_ms;
+
+            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "poll() was interrupted by a signal, retrying with %d ms left.",
+                   timeout_ms);
+            continue;
+        }
+
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "poll() failed with errno %d (%s)!", errno, strerror(errno));
+
+        switch(errno) {
+            /*
+             * EFAULT means the descriptor array is not in accessible address space and
+             * EINVAL means more descriptors than the process limit allows.  Both are
+             * programming errors here rather than anything the PLC did.
+             */
+            case EFAULT:
+            case EINVAL: return PLCTAG_ERR_BAD_PARAM;
+
+            /* no memory for the kernel's internal tables. */
+            case ENOMEM: return PLCTAG_ERR_NO_MEM;
+
+            default: return PLCTAG_ERR_BAD_STATUS;
+        }
+    }
+}
+
+
 int socket_connect_tcp_check(sock_p sock, int timeout_ms) {
     int rc = PLCTAG_STATUS_OK;
-    fd_set write_set;
-    struct timeval tv;
-    int select_rc = 0;
+    struct pollfd pfd;
+    int32_t poll_rc = 0;
     int sock_err = 0;
     socklen_t sock_err_len = (socklen_t)(sizeof(sock_err));
 
@@ -1421,64 +887,37 @@ int socket_connect_tcp_check(sock_p sock, int timeout_ms) {
         return PLCTAG_ERR_NULL_PTR;
     }
 
-    /* wait for the socket to be ready. */
-    tv.tv_sec = (time_t)(timeout_ms / 1000);
-    tv.tv_usec = (suseconds_t)(timeout_ms % 1000) * (suseconds_t)(1000);
+    /* a connect still in progress completes by making the socket writable. */
+    pfd.fd = sock->fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
 
-    FD_ZERO(&write_set);
+    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "socket_connect_tcp_check: polling fd=%d with timeout_ms=%d", sock->fd,
+           timeout_ms);
 
-    FD_SET(sock->fd, &write_set);
+    poll_rc = wait_on_fds(&pfd, 1, timeout_ms);
 
-    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "socket_connect_tcp_check: calling select() on fd=%d with timeout_ms=%d",
-           sock->fd, timeout_ms);
-    select_rc = select(sock->fd + 1, NULL, &write_set, NULL, &tv);
+    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "socket_connect_tcp_check: poll() returned %" PRId32 ", revents=0x%x", poll_rc,
+           pfd.revents);
 
-    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "socket_connect_tcp_check: select() returned %d, write_set fd_isset=%d",
-           select_rc, FD_ISSET(sock->fd, &write_set));
+    if(poll_rc < 0) { return (int)poll_rc; }
 
-    if(select_rc == 1) {
-        if(FD_ISSET(sock->fd, &write_set)) {
-            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Socket is probably connected.");
-        } else {
-            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "select() returned but socket is not connected!");
-            return PLCTAG_ERR_BAD_REPLY;
-        }
-    } else if(select_rc == 0) {
+    if(poll_rc == 0) {
         pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Socket connection not done yet.");
         return PLCTAG_ERR_TIMEOUT;
-    } else {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "select() returned status %d!", select_rc);
-
-        switch(errno) {
-            case EBADF: /* bad file descriptor */
-                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Bad file descriptor used in select()!");
-                return PLCTAG_ERR_OPEN;
-                break;
-
-            case EINTR: /* signal was caught, this should not happen! */
-                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "A signal was caught in select() and this should not happen!");
-                return PLCTAG_ERR_OPEN;
-                break;
-
-            case EINVAL: /* number of FDs was negative or exceeded the max allowed. */
-                pdebug(
-                    DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0,
-                    "The number of fds passed to select() was negative or exceeded the allowed limit or the timeout is invalid!");
-                return PLCTAG_ERR_OPEN;
-                break;
-
-            case ENOMEM: /* No mem for internal tables. */
-                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Insufficient memory for select() to run!");
-                return PLCTAG_ERR_NO_MEM;
-                break;
-
-            default:
-                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Unexpected socket err %d!", errno);
-                return PLCTAG_ERR_OPEN;
-                break;
-        }
     }
 
+    if(pfd.revents & POLLNVAL) {
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Socket fd=%d is not a valid descriptor!", sock->fd);
+        return PLCTAG_ERR_OPEN;
+    }
+
+    /*
+     * A connect that failed sets POLLERR or POLLHUP, with or without POLLOUT.  Both cases
+     * are left to the SO_ERROR check below, which has the actual reason -- the caller needs
+     * that and not "the socket is not writable".
+     */
+    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Socket is ready, checking the connection result.");
     /* now make absolutely sure that the connection is ready. */
     /* Use getsockopt to check socket connection status (standard POSIX method) */
     rc = getsockopt(sock->fd, SOL_SOCKET, SO_ERROR, &sock_err, &sock_err_len);
@@ -1542,11 +981,10 @@ static inline void log_event_bits(const char *prefix, int bits) {
 
 int socket_wait_event(sock_p sock, int events, int timeout_ms) {
     int result = SOCK_EVENT_NONE;
-    fd_set read_set;
-    fd_set write_set;
-    fd_set err_set;
-    int max_fd = 0;
-    int num_sockets = 0;
+    struct pollfd pfds[2];
+    nfds_t num_fds = 0;
+    int32_t main_fd_idx = -1;
+    int32_t poll_rc = 0;
 
     pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Starting.");
 
@@ -1566,92 +1004,110 @@ int socket_wait_event(sock_p sock, int events, int timeout_ms) {
         return PLCTAG_ERR_BAD_PARAM;
     }
 
-    /* set up fd sets */
-    FD_ZERO(&read_set);
-    FD_ZERO(&write_set);
-    FD_ZERO(&err_set);
-
-    /* add the wake fd - defensive check for valid socket */
+    /*
+     * Index 0 is always the wake channel.  Index 1 is the main socket, and only when it
+     * is open -- it is closed and reopened across reconnects, and waiting on the wake
+     * channel alone is a valid state.
+     *
+     * POLLERR, POLLHUP and POLLNVAL are reported whether or not they were asked for, so
+     * there is no equivalent of the old error fd_set to set up.
+     */
     if(sock->wake_read_fd == INVALID_SOCKET) {
         pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Wake socket is invalid, cannot wait for events!");
         return PLCTAG_ERR_BAD_CONFIG;
     }
 
-    FD_SET(sock->wake_read_fd, &read_set);
+    pfds[0].fd = sock->wake_read_fd;
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    num_fds = 1;
 
-    /* Only monitor main socket if it's valid (it may be closed during reconnection) */
     if(sock->fd != INVALID_SOCKET) {
-        /* calculate the maximum fd */
-        max_fd = (sock->fd > sock->wake_read_fd ? sock->fd : sock->wake_read_fd);
+        pfds[1].fd = sock->fd;
+        pfds[1].events = 0;
+        pfds[1].revents = 0;
 
-        /* we always want to know about errors. */
-        FD_SET(sock->fd, &err_set);
-
-        /* add more depending on the mask. */
-        if(events & SOCK_EVENT_CAN_READ) {
-            FD_SET(sock->fd, &read_set);
-            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Adding sock->fd=%d to read_set for SOCK_EVENT_CAN_READ", sock->fd);
+        /*
+         * POLLIN is requested for SOCK_EVENT_DISCONNECT as well as for SOCK_EVENT_CAN_READ.
+         * A peer that half-closes makes the socket readable at end of file without raising
+         * POLLHUP, so the zero-length read below is the only notice of it, and that read
+         * never happens unless POLLIN was asked for.  Reporting CAN_READ stays gated on the
+         * caller wanting it.
+         */
+        if(events & (SOCK_EVENT_CAN_READ | SOCK_EVENT_DISCONNECT)) {
+            pfds[1].events |= POLLIN;
+            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Polling sock->fd=%d for POLLIN.", sock->fd);
         }
 
         if((events & SOCK_EVENT_CONNECT) || (events & SOCK_EVENT_CAN_WRITE)) {
-            FD_SET(sock->fd, &write_set);
+            pfds[1].events |= POLLOUT;
             pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0,
-                   "Adding sock->fd=%d to write_set for SOCK_EVENT_CONNECT or SOCK_EVENT_CAN_WRITE", sock->fd);
+                   "Polling sock->fd=%d for POLLOUT for SOCK_EVENT_CONNECT or SOCK_EVENT_CAN_WRITE", sock->fd);
         }
 
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Main socket fd=%d is valid, max_fd=%d, wake_read_fd=%d", sock->fd, max_fd,
-               sock->wake_read_fd);
+        main_fd_idx = 1;
+        num_fds = 2;
+
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Main socket fd=%d is valid, wake_read_fd=%d", sock->fd, sock->wake_read_fd);
     } else {
         /* Main socket invalid or closed - only wake socket will be monitored (valid for reconnection/idle) */
-        max_fd = sock->wake_read_fd;
         pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Main socket is INVALID, using only wake_read_fd=%d", sock->wake_read_fd);
     }
 
-    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "events=0x%x, max_fd=%d, sock->fd=%d, timeout_ms=%d, calling select()", events,
-           max_fd, sock->fd, timeout_ms);
+    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "events=0x%x, sock->fd=%d, timeout_ms=%d, calling poll()", events, sock->fd,
+           timeout_ms);
 
-    /* calculate the timeout. */
-    if(timeout_ms > 0) {
-        struct timeval tv;
+    poll_rc = wait_on_fds(&pfds[0], num_fds, timeout_ms);
 
-        tv.tv_sec = (time_t)(timeout_ms / 1000);
-        tv.tv_usec = (suseconds_t)(timeout_ms % 1000) * (suseconds_t)(1000);
+    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "poll() returned %" PRId32 " for sock->fd=%d", poll_rc, sock->fd);
 
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "calling select with timeout tv_sec=%ld tv_usec=%ld", tv.tv_sec, tv.tv_usec);
-        num_sockets = select(max_fd + 1, &read_set, &write_set, &err_set, &tv);
-    } else {
-        struct timeval tv = {0, 0};
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "calling select with zero timeout (poll)");
-        num_sockets = select(max_fd + 1, &read_set, &write_set, &err_set, &tv);
-    }
+    if(poll_rc < 0) { return (int)poll_rc; }
 
-    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "select() returned num_sockets=%d for sock->fd=%d", num_sockets, sock->fd);
-
-    if(num_sockets == 0) {
+    if(poll_rc == 0) {
         result |= (events & SOCK_EVENT_TIMEOUT);
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "select() timed out, returning TIMEOUT event");
-    } else if(num_sockets > 0) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "num_sockets (%d) > 0, checking ready fds. sock->fd=%d, wake_read_fd=%d",
-               num_sockets, sock->fd, sock->wake_read_fd);
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "poll() timed out, returning TIMEOUT event");
+    } else {
+        int16_t main_revents = (main_fd_idx >= 0 ? pfds[main_fd_idx].revents : (int16_t)0);
+
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "poll() reported %" PRId32 " ready, wake revents=0x%x, main revents=0x%x",
+               poll_rc, pfds[0].revents, main_revents);
 
         /* was there a wake up? */
-        int wake_isset = FD_ISSET(sock->wake_read_fd, &read_set);
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "FD_ISSET(wake_read_fd=%d, read_set)=%d", sock->wake_read_fd, wake_isset);
-        if(wake_isset) {
-            char buf[32];
+        if(pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+            char buf[128];
+            int32_t bytes_read = 0;
 
-            /* empty the socket. */
-            while((int)read(sock->wake_read_fd, &buf[0], sizeof(buf)) > 0) {}
+            /* empty the channel: a read that does not fill the buffer has taken everything. */
+            do { bytes_read = (int32_t)read(sock->wake_read_fd, &buf[0], sizeof(buf)); } while(bytes_read == (int32_t)sizeof(buf));
+
+            /* cleared after the drain, so a byte written from here on stays for the next poll. */
+            atomic_set_bool(&sock->wake_pending, false);
 
             pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Socket woken up.");
             result |= (events & SOCK_EVENT_WAKE_UP);
+
+            /*
+             * Zero is end of file on the wake channel and not an empty one.  Once the write
+             * end is gone the read end stays readable forever, so swallowing the zero spins
+             * this thread at full speed on every call.  Report it and let the caller tear
+             * the socket down.
+             */
+            if(bytes_read == 0) {
+                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Wake channel closed (read returned 0)!");
+                result |= (events & SOCK_EVENT_DISCONNECT);
+            } else if(bytes_read < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Wake channel read error %d!", errno);
+                result |= (events & SOCK_EVENT_DISCONNECT);
+            }
         }
 
-        /* is read ready for the main fd? Guard against INVALID_SOCKET (-1) which causes undefined behavior in FD_ISSET */
-        int read_isset = (sock->fd != INVALID_SOCKET) ? FD_ISSET(sock->fd, &read_set) : 0;
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "FD_ISSET(sock->fd=%d, read_set)=%d", sock->fd, read_isset);
-
-        if(sock->fd != INVALID_SOCKET && read_isset) {
+        /* is read ready for the main fd? */
+        if((main_revents & POLLIN) && (events & SOCK_EVENT_CAN_READ)) {
+            /* the caller's read finds EOF or an error itself (socket_read returns PLCTAG_ERR_READ); a peek is a wasted call. */
+            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Socket can read.");
+            result |= SOCK_EVENT_CAN_READ;
+        } else if(main_revents & POLLIN) {
+            /* only the disconnect was asked for: a half-close shows as readable at EOF, so look. */
             char buf;
             int byte_read = 0;
 
@@ -1673,20 +1129,28 @@ int socket_wait_event(sock_p sock, int events, int timeout_ms) {
             }
         }
 
-        /* is write ready for the main fd? Guard against INVALID_SOCKET (-1) */
-        int write_isset = (sock->fd != INVALID_SOCKET) ? FD_ISSET(sock->fd, &write_set) : 0;
-
-        if(sock->fd != INVALID_SOCKET && write_isset) {
+        /* is write ready for the main fd? */
+        if(main_revents & POLLOUT) {
             pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Socket can write or just connected.");
             result |= ((events & SOCK_EVENT_CAN_WRITE) | (events & SOCK_EVENT_CONNECT));
         }
 
-        /* is there an error? Guard against INVALID_SOCKET (-1) */
-        int err_isset = (sock->fd != INVALID_SOCKET) ? FD_ISSET(sock->fd, &err_set) : 0;
+        /*
+         * The peer closing is not an error.  poll() reports it as POLLHUP whether or not
+         * POLLIN was requested, so a caller waiting only for writability still learns of it.
+         */
+        if(main_revents & POLLHUP) {
+            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Peer hung up on fd=%d.", sock->fd);
+            result |= (events & SOCK_EVENT_DISCONNECT);
+        }
 
-        if(sock->fd != INVALID_SOCKET && err_isset) {
-            /* On some platforms, FD_ISSET on err_set can return true spuriously.
-             * Verify the error is real by checking SO_ERROR. */
+        if(main_revents & POLLNVAL) {
+            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Socket fd=%d is not a valid descriptor!", sock->fd);
+            result |= (events & SOCK_EVENT_ERROR);
+        }
+
+        if(main_revents & POLLERR) {
+            /* POLLERR can be set with no pending error, so SO_ERROR decides. */
             int sock_error = 0;
             socklen_t sock_error_len = sizeof(sock_error);
 
@@ -1696,9 +1160,8 @@ int socket_wait_event(sock_p sock, int events, int timeout_ms) {
                     pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Socket has real error %d!", sock_error);
                     result |= (events & SOCK_EVENT_ERROR);
                 } else {
-                    /* FD_ISSET was spurious - there's no actual error */
-                    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0,
-                           "FD_ISSET indicated error but SO_ERROR is 0 (spurious error flag).");
+                    /* POLLERR was spurious - there's no actual error */
+                    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "POLLERR was set but SO_ERROR is 0 (spurious error flag).");
                 }
             } else {
                 /* Failed to get socket error state, assume there's an error */
@@ -1708,40 +1171,7 @@ int socket_wait_event(sock_p sock, int events, int timeout_ms) {
         }
 
         pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "After all checks, result=0x%x", result);
-    } else {
-        /* error */
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "select() returned status %d!", num_sockets);
-
-        switch(errno) {
-            case EBADF: /* bad file descriptor */
-                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Bad file descriptor used in select()!");
-                return PLCTAG_ERR_BAD_PARAM;
-                break;
-
-            case EINTR: /* signal was caught, this should not happen! */
-                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "A signal was caught in select() and this should not happen!");
-                return PLCTAG_ERR_BAD_CONFIG;
-                break;
-
-            case EINVAL: /* number of FDs was negative or exceeded the max allowed. */
-                pdebug(
-                    DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0,
-                    "The number of fds passed to select() was negative or exceeded the allowed limit or the timeout is invalid!");
-                return PLCTAG_ERR_BAD_PARAM;
-                break;
-
-            case ENOMEM: /* No mem for internal tables. */
-                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Insufficient memory for select() to run!");
-                return PLCTAG_ERR_NO_MEM;
-                break;
-
-            default:
-                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Unexpected socket err %d!", errno);
-                return PLCTAG_ERR_BAD_STATUS;
-                break;
-        }
     }
-
     pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Done.");
 
     pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0,
@@ -1763,6 +1193,13 @@ int socket_wait_event(sock_p sock, int events, int timeout_ms) {
 }
 
 
+/*
+ * A wake writes to the wake channel only when none is already pending, so a busy handler is
+ * not sent one byte per caller.  The flag is cleared just after the channel is drained, and the
+ * handler scans its work after every wait, so a wake that finds the flag set and skips its byte
+ * still has its work seen.  Cleared before the drain, the drain could swallow a byte written
+ * after the clear and leave the flag set with nothing in the channel.
+ */
 int socket_wake(sock_p sock) {
     int rc = PLCTAG_STATUS_OK;
     const char dummy_data[] = "Dummy data.";
@@ -1775,13 +1212,16 @@ int socket_wake(sock_p sock) {
     }
 
     /* The wake pipe is independent of the TCP connection state.
-     * Write to the wake pipe to interrupt the handler thread's select() call.
+     * Write to the wake pipe to interrupt the handler thread's poll() call.
      * This works regardless of whether the TCP connection is open.
      * Check that the wake pipe is valid before writing to it. */
     if(sock->wake_write_fd == INVALID_SOCKET) {
         pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Wake pipe not yet initialized, skipping wake.");
         return PLCTAG_STATUS_OK;
     }
+
+    /* the handler has a wake it has not read yet. */
+    if(atomic_compare_and_set_bool(&sock->wake_pending, false, true)) { return PLCTAG_STATUS_OK; }
 
     // rc = (int)write(sock->wake_write_fd, &dummy_data[0], sizeof(dummy_data));
 #ifdef BSD_OS_TYPE
@@ -1813,6 +1253,9 @@ int socket_wake(sock_p sock) {
             sock->wake_write_fd = INVALID_SOCKET;
             return PLCTAG_STATUS_OK;
         }
+
+        /* no byte went out, so the next wake must try again. */
+        atomic_set_bool(&sock->wake_pending, false);
 
         return PLCTAG_ERR_WRITE;
     }
@@ -1860,7 +1303,7 @@ int socket_read(sock_p s, uint8_t *buf, int size, int timeout_ms) {
     if(rc < 0) {
         if(errno == EAGAIN || errno == EWOULDBLOCK) {
             if(timeout_ms > 0) {
-                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_INFO, 0, "Would block, will wait for select() on fd=%d", s->fd);
+                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_INFO, 0, "Would block, will wait for poll() on fd=%d", s->fd);
             } else {
                 pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Read resulted in no data.");
             }
@@ -1872,6 +1315,8 @@ int socket_read(sock_p s, uint8_t *buf, int size, int timeout_ms) {
         }
     } else if(rc == 0) {
         pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Connection closed by peer (read returned 0) on fd=%d", s->fd);
+        /* EOF is not 'no data yet': an EOF'd socket always reports readable, so the caller's loop would spin. */
+        return PLCTAG_ERR_READ;
     } else if(rc > 0 && rc < size) {
         pdebug(DEBUG_MODULE_PLATFORM, DEBUG_INFO, 0, "Partial read on fd=%d: read %d of %d bytes", s->fd, rc, size);
     } else if(rc == size) {
@@ -1880,61 +1325,31 @@ int socket_read(sock_p s, uint8_t *buf, int size, int timeout_ms) {
 
     /* only wait if we have a timeout and no error and no data. */
     if(rc == 0 && timeout_ms > 0) {
-        fd_set read_set;
-        struct timeval tv;
-        int select_rc = 0;
+        struct pollfd pfd;
+        int32_t poll_rc = 0;
 
-        tv.tv_sec = (time_t)(timeout_ms / 1000);
-        tv.tv_usec = (suseconds_t)(timeout_ms % 1000) * (suseconds_t)(1000);
+        pfd.fd = s->fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
 
-        FD_ZERO(&read_set);
+        poll_rc = wait_on_fds(&pfd, 1, timeout_ms);
+        if(poll_rc < 0) { return (int)poll_rc; }
 
-        FD_SET(s->fd, &read_set);
-
-        select_rc = select(s->fd + 1, &read_set, NULL, NULL, &tv);
-        if(select_rc == 1) {
-            if(FD_ISSET(s->fd, &read_set)) {
-                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Socket can read data.");
-            } else {
-                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "select() returned but socket is not ready to read data!");
-                return PLCTAG_ERR_BAD_REPLY;
-            }
-        } else if(select_rc == 0) {
+        if(poll_rc == 0) {
             pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Socket read timed out.");
             return PLCTAG_ERR_TIMEOUT;
-        } else {
-            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "select() returned status %d!", select_rc);
-
-            switch(errno) {
-                case EBADF: /* bad file descriptor */
-                    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Bad file descriptor used in select()!");
-                    return PLCTAG_ERR_BAD_PARAM;
-                    break;
-
-                case EINTR: /* signal was caught, this should not happen! */
-                    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "A signal was caught in select() and this should not happen!");
-                    return PLCTAG_ERR_BAD_CONFIG;
-                    break;
-
-                case EINVAL: /* number of FDs was negative or exceeded the max allowed. */
-                    pdebug(
-                        DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0,
-                        "The number of fds passed to select() was negative or exceeded the allowed limit or the timeout is invalid!");
-                    return PLCTAG_ERR_BAD_PARAM;
-                    break;
-
-                case ENOMEM: /* No mem for internal tables. */
-                    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Insufficient memory for select() to run!");
-                    return PLCTAG_ERR_NO_MEM;
-                    break;
-
-                default:
-                    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Unexpected socket err %d!", errno);
-                    return PLCTAG_ERR_BAD_STATUS;
-                    break;
-            }
         }
 
+        if(pfd.revents & POLLNVAL) {
+            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Socket fd=%d is not a valid descriptor!", s->fd);
+            return PLCTAG_ERR_BAD_PARAM;
+        }
+
+        /*
+         * POLLERR and POLLHUP without POLLIN fall through to the read below.  The read
+         * reports the actual errno or the EOF, which is what the caller needs.
+         */
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Socket is ready to read, revents=0x%x.", pfd.revents);
         /* try to read again. */
         rc = (int)read(s->fd, buf, (size_t)size);
         if(rc < 0) {
@@ -1945,6 +1360,11 @@ int socket_read(sock_p s, uint8_t *buf, int size, int timeout_ms) {
                 pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Socket read error: rc=%d, errno=%d", rc, errno);
                 return PLCTAG_ERR_READ;
             }
+        } else if(rc == 0) {
+            /* EOF is not 'no data yet': an EOF'd socket always reports readable, so the caller's loop would spin. */
+            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Connection closed by peer after poll (read returned 0) on fd=%d",
+                   s->fd);
+            return PLCTAG_ERR_READ;
         }
     }
 
@@ -1983,8 +1403,8 @@ int socket_write(sock_p s, uint8_t *buf, int size, int timeout_ms) {
      * Try to write without waiting.
      *
      * In the case that we can immediately write, then we skip a
-     * system call to select().   If we cannot, then we will
-     * call select().
+     * system call to poll().   If we cannot, then we will
+     * call poll().
      */
 
     pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "About to write %d bytes on fd=%d", size, s->fd);
@@ -2015,89 +1435,57 @@ int socket_write(sock_p s, uint8_t *buf, int size, int timeout_ms) {
 
     /* only wait if we have a timeout and no error and wrote no data. */
     if(rc == 0 && timeout_ms > 0) {
-        fd_set write_set;
-        struct timeval tv;
-        int select_rc = 0;
+        struct pollfd pfd;
+        int32_t poll_rc = 0;
 
-        tv.tv_sec = (time_t)(timeout_ms / 1000);
-        tv.tv_usec = (suseconds_t)(timeout_ms % 1000) * (suseconds_t)(1000);
+        pfd.fd = s->fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
 
-        FD_ZERO(&write_set);
+        poll_rc = wait_on_fds(&pfd, 1, timeout_ms);
+        if(poll_rc < 0) { return (int)poll_rc; }
 
-        FD_SET(s->fd, &write_set);
-
-        select_rc = select(s->fd + 1, NULL, &write_set, NULL, &tv);
-        if(select_rc == 1) {
-            if(FD_ISSET(s->fd, &write_set)) {
-                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Socket can write data.");
-            } else {
-                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "select() returned but socket is not ready to write data!");
-                return PLCTAG_ERR_BAD_REPLY;
-            }
-        } else if(select_rc == 0) {
+        if(poll_rc == 0) {
             pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Socket write timed out.");
             return PLCTAG_ERR_TIMEOUT;
-        } else {
-            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "select() returned status %d!", select_rc);
-
-            switch(errno) {
-                case EBADF: /* bad file descriptor */
-                    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Bad file descriptor used in select()!");
-                    return PLCTAG_ERR_BAD_PARAM;
-                    break;
-
-                case EINTR: /* signal was caught, this should not happen! */
-                    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "A signal was caught in select() and this should not happen!");
-                    return PLCTAG_ERR_BAD_CONFIG;
-                    break;
-
-                case EINVAL: /* number of FDs was negative or exceeded the max allowed. */
-                    pdebug(
-                        DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0,
-                        "The number of fds passed to select() was negative or exceeded the allowed limit or the timeout is invalid!");
-                    return PLCTAG_ERR_BAD_PARAM;
-                    break;
-
-                case ENOMEM: /* No mem for internal tables. */
-                    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Insufficient memory for select() to run!");
-                    return PLCTAG_ERR_NO_MEM;
-                    break;
-
-                default:
-                    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Unexpected socket err %d!", errno);
-                    return PLCTAG_ERR_BAD_STATUS;
-                    break;
-            }
         }
 
-        /* select() passed and said we can write, so try. */
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_INFO, 0, "select() indicated fd=%d ready for write, attempting write", s->fd);
+        if(pfd.revents & POLLNVAL) {
+            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Socket fd=%d is not a valid descriptor!", s->fd);
+            return PLCTAG_ERR_BAD_PARAM;
+        }
+
+        /*
+         * POLLERR and POLLHUP without POLLOUT fall through to the write below.  The write
+         * reports the actual errno, which is what the caller needs, and "not writable" is not.
+         */
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_INFO, 0, "poll() indicated fd=%d is ready for write, attempting write", s->fd);
 #ifdef BSD_OS_TYPE
         /* On *BSD and macOS, the socket option is set to prevent SIGPIPE. */
         rc = (int)write(s->fd, buf, (size_t)size);
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_INFO, 0, "After select(), write() returned %d for fd=%d (requested %d bytes)", rc,
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_INFO, 0, "After poll(), write() returned %d for fd=%d (requested %d bytes)", rc,
                s->fd, size);
 #else
         /* on Linux, we use MSG_NOSIGNAL */
         rc = (int)send(s->fd, buf, (size_t)size, MSG_NOSIGNAL);
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_INFO, 0, "After select(), send() returned %d for fd=%d (requested %d bytes)", rc,
-               s->fd, size);
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_INFO, 0, "After poll(), send() returned %d for fd=%d (requested %d bytes)", rc, s->fd,
+               size);
 #endif
 
         if(rc < 0) {
             if(errno == EAGAIN || errno == EWOULDBLOCK) {
-                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "After select(), still would block on fd=%d", s->fd);
+                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "After poll(), still would block on fd=%d", s->fd);
                 rc = 0;
             } else {
-                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Socket write error after select: rc=%d, errno=%d (%s)", rc, errno,
+                pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Socket write error after poll: rc=%d, errno=%d (%s)", rc, errno,
                        strerror(errno));
                 return PLCTAG_ERR_WRITE;
             }
         } else if(rc > 0 && rc < size) {
-            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_INFO, 0, "After select(), partial write on fd=%d: wrote %d of %d bytes", s->fd,
-                   rc, size);
+            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_INFO, 0, "After poll(), partial write on fd=%d: wrote %d of %d bytes", s->fd, rc,
+                   size);
         } else if(rc == size) {
-            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_INFO, 0, "After select(), complete write on fd=%d: wrote all %d bytes", s->fd,
+            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_INFO, 0, "After poll(), complete write on fd=%d: wrote all %d bytes", s->fd,
                    size);
         }
     }
@@ -2179,9 +1567,13 @@ int sock_create_event_wakeup_channel(sock_p sock) {
     pdebug(DEBUG_MODULE_PLATFORM, DEBUG_INFO, 0, "Starting.");
 
     do {
-        /* open the pipe for waking the select wait. */
+        /* open the pipe for waking the poll wait. */
         // if(pipe(wake_fds)) {
+#ifdef SOCK_CLOEXEC
+        if((rc = socketpair(PF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0, wake_fds))) {
+#else
         if((rc = socketpair(PF_LOCAL, SOCK_STREAM, 0, wake_fds))) {
+#endif
             pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Unable to open waker pipe!");
             switch(errno) {
                 case EAFNOSUPPORT:
@@ -2230,6 +1622,11 @@ int sock_create_event_wakeup_channel(sock_p sock) {
             rc = PLCTAG_ERR_BAD_REPLY;
             break;
         }
+
+#ifndef SOCK_CLOEXEC
+        socket_set_cloexec(wake_fds[0]);
+        socket_set_cloexec(wake_fds[1]);
+#endif
 
 #ifdef BSD_OS_TYPE
         /* The *BSD family has a different way to suppress SIGPIPE on sockets. */
@@ -2365,15 +1762,3 @@ int sleep_ms(int ms) {
 }
 
 
-/*
- * time_ms
- *
- * Return the current epoch time in milliseconds.
- */
-int64_t time_ms(void) {
-    struct timeval tv;
-
-    gettimeofday(&tv, NULL);
-
-    return ((int64_t)tv.tv_sec * 1000) + ((int64_t)tv.tv_usec / 1000);
-}

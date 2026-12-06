@@ -47,14 +47,14 @@ extern "C" {
 #        define C_FUNC
 #    endif
 
-#    ifdef LIBPLCTAGDLL_EXPORTS
+#    if defined(LIBPLCTAGDLL_EXPORTS) && !defined(LIBPLCTAG_STATIC)
 #        define LIB_EXPORT __declspec(dllexport)
 #    else
 #        define LIB_EXPORT extern
 #    endif
 
 #else
-#    ifdef LIBPLCTAGDLL_EXPORTS
+#    if defined(LIBPLCTAGDLL_EXPORTS) && !defined(LIBPLCTAG_STATIC)
 #        define LIB_EXPORT __attribute__((visibility("default")))
 #    else
 #        define LIB_EXPORT extern
@@ -301,6 +301,12 @@ LIB_EXPORT int32_t plc_tag_create_ex(const char *attrib_str,
 
 /**
  * @brief Create a new tag based on an existing tag.
+ *
+ * The new tag reuses the source tag's underlying connection.  The source can be a data tag or an
+ * "@connection" tag.  Connection attributes (protocol, gateway, path, plc) come from that connection
+ * and should not be repeated in attrib_str.  An attribute in attrib_str that conflicts with the
+ * existing connection, such as use_connected_msg=1 on an unconnected connection, fails the create
+ * with PLCTAG_ERR_BAD_PARAM.
  *
  * @param src_tag_id Source tag ID to copy attributes from.
  * @param attrib_str additional attributes for a tag based on the protocol and device of the source tag.
@@ -585,7 +591,20 @@ typedef enum {
 LIB_EXPORT int plc_tag_get_int_attribute(int32_t tag, const char *attrib_name, int default_value);
 LIB_EXPORT int plc_tag_set_int_attribute(int32_t tag, const char *attrib_name, int new_value);
 
+/*
+ * Return the value of a 64-bit integer attribute, or default_value if the attribute is unknown or
+ * is not a 64-bit integer.  32-bit integer attributes are read with plc_tag_get_int_attribute().
+ */
+LIB_EXPORT int64_t plc_tag_get_int64_attribute(int32_t tag, const char *attrib_name, int64_t default_value);
+
 LIB_EXPORT int plc_tag_get_byte_array_attribute(int32_t tag, const char *attrib_name, uint8_t *buffer, int buffer_length);
+
+/*
+ * Return the size in bytes of an attribute's value, or a negative error code.  An integer
+ * attribute reports the width of its integer: 4, or 8 for a 64-bit one.  A byte array attribute reports its current
+ * length, which is the buffer size to pass to plc_tag_get_byte_array_attribute().
+ */
+LIB_EXPORT int plc_tag_get_attribute_size(int32_t tag, const char *attrib_name);
 
 LIB_EXPORT int plc_tag_get_size(int32_t tag);
 /* return the old size or negative for errors. */

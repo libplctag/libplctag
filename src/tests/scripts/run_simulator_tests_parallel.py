@@ -28,6 +28,8 @@ Usage matches the bash script: run_simulator_tests_parallel.py TEST_DIR [LOG_DIR
 import argparse
 import dataclasses
 import enum
+import json
+import json
 import os
 import re
 import shlex
@@ -126,6 +128,10 @@ class CheckSpec:
     # "at least once": when the client retries a failing operation the same warning is logged
     # once per attempt, and the number of attempts is timing-dependent.
     at_least: bool = False
+    # An upper bound, with expected as the lower one: for "this happened, but not too often".
+    at_most: Optional[int] = None
+    # A line counts only if the text after the pattern's match parses as JSON.
+    json: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -299,17 +305,50 @@ def kill_stray_servers() -> None:
             subprocess.run(["taskkill", "/IM", f"{name}.exe", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+# data_format=json.  Logix and Omron give one schema, so the same Point text must come from both.  A
+# json check parses what follows the match, so the pattern matches "JSON: " and looks ahead at the rest.
+POINT_UDT_JSON = (r'^JSON: (?=\{"format":"libplctag\.udt","version":1,"udt_id":1,"name":"Point","instance_size":12,"fields":\['
+                  r'\{"name":"x","offset":0,"type":\{"kind":"atomic","code":196,"name":"DINT"\}\},'
+                  r'\{"name":"y","offset":4,"type":\{"kind":"atomic","code":202,"name":"REAL"\}\},'
+                  r'\{"name":"z","offset":8,"type":\{"kind":"atomic","code":195,"name":"INT"\}\}\]\}$)')
+
+
+def data_format_json_tests(sec, label: str, tag_base: str, tags_pattern: str, udt_pattern: str, **kw) -> None:
+    """@tags and @udt/1 as JSON.  Each JSON line must parse and match its pattern."""
+    for name, pattern in (("@tags", tags_pattern), ("@udt/1", udt_pattern)):
+        t = sec.test(f"{name} as JSON ({label})",
+                     [exe("test_data_format"), f"--tag={tag_base}&name={name}&data_format=json"], Group.FUNCTIONAL, **kw)
+        sec.test(f"check: the {name} JSON parses and holds what the PLC has ({label})", None, Group.FUNCTIONAL, depends_on=t.id,
+                 ports_needed=0, check=CheckSpec(log_file=t.log_file, pattern=pattern, expected=1, json=True))
+
+
+def list_tags_cip_tests(sec, label: str, tag: str, content: str, **kw) -> None:
+    """list_tags_cip prints one JSON line; it must parse and match content, a run of lookaheads."""
+    t = sec.test(f"list tags and UDTs as JSON ({label})", [exe("list_tags_cip"), f"--tag={tag}"], Group.FUNCTIONAL, **kw)
+    sec.test(f"check: the listing JSON parses and holds what the PLC has ({label})", None, Group.FUNCTIONAL, depends_on=t.id,
+             ports_needed=0, check=CheckSpec(log_file=t.log_file, pattern=r'^(?=\{"format":"libplctag\.listing")' + content,
+                                             expected=1, json=True))
+
+
+def data_format_refused(sec, label: str, tag: str, error: str = "PLCTAG_ERR_UNSUPPORTED", **kw) -> None:
+    """The create fails with error."""
+    sec.test(f"data_format refused: {label}", [exe("test_data_format"), f"--tag={tag}", f"--expect={error}"], Group.FUNCTIONAL, **kw)
+
+
 REQUIRED_EXECUTABLES = [
-    "ab_server", "modbus_server", "list_tags_logix", "string_non_standard_udt", "string_standard",
-    "tag_rw2", "test_connection_stress", "test_create_from_tag", "test_connection_tag",
-    "test_callback_destroy",
+    "ab_server", "modbus_server", "list_tags_cip", "test_tag_listing_reread", "scan_eip_network", "get_identity", "identity_shared", "test_create_shutdown_race",
+    "strings", "simple", "bits", "async", "multithread", "shared_tag",
+    "tag_rw2", "test_connection_stress", "test_create_from_tag", "test_data_format", "test_connection_tag",
+    "test_callback_destroy", "test_timeout_next", "test_create_fail_callback", "test_cip_ops", "test_modbus_ops", "test_modbus_split_write",
     "test_connection_tag_late_join", "test_fairness", "test_auto_sync", "test_callback",
-    "test_callback_ex", "test_callback_ex_async", "test_idle_disconnect",
-    "test_modbus_multiple", "test_omron_destroy", "test_raw_cip", "test_reconnect_after_outage_async",
-    "test_reconnect_after_outage_sync", "test_shutdown",
-    "test_shutdown_restart", "test_special", "test_string", "test_tag_attributes",
+    "test_callback_ex", "test_callback_ex_async", "test_idle_disconnect", "test_retry_attr", "test_conn_settings",
+    "test_modbus_multiple", "test_omron_destroy", "test_omron_frag", "test_raw_cip", "test_reconnect_after_outage_async",
+    "test_reconnect_after_outage_sync", "test_idle_peer_close", "test_shutdown", "test_shutdown_drain", "test_ab_server_framing", "test_modbus_server_framing",
+    "test_set_size_fixed", "test_shutdown_restart", "test_special", "test_string", "test_tag_attributes",
     "test_tag_type_attribute", "thread_stress", "stress_rc_mem", "test_indexed_tags",
-    "test_lib_api_coverage",
+    "test_write_before_read", "test_lib_api_coverage", "test_attr_core", "test_attr_auto_sync_read", "test_attr_auto_sync_write",
+    "test_bit_write", "test_auto_destroy", "test_reconnect_cycles", "test_find_or_create_tag", "test_many_tags", "test_request_churn",
+    "test_conn_stats",
 ]
 
 
@@ -320,14 +359,29 @@ def check_executables_present() -> None:
         sys.exit(1)
 
 
+def line_matches(pattern: re.Pattern, line: str, is_json: bool) -> bool:
+    match = pattern.search(line)
+    if not match or not is_json:
+        return bool(match)
+    try:
+        json.loads(line[match.end():])
+    except ValueError:
+        return False
+    return True
+
+
 def run_check(check: CheckSpec) -> tuple[bool, str]:
     pattern = re.compile(check.pattern)
     count = 0
     try:
         with open(check.log_file, "r", errors="replace") as f:
-            count = sum(1 for line in f if pattern.search(line))
+            count = sum(1 for line in f if line_matches(pattern, line, check.json))
     except FileNotFoundError:
         return False, f"log file not found: {check.log_file}"
+    if check.at_most is not None:
+        if check.expected <= count <= check.at_most:
+            return True, f"found {count} matches in {check.log_file}"
+        return False, f"expected {check.expected} to {check.at_most} matches, found {count} in {check.log_file}"
     if (count >= check.expected) if check.at_least else (count == check.expected):
         return True, f"found {count} matches in {check.log_file}"
     return False, (f"expected {'at least ' if check.at_least else ''}{check.expected} matches, "
@@ -373,16 +427,103 @@ def build_manifest() -> Manifest:
                         "--tag=Test_Array_2x3:DINT[2,3]", "--tag=Test_Array_2x3x4:DINT[2,3,4]",
                         "--tag=TestReal:REAL[1]", "--tag=TestLReal:LREAL[1]",
                         "--tag=TestLint:LINT[1]", "--tag=TestSint:SINT[1]",
+                        "--tag=TestIntArray:INT[10]",
                         "--tag=TestString:STRING[4]"],
         startup_wait_s=3,
     )
     gw = "127.0.0.1:{PORT}"
 
+    def list_identity(section, plc, vendor, device_type, product_code, product_name):
+        """scan_eip_network's ListIdentity over UDP, and the one device line it must print."""
+        scan = section.test(f"ListIdentity discovery over UDP ({plc})",
+                  [exe("scan_eip_network"), "--network=127.0.0.1/32", "--delay-max-ms=500", "--port={PORT}"], F)
+        section.test(f"check: ListIdentity discovery over UDP ({plc})", None, F, depends_on=scan.id, ports_needed=0,
+                  check=CheckSpec(log_file=scan.log_file,
+                                  pattern=rf'^127\.0\.0\.1\t\d+\t{vendor}\t{device_type}\t{product_code}\t.*\t'
+                                          rf'{re.escape(product_name)}\t3$',
+                                  expected=1))
+
     sec = m.section("controllogix_fast", server=fast_server)
+    list_identity(sec, "ControlLogix", 1, 14, 164, "1756-L81E/B")
+
+    # @identity: Get_Attributes_All on the Identity object, class 1 instance 1.  With a path
+    # the request is routed inside an Unconnected Send, without one it goes out unrouted --
+    # the two branches of cip/identity_tag.c:184.  Nothing in this suite reached either before.
+    sec.test("identity, routed",
+              [exe("get_identity"), f"--tag=protocol=ab_eip&gateway={gw}&path=1,0&plc=generic&name=@identity&debug=3"], F)
+    sec.test("identity, unrouted",
+              [exe("get_identity"), f"--tag=protocol=ab_eip&gateway={gw}&plc=generic&name=@identity&debug=3"], F)
+    # @identity on the family's own PLC type rides the family's connection: connected by default.
+    sec.test("identity, Logix, connected",
+              [exe("get_identity"), f"--tag=protocol=ab_eip&gateway={gw}&path=1,0&plc=ControlLogix&name=@identity&debug=3"], F)
+    sec.test("identity, Logix, unconnected",
+              [exe("get_identity"),
+               f"--tag=protocol=ab_eip&gateway={gw}&path=1,0&plc=ControlLogix&use_connected_msg=0&name=@identity&debug=3"], F)
+    # @identity in a process that already has a Logix tag open (issue 690).  A generic or no-plc
+    # @identity shares whatever connection is there and messages its way; a named PLC type only
+    # shares a connection that messages the way it asks; another connection group never shares.
+    lgx_tag = f"protocol=ab_eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray"
+    lgx_id = f"protocol=ab_eip&gateway={gw}&path=1,0&name=@identity"
+    for desc, first, ident, sessions, connected in (
+            ("generic @identity shares a connected Logix connection", lgx_tag, "&plc=generic", 1, 1),
+            ("no-plc @identity shares a connected Logix connection", lgx_tag, "", 1, 1),
+            ("Logix @identity shares a connected Logix connection", lgx_tag, "&plc=ControlLogix", 1, 1),
+            ("generic @identity shares an unconnected Logix connection", lgx_tag + "&use_connected_msg=0", "&plc=generic", 1, 0),
+            ("connected Logix @identity does not share an unconnected connection",
+             lgx_tag + "&use_connected_msg=0", "&plc=ControlLogix", 2, 1),
+            ("unconnected Logix @identity does not share a connected connection",
+             lgx_tag, "&plc=ControlLogix&use_connected_msg=0", 2, 0),
+            ("generic @identity in another connection group opens its own", lgx_tag, "&plc=generic&connection_group_id=7", 2, 0)):
+        sec.test(desc, [exe("identity_shared"), f"--tag={first}", f"--identity={lgx_id}{ident}",
+                        f"--expect-sessions={sessions}", f"--expect-connected={connected}"], F)
     # "STRING" is a different type on each PLC family: a UDT sent as an abbreviated struct
     # (a0 02 ce 0f) on Logix, SHORT_STRING on Micro800, the plain CIP STRING on Omron.  The
     # element stride differs with it (88/83/84 bytes), so writing one element of an array and
     # reading its neighbours back is what actually pins the encoding down.
+    # The CIP Read-Modify-Write, service 0x4e on a tag path, which is how the library sets or
+    # clears one bit.  ab_server had no handler for it until 2026-10-07, so none of this was
+    # reachable and the whole path was hardware-only.
+    sec.test("INT bit read/write (CIP read-modify-write)",
+              [exe("tag_rw2"), "--type=bit",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestIntArray[0].13",
+               "--write=1", "--check=1", "--debug=4"], F)
+    # Clearing exercises the AND mask, setting only the OR mask.  They fail separately.
+    sec.test("INT bit clear (CIP read-modify-write)",
+              [exe("tag_rw2"), "--type=bit",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestIntArray[0].13",
+               "--write=0", "--check=0", "--debug=4"], F)
+    sec.test("LINT bit read/write (CIP read-modify-write, 64 bit word)",
+              [exe("tag_rw2"), "--type=bit",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestLint.43",
+               "--write=1", "--check=1", "--debug=4"], F)
+    sec.test("LINT bit clear (CIP read-modify-write, 64 bit word)",
+              [exe("tag_rw2"), "--type=bit",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestLint.43",
+               "--write=0", "--check=0", "--debug=4"], F)
+    # --check on a bit tag re-reads only that bit, so the four tests above pass even if the
+    # masks clobbered the neighbours.  These stamp a pattern on the whole word and require
+    # exactly one bit to move.  The mask width is the thing being pinned: an INT is two bytes
+    # and a LINT is eight, and ab_server now rejects any other width the way a controller does.
+    sec.test("INT bit write changes only that bit (CIP read-modify-write)",
+              [exe("test_bit_write"), "--bit=13", "--debug=4",
+               f"--word-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestIntArray[0]",
+               f"--bit-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestIntArray[0].13"], F)
+    sec.test("LINT bit write changes only that bit (CIP read-modify-write, 64 bit word)",
+              [exe("test_bit_write"), "--bit=43", "--debug=4",
+               f"--word-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestLint",
+               f"--bit-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestLint.43"], F)
+    # A bit in an indexed element of an array: the RMW path has to resolve the index before it
+    # masks, and masking element 0 instead would pass every test above.
+    # Where the device applies the mask, the client's buffer cannot matter at all.
+    sec.test("INT bit write survives a stale buffer (device applies the mask)",
+              [exe("test_bit_write"), "--stale", "--bit=13", "--debug=4",
+               f"--word-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestIntArray[0]",
+               f"--bit-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestIntArray[0].13"], F)
+    sec.test("INT array element 7 bit write changes only that bit",
+              [exe("test_bit_write"), "--bit=2", "--debug=4",
+               f"--word-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestIntArray[7]",
+               f"--bit-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestIntArray[7].2"], F)
+
     sec.test("Logix STRING UDT read/write and element stride",
               [exe("tag_rw2"), "--type=string",
                f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=4&name=TestString",
@@ -399,6 +540,14 @@ def build_manifest() -> Manifest:
               [exe("tag_rw2"), "--type=sint32",
                f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=10&name=TestBigArray",
                "--debug=4", "--write=1,2,3,4,5,6,7,8,9"], F)
+    # No plc: the connection reads the Identity object and takes the Logix row from the reply,
+    # then appends the Message Router to the path for the Forward Open.
+    no_plc_lgx = sec.test("no plc: identified as Logix, connected read/write",
+              [exe("tag_rw2"), "--type=sint32",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&elem_count=10&name=TestBigArray",
+               "--debug=4", "--write=1,2,3,4,5,6,7,8,9", "--check"], F)
+    sec.test("check: no plc identified the device as Logix", None, F, depends_on=no_plc_lgx.id, ports_needed=0,
+              check=CheckSpec(log_file=no_plc_lgx.log_file, pattern=r"Identified a Logix, connected\.", expected=1))
     sec.test("basic connected large tag read/write",
               [exe("tag_rw2"), "--type=sint32",
                f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1000&name=TestBigArray",
@@ -420,10 +569,219 @@ def build_manifest() -> Manifest:
               server=fast_default_port_server, ports_needed=0, exclusive_default_port=True)
     sec.test("CIP thread stress",
               [exe("thread_stress"), "20", f"protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestBigArray"], S)
+    # Random reads, writes, aborts and destroys with 0-4 ms timeouts: every way a CIP request is
+    # released, and the reuse of each tag's spare request.  Each has its own server, no --debug.
+    def churn_server(plc: str, path: Optional[str], tag: str, delay_ms: int) -> ServerSpec:
+        return ServerSpec(exe_path=exe("ab_server"),
+                          args_template=[f"--plc={plc}", "--port={PORT}", f"--tag={tag}", f"--delay-ms={delay_ms}"]
+                                        + ([f"--path={path}"] if path else []),
+                          startup_wait_s=1)
+    for delay_ms in (0, 2):
+        sec.test(f"request churn ControlLogix, server delay {delay_ms} ms",
+                  [exe("test_request_churn"), f"protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix", "Churn",
+                   "200", "8", "10"], S, server=churn_server("ControlLogix", "1,0", "Churn:DINT[200]", delay_ms))
+    for server_plc, plc, path in (("PLC/5", "plc5", None), ("SLC500", "slc500", None),
+                                  ("Micrologix", "micrologix", None), ("LgxPccc", "lgxpccc", "1,0")):
+        sec.test(f"request churn {plc}, server delay 1 ms",
+                  [exe("test_request_churn"), f"protocol=ab-eip&gateway={gw}&plc={plc}" + (f"&path={path}" if path else ""),
+                   "N7:", "50", "4", "10"], S, server=churn_server(server_plc, path, "N7[50]", 1))
+    for server_plc, client in (("Omron", "path=18,127.0.0.1&plc=omron-njnx"), ("Micro800", "plc=Micro800")):
+        sec.test(f"request churn {server_plc}, server delay 1 ms",
+                  [exe("test_request_churn"), f"protocol=ab-eip&gateway={gw}&{client}", "Churn", "200", "8", "10"], S,
+                  server=churn_server(server_plc, None, "Churn:DINT[200]", 1))
+    # Raw CIP tags are the one tag type whose request is the CIP message alone, so
+    # they are what exercises the library's own EIP/CPF framing. Run both messaging
+    # modes: the framing is the only thing that differs between them.
+    # Split, pipelined and unknown-command requests over a raw socket: ab_server's own TCP framing.
+    sec.test("ab_server EIP framing", [exe("test_ab_server_framing"), "{PORT}"], F)
+    sec.test("raw CIP tag, connected messaging",
+              [exe("test_raw_cip"),
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=@raw",
+               "--read=TestReal"], F)
+    sec.test("raw CIP tag, unconnected messaging",
+              [exe("test_raw_cip"),
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&use_connected_msg=0&name=@raw",
+               "--read=TestReal"], F)
+    # Rockwell tag and UDT listing.  Its own server: UDT, STRING and multi-dimension tags for the
+    # listing to describe, 40 long names so an unconnected listing needs several 0x55 requests,
+    # and a 32-member UDT whose definition needs several Read Template fragments unconnected.
+    # Point is template 1 (members 2-4), so Big is template 5.
+    big_members = ",".join(f"Member_With_A_Long_Name_Number_{i:02d}:DINT" for i in range(32))
+    listing_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                       "--udt=Point:x:DINT,y:REAL,z:INT", f"--udt=Big:{big_members}",
+                       "--tag=TestString:STRING[4]", "--tag=P:Point[1]", "--tag=Pts:Point[5]", "--tag=B:Big[1]",
+                       "--tag=Grid:INT[2,3]", "--tag=Bits:BOOL[64]"]
+                      + [f"--tag=Long_Tag_Name_For_Listing_{i:02d}:DINT[1]" for i in range(40)],
+        startup_wait_s=1,
+    )
+    # no plc: Identity names it, and the tag strings carry it.
+    list_tags_cip_tests(sec, "AB ControlLogix", "protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0",
+                        r'(?=.*"name":"Point","instance_size")(?=.*"name":"Big","instance_size")'
+                        r'(?=.*"name":"STRING","instance_size")(?=.*&path=1,0&plc=ControlLogix&elem_count=6&name=Grid")'
+                        r'(?=.*"name":"Bits","instance_id":\d+,"type":\{"kind":"atomic","code":211,"name":"DWORD"\},"elem_size":4,"dims":\[64\])',
+                        server=listing_server)
+    sec.test("list_tags_cip refuses a name in --tag",
+              [exe("list_tags_cip"), "--tag=protocol=ab-eip&gateway=127.0.0.1&path=1,0&Name=@tags"], F,
+              server=None, ports_needed=0, expect_failure=True)
+    # tag_rw2 --type=text prints the JSON on one line as it is, and a string tag's strings one per line.
+    text_json = sec.test("tag_rw2 --type=text prints @tags JSON (AB ControlLogix)",
+              [exe("tag_rw2"), "--type=text",
+               "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&plc=ControlLogix&name=@tags&data_format=json"], F,
+              server=listing_server)
+    sec.test("check: the @tags text is one line of JSON", None, F, depends_on=text_json.id, ports_needed=0,
+             check=CheckSpec(log_file=text_json.log_file, pattern=r'^(?=\{"format":"libplctag\.tags")', expected=1, json=True))
+    text_str = sec.test("tag_rw2 --type=text prints a string tag's strings (AB ControlLogix)",
+              [exe("tag_rw2"), "--type=text",
+               "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&plc=ControlLogix&elem_count=3&name=TestString"], F,
+              server=ServerSpec(exe_path=exe("ab_server"),
+                                args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                                               "--tag=TestString:STRING[3]"],
+                                startup_wait_s=1))
+    # the server's strings start empty, so that is three empty lines.
+    sec.test("check: the string text is three empty lines", None, F, depends_on=text_str.id, ports_needed=0,
+             check=CheckSpec(log_file=text_str.log_file, pattern=r"^$", expected=3))
+    sec.test("tag listing read twice, connected (AB ControlLogix)",
+              [exe("test_tag_listing_reread"),
+               "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&plc=ControlLogix&name=@tags"], F,
+              server=listing_server)
+    lgx_list_uc = sec.test("tag listing read twice, unconnected (AB ControlLogix)",
+              [exe("test_tag_listing_reread"),
+               "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&plc=ControlLogix&use_connected_msg=0&name=@tags"], F,
+              server=listing_server)
+    sec.test("check: the unconnected listing took more than one request", None, F, depends_on=lgx_list_uc.id,
+              ports_needed=0,
+              check=CheckSpec(log_file=lgx_list_uc.server_log_file, pattern=r"Tag listing from instance \d+: \d+ tags, more 1",
+                              expected=1, at_least=True))
+    lgx_udt_uc = sec.test("UDT definition read in fragments, unconnected (AB ControlLogix)",
+              [exe("tag_rw2"), "--type=uint8",
+               "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&plc=ControlLogix&use_connected_msg=0&name=@udt/5"], F,
+              server=listing_server)
+    sec.test("check: the UDT definition took more than one fragment", None, F, depends_on=lgx_udt_uc.id, ports_needed=0,
+              check=CheckSpec(log_file=lgx_udt_uc.server_log_file, pattern=r"Template 5 read from [1-9]\d*:",
+                              expected=1, at_least=True))
+
+    # data_format: @tags and @udt/N as JSON or raw, and refused on every other tag.
+    lgx_base = "protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0"
+    data_format_json_tests(sec, "AB ControlLogix", f"{lgx_base}&plc=ControlLogix",
+                           r'^JSON: (?=.*\{"name":"Grid","instance_id":\d+,"type":\{"kind":"atomic","code":195,"name":"INT"\},"elem_size":2,"dims":\[2,3\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=1,0&plc=ControlLogix&elem_count=6&name=Grid"\})'
+                           r'(?=.*\{"name":"P","instance_id":\d+,"type":\{"kind":"udt","udt_id":1\},"elem_size":12,"dims":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=1,0&plc=ControlLogix&elem_count=1&name=P"\})',
+                           POINT_UDT_JSON, server=listing_server)
+    sec.test("@tags as JSON, PLC type from Identity, data_format in capitals (AB ControlLogix)",
+              [exe("test_data_format"), f"--tag={lgx_base}&name=@tags&data_format=JSON"], F, server=listing_server)
+    lgx_raw = sec.test("@tags with data_format=raw (AB ControlLogix)",
+              [exe("test_data_format"), f"--tag={lgx_base}&plc=ControlLogix&name=@tags&data_format=raw"], F,
+              server=listing_server)
+    sec.test("check: data_format reads back as raw (AB ControlLogix)", None, F, depends_on=lgx_raw.id, ports_needed=0,
+              check=CheckSpec(log_file=lgx_raw.log_file, pattern=r'^data_format is "raw"\.$', expected=1))
+    for label, attrs, error in (
+            ("not raw or json", "plc=ControlLogix&name=@tags&data_format=xml", "PLCTAG_ERR_BAD_PARAM"),
+            ("json on a data tag", "plc=ControlLogix&name=TestString&data_format=json", "PLCTAG_ERR_UNSUPPORTED"),
+            ("raw on a data tag", "plc=ControlLogix&name=TestString&data_format=raw", "PLCTAG_ERR_UNSUPPORTED"),
+            ("json on a data tag, PLC type from Identity", "name=TestString&data_format=json", "PLCTAG_ERR_UNSUPPORTED"),
+            ("json on @identity", "plc=ControlLogix&name=@identity&data_format=json", "PLCTAG_ERR_UNSUPPORTED"),
+            ("json on @raw", "plc=ControlLogix&name=@raw&data_format=json", "PLCTAG_ERR_UNSUPPORTED"),
+            ("json on @connection", "plc=ControlLogix&name=@connection&data_format=json", "PLCTAG_ERR_UNSUPPORTED")):
+        data_format_refused(sec, f"{label} (AB ControlLogix)", f"{lgx_base}&{attrs}", error, server=listing_server)
+    # Several raw tags at once so the connection bundles their CIP messages into one
+    # Multiple Service Packet, which assembles and splits differently from a lone request.
+    # Writing a tag the caller never read: the library has to fetch the type itself and
+    # still land a correct element size.  The array matters -- an element size derived
+    # from a fragmented reply rather than from one element comes out as zero.
+    sec.test("write before read, scalar and array",
+              [exe("test_write_before_read"),
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=Test_Array_1",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1000&name=Test_Array_1"], F)
+    # Abort a read in flight and read again at once: the aborted read completes once with
+    # ABORT, the next once with OK, never with PENDING (#687).
+    sec.test("abort a read, then read again (connected and unconnected)",
+              [exe("test_write_before_read"), "--abort-reread",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1000&name=Test_Array_1",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1000&name=Test_Array_1&use_connected_msg=0"], F)
+    # A create read that ends in an abort or a PLC error fails the create for good: status,
+    # read and write all keep reporting it.  Its own server, so nothing races the tests above.
+    create_fail_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0", "--tag=Test_Array_1:DINT[1000]"],
+        startup_wait_s=1,
+    )
+    sec.test("aborted create read fails the create for good",
+              [exe("test_write_before_read"), "--abort-create-read",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=Test_Array_1",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1000&name=Test_Array_1"], F,
+              server=create_fail_server)
+    sec.test("async create of a missing tag fails for good",
+              [exe("test_write_before_read"), "--missing-tag",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=No_Such_Tag"], F,
+              server=create_fail_server)
+    # the same with no plc, so the create waits on the probe before its read can fail.
+    sec.test("no plc: async create of a missing tag fails for good",
+              [exe("test_write_before_read"), "--missing-tag",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&elem_count=1&name=No_Such_Tag"], F,
+              server=create_fail_server)
+    # @udt reads its definition at create, so an id the server does not answer fails there.
+    sec.test("async create of a @udt the server refuses fails for good",
+              [exe("test_write_before_read"), "--missing-tag",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=@udt/4000"], F,
+              server=create_fail_server)
+    # A Forward Open the PLC refuses for its route is the PLC's answer for every tag waiting on
+    # that connection: async creates fail with it, and a sync create reports it, not TIMEOUT.
+    # The same tag twice: the second create starts during the backoff after the refusal and must
+    # get the same error, not wait for the retry.
+    refused_route = f"--tag=protocol=ab-eip&gateway={gw}&path=1,5&plc=ControlLogix&elem_count=1&name=Test_Array_1"
+    sec.test("async create through a refused route fails for good",
+              [exe("test_write_before_read"), "--missing-tag", refused_route, refused_route], F,
+              server=create_fail_server)
+    # A link that is offline (0x0800) is a PLC that is down for maintenance, not a missing route:
+    # the tag waits for the reconnect and succeeds once the link is back.
+    link_offline_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                        "--tag=TestBigArray:DINT[10]", "--link_offline=2"],
+        startup_wait_s=1,
+    )
+    link_offline_test = sec.test("a network link offline at Forward Open is retried, not a failure",
+              [exe("tag_rw2"), "--type=sint32",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray",
+               "--debug=3"], F, server=link_offline_server)
+    sec.test("check the link offline refusals were seen", None, F, depends_on=link_offline_test.id, ports_needed=0,
+              check=CheckSpec(log_file=link_offline_test.log_file, pattern=r"\(0x01/0x0800\)", expected=2, at_least=True))
+    # Out of connections (0x0113) clears when another connection closes: the tag waits too.
+    out_of_conn_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                        "--tag=TestBigArray:DINT[10]", "--out_of_connections=2"],
+        startup_wait_s=1,
+    )
+    out_of_conn_test = sec.test("a PLC out of connections at Forward Open is retried, not a failure",
+              [exe("tag_rw2"), "--type=sint32",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray",
+               "--debug=3"], F, server=out_of_conn_server)
+    sec.test("check the out of connections refusals were seen", None, F, depends_on=out_of_conn_test.id, ports_needed=0,
+              check=CheckSpec(log_file=out_of_conn_test.log_file, pattern=r"\(0x01/0x0113\)", expected=2, at_least=True))
+    refused_route_sync = sec.test("sync create through a refused route fails with the PLC's error",
+              [exe("tag_rw2"), "--type=sint32",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,5&plc=ControlLogix&elem_count=1&name=Test_Array_1"], F,
+              server=create_fail_server, expect_failure=True)
+    sec.test("check the refused route was reported, not a timeout",
+              None, F, depends_on=refused_route_sync.id, ports_needed=0,
+              check=CheckSpec(log_file=refused_route_sync.log_file,
+                               pattern=r"Error creating tag PLCTAG_ERR_BAD_PARAM", expected=1))
+    sec.test("raw CIP tags bundled into one packet",
+              [exe("test_raw_cip"),
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=@raw",
+               "--read=TestReal", "--count=4"], F)
     sec.test("auto sync",
               [exe("test_auto_sync"),
                f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray[4]&auto_sync_read_ms=600&auto_sync_write_ms=20"], T)
     sec.test("indexed tags", [exe("test_indexed_tags")], F,
+              server=fast_default_port_server, ports_needed=0, exclusive_default_port=True)
+    sec.test("core attribute read/write permissions and round trips", [exe("test_attr_core")], F,
+              server=fast_default_port_server, ports_needed=0, exclusive_default_port=True)
+    sec.test("auto_sync_read_ms set at runtime changes the read rate", [exe("test_attr_auto_sync_read")], T,
+              server=fast_default_port_server, ports_needed=0, exclusive_default_port=True)
+    sec.test("auto_sync_write_ms set at runtime changes the write delay", [exe("test_attr_auto_sync_write")], T,
               server=fast_default_port_server, ports_needed=0, exclusive_default_port=True)
     sec.test("lib.c public API coverage (float32/64, int64, int8, raw_bytes, lock, byte_order)",
               [exe("test_lib_api_coverage"),
@@ -432,23 +790,112 @@ def build_manifest() -> Manifest:
                f"--lint-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_type=LINT&elem_count=1&name=TestLint",
                f"--sint-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_type=SINT&elem_count=1&name=TestSint",
                f"--byteorder-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray"], F)
-    sec.test("AB/ControlLogix tag scheduling fairness",
-              [exe("test_fairness"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestBigArray[0]&auto_sync_read_ms=200",
-               "--num-tags=200", "--test-duration-secs=10"], S)
+    # Auto sync on tags larger than one packet: every read and write takes several requests.
+    # 8000 bytes is 2-3 requests connected.
+    big_auto_server = ServerSpec(exe_path=exe("ab_server"),
+                                 args_template=["--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                                                "--tag=TestBigArray:DINT[2000]"],
+                                 startup_wait_s=1)
+    big_auto_tag = f"protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestBigArray&elem_count=2000"
+    sec.test("auto-sync reads and writes of a tag larger than one packet (AB ControlLogix)",
+              [exe("test_auto_sync"), f"--tag={big_auto_tag}&auto_sync_read_ms=600&auto_sync_write_ms=20"], T,
+              server=big_auto_server)
+    # Mixed periods re-arm tags into the middle of the handler's tag list, not at either end.
+    sec.test("auto-sync reads at mixed periods (AB ControlLogix)",
+              [exe("test_auto_read"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray[0]",
+               "--num-tags=700", "--duration=10", "--periods=50,100,250,500,1000,2000,5000"], T)
+    sec.test("auto-destroy idle tags (AB ControlLogix)",
+              [exe("test_auto_destroy"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestBigArray[0]"], T)
+    # No plc attribute: the tags are created while the connection still identifies the device.
+    sec.test("auto-destroy idle tags, PLC type probed (AB ControlLogix)",
+              [exe("test_auto_destroy"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&name=TestBigArray[0]"], T)
+    sec.test("find_or_create_tag finds or creates a shared tag (AB ControlLogix)",
+              [exe("test_find_or_create_tag"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestBigArray[0]",
+               f"--missing-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=No_Such_Tag"], T)
+    # Create reads are packed with a guessed reply size.  At a 1 ms delay, 10000 unpacked create
+    # reads take over 12 s on one connection; packed they take well under a second.  The LINT
+    # elements are bigger than the guess, so their packed create reads come back partial.  The
+    # empty-fragment server answers the first reads with no data at all, which must send those
+    # create reads again on their own rather than guess forever.
+    many_tags_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--plc=ControlLogix", "--port={PORT}", "--path=1,0", "--delay-ms=1",
+                        "--tag=perfTag1:DINT[10000]", "--tag=perfLint1:LINT[2000]"],
+        startup_wait_s=1,
+    )
+    many_tags_frag_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--plc=ControlLogix", "--port={PORT}", "--path=1,0", "--delay-ms=1",
+                        "--tag=perfTag1:DINT[1000]", "--empty_frag=3"],
+        startup_wait_s=1,
+    )
+    sec.test("10000 tags create packed, write and read back (AB ControlLogix)",
+              [exe("test_many_tags"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix",
+               "--name=perfTag", "--tags=10000", "--max-create-ms=20000"], T, server=many_tags_server)
+    sec.test("2000 LINT tags: packed create reads larger than the guess (AB ControlLogix)",
+              [exe("test_many_tags"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix",
+               "--name=perfLint", "--tags=2000", "--threads=4"], T, server=many_tags_server)
+    sec.test("packed create reads answered with empty fragments go again alone (AB ControlLogix)",
+              [exe("test_many_tags"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix",
+               "--name=perfTag", "--tags=1000"], T, server=many_tags_frag_server)
+    sec.test("auto-destroy does not reconnect an idle connection (AB ControlLogix)",
+              [exe("test_auto_destroy"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestBigArray[0]",
+               f"--conn-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=@connection"], T)
     sec.test("idle disconnect and reconnect with runtime timeout change (AB ControlLogix)",
               [exe("test_idle_disconnect"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestBigArray"], T)
+    sec.test("reconnect 20 times in a row with a new connection ID each time (AB ControlLogix)",
+              [exe("test_reconnect_cycles"),
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray",
+               f"--conn-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=@connection"], T)
+    sec.test("connection_retry_max_delay_ms read and clamped at create (AB ControlLogix)",
+              [exe("test_retry_attr"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestBigArray"], F)
+    # Connection settings: the connection takes the latest value, from a creating or joining tag string or a set
+    # through any data or @connection tag.
+    sec.test("connection settings set at create, on join and at runtime (AB ControlLogix)",
+              [exe("test_conn_settings"),
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray",
+               f"--conn-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=@connection"], F)
+    sec.test("a joining tag's idle timeout disconnects the connection (AB ControlLogix)",
+              [exe("test_conn_settings"), "--mode=idle-join",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray"], T)
     sec.test("hard library shutdown",
               [exe("test_shutdown"),
                f"--tag=protocol=ab_eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_type=DINT&elem_count=1&name=TestBigArray[%d]&auto_sync_read_ms=200&auto_sync_write_ms=20"], F)
     sec.test("library shutdown and restart",
               [exe("test_shutdown_restart"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray"], F)
+    # Every reply, Forward Close included, is delayed 100 ms (under the 150 ms Forward Close
+    # reply timeout).  60 connections closed one after another take about 6 s, past the 5 s
+    # teardown timeout; closed in parallel by their handlers, about one delay.
+    shutdown_drain_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--plc=ControlLogix", "--port={PORT}", "--path=1,0", "--delay-ms=100",
+                        "--tag=TestDINT:DINT[1]"],
+        startup_wait_s=1,
+    )
+    sec.test("shutdown drains 60 slow connections in parallel and leaves no threads",
+              [exe("test_shutdown_drain"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestDINT",
+               "--conns=60", "--max-ms=3000"], T, server=shutdown_drain_server)
     sec.test("connection tag connection state transitions (ControlLogix)",
               [exe("test_connection_tag"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&connection_inactivity_timeout_ms=5000&name=@connection"], T)
+    # The status must be the connection's own and not only what callbacks were told, so an app
+    # with no callback that creates with a timeout of 0 can poll it through the sequence.  The
+    # response delay holds CONNECTING across Register Session and the Forward Open.
+    delayed_conn_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                        "--tag=TestBigArray:DINT[2000]", "--delay-ms=300"],
+        startup_wait_s=1,
+    )
+    sec.test("@connection status polled with no callback walks the states (ControlLogix)",
+              [exe("test_connection_tag"), "--poll",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&connection_inactivity_timeout_ms=5000&name=@connection"],
+              T, server=delayed_conn_server)
     sec.test("multiple simultaneous @connection tags on same session (ControlLogix)",
               [exe("test_connection_tag"),
                f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=@connection",
                "--num-tags=3",
-               f"--data-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray[0]"], F)
+               f"--data-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray[0]",
+               "--idle-timeout-ms=5000"], F)
     sec.test("@connection tag late join -- session already UP before tag created (ControlLogix)",
               [exe("test_connection_tag_late_join"),
                f"--data-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray[0]",
@@ -463,12 +910,101 @@ def build_manifest() -> Manifest:
     sec.test("destroy tag from inside its own callback (AB/EIP)",
               [exe("test_callback_destroy"),
                f"protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray[0]"], F)
-    sec.test("create-from-tag API (17 permutation tests with AB/EIP)",
+    sec.test("no callback after a failed plc_tag_create_ex() returns (AB/EIP)",
+              [exe("test_create_fail_callback"),
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray[0]&auto_sync_read_ms=50",
+               # no plc and its own connection: it waits for identify, then fails on the bad name (#684).
+               f"--failing-tag=protocol=ab-eip&gateway={gw}&path=1,0&connection_group_id=1&elem_count=1&name=1abc"], F)
+    # An operation queued, packed or on the wire.  Each test gets its own simulator, because
+    # each writes TestBigArray first and checks every element it reads back.  The delay holds
+    # each exchange open long enough for the next reads to queue behind it and pack.
+    def cip_ops_server(delay_ms: int) -> ServerSpec:
+        return ServerSpec(exe_path=exe("ab_server"),
+                          args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                                         "--tag=TestBigArray:DINT[2000]", f"--delay-ms={delay_ms}"],
+                          startup_wait_s=1)
+    cip_ops_base = f"--base=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix"
+    abort_packed = sec.test("abort one of several packed reads; the rest complete",
+              [exe("test_cip_ops"), "--mode=abort-packed", "--count=20", cip_ops_base], F, server=cip_ops_server(100))
+    sec.test("check: the abort test's reads were packed", None, F, depends_on=abort_packed.id, ports_needed=0,
+              check=CheckSpec(log_file=abort_packed.server_log_file, pattern=r"Multi-service request contains",
+                              expected=1, at_least=True))
+    # A Logix connection packs every request that allows it, connected or not, even a lone one.
+    # allow_packing=0 is the escape: the request goes bare, so an application's own 0x0A sent
+    # through @raw is never nested in another.  Each case gets its own simulator so the server
+    # log holds only its requests.
+    for conn_name, conn_attr in (("connected", ""), ("unconnected", "&use_connected_msg=0")):
+        for pack_name, pack_attr, packed in (("packed", "", True), ("bare", "&allow_packing=0", False)):
+            t = sec.test(f"{conn_name} Logix requests go {pack_name}",
+                         [exe("tag_rw2"), "--type=sint32",
+                          f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=10"
+                          f"&name=TestBigArray{conn_attr}{pack_attr}",
+                          "--write=1,2,3,4,5,6,7,8,9,10"], F, server=cip_ops_server(0))
+            # the read before the write, the write, and the read after it.
+            sec.test(f"check: {conn_name} {pack_name} requests", None, F, depends_on=t.id, ports_needed=0,
+                     check=CheckSpec(log_file=t.server_log_file, pattern=r"Multi-service request contains",
+                                     expected=(2 if packed else 0), at_least=packed))
+    # allow_packing and conn_only_use_old_forward_open set at runtime.  The server counts what reaches it.
+    lgx_rt = f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray"
+    packing_rt = sec.test("allow_packing set at runtime: 2 bare reads, 3 packed, 2 bare (AB ControlLogix)",
+              [exe("test_conn_settings"), "--mode=packing", lgx_rt], F, server=cip_ops_server(0))
+    sec.test("check: exactly the 3 reads with allow_packing=1 were packed", None, F, depends_on=packing_rt.id,
+             ports_needed=0, check=CheckSpec(log_file=packing_rt.server_log_file,
+                                             pattern=r"Multi-service request contains", expected=3))
+    old_fo_rt = sec.test("conn_only_use_old_forward_open from a join and a set, used on reconnect (AB ControlLogix)",
+              [exe("test_conn_settings"), "--mode=old-fo", lgx_rt], T, server=cip_ops_server(0))
+    sec.test("check: the first connect used the Large Forward Open", None, T, depends_on=old_fo_rt.id,
+             ports_needed=0, check=CheckSpec(log_file=old_fo_rt.server_log_file,
+                                             pattern=r"Processing Large Forward Open request", expected=1))
+    sec.test("check: the reconnect used the plain Forward Open", None, T, depends_on=old_fo_rt.id,
+             ports_needed=0, check=CheckSpec(log_file=old_fo_rt.server_log_file,
+                                             pattern=r"Processing Forward Open request", expected=1))
+    sec.test("io_events set at runtime on an @connection tag (AB ControlLogix)",
+              [exe("test_conn_settings"), "--mode=io-events", lgx_rt,
+               f"--conn-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=@connection"], F)
+    sec.test("destroy tags while their reads are queued or on the wire",
+              [exe("test_cip_ops"), "--mode=destroy-in-flight", "--count=10", cip_ops_base], F, server=cip_ops_server(50))
+    sec.test("450 tags read at once, more than one packet holds",
+              [exe("test_cip_ops"), "--mode=many-tags", "--count=450", cip_ops_base], F, server=cip_ops_server(0))
+    sec.test("a reply arrives while the tag's callback holds its API mutex",
+              [exe("test_cip_ops"), "--mode=callback-holds-mutex", cip_ops_base], F, server=cip_ops_server(0))
+    sec.test("a timed-out wait does not abort the read its callback started",
+              [exe("test_timeout_next"), f"protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray[7]"],
+              F, server=cip_ops_server(300))
+    sec.test("plc_tag_set_size fails with BUSY while a read or write is in flight",
+              [exe("test_cip_ops"), "--mode=set-size-busy", cip_ops_base], F, server=cip_ops_server(300))
+    conn_stats_tag = f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray[0]"
+    sec.test("connection statistics: traffic, times, tag count (AB ControlLogix)",
+              [exe("test_conn_stats"), "--mode=basic", "--forward-open", conn_stats_tag], F, server=cip_ops_server(0))
+    sec.test("connection statistics: requests in flight (AB ControlLogix)",
+              [exe("test_conn_stats"), "--mode=in-flight", conn_stats_tag], F, server=cip_ops_server(300))
+    sec.test("connection statistics: error responses (AB ControlLogix)",
+              [exe("test_conn_stats"), "--mode=errors", conn_stats_tag, "--error-attrs=name=No_Such_Tag&elem_count=1"],
+              F, server=cip_ops_server(0))
+    sec.test("connection statistics: idle disconnect and reconnect (AB ControlLogix)",
+              [exe("test_conn_stats"), "--mode=idle", "--forward-open", conn_stats_tag], T, server=cip_ops_server(0))
+    sec.test("connection statistics: request timeout (AB ControlLogix)",
+              [exe("test_conn_stats"), "--mode=timeout", conn_stats_tag], T,
+              server=ServerSpec(exe_path=exe("ab_server"),
+                                args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                                               "--tag=TestBigArray:DINT[2000]", "--no_reply=1"],
+                                startup_wait_s=1))
+    sec.test("connection statistics: failed connects and retry wait (AB ControlLogix)",
+              [exe("test_conn_stats"), "--mode=dead",
+               "--conn-tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&plc=ControlLogix&name=@connection"],
+              T, server=None, ports_needed=1)
+    sec.test("an async read fills the read cache and hits do not restart its window",
+              [exe("test_cip_ops"), "--mode=read-cache", cip_ops_base], F, server=cip_ops_server(0))
+    # The CIP twin of the Modbus late-set test: the held reply keeps the fragmented auto write
+    # between its requests (400 ms) longer than the test waits before its late set (100 ms).
+    sec.test("a set between the requests of a fragmented auto write reaches the PLC (AB ControlLogix)",
+              [exe("test_cip_ops"), "--mode=late-set", cip_ops_base], F, server=cip_ops_server(400))
+    sec.test("create-from-tag API (20 permutation tests with AB/EIP)",
               [exe("test_create_from_tag"),
                f"--src-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray[0]",
                "--clone-attrib=name=TestBigArray[1]&elem_count=1",
                f"--connection-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=@connection",
-               "--timeout=10000"], F)
+               "--logix", "--timeout=10000"], F)
 
     # --- ControlLogix slot-16 path encoding section -------------------------
     slot16_server = ServerSpec(
@@ -495,7 +1031,7 @@ def build_manifest() -> Manifest:
     # special from ab_server -- a nonexistent tag name / out-of-bounds index /
     # oversized element count are naturally rejected by its own tag-path and
     # bounds validation. The rest use ab_server's two error-injection knobs
-    # (--reject_fo=N, --delay=Nms) on their own dedicated server instances.
+    # (--dup-conn-id-tries=N, --delay-ms=N) on their own dedicated server instances.
     error_server = ServerSpec(
         exe_path=exe("ab_server"),
         args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
@@ -531,6 +1067,11 @@ def build_manifest() -> Manifest:
 
     ab_lgx = f"protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix"
 
+    # P5: the name cannot say how wide the element is, so the first read checks the bit fits.
+    bad_attr(sec, "AB bit past the element width", f"{ab_lgx}&name=TestBigArray[0].32",
+             r"Bit 32 is past the end of a 4 byte element!", elem_type="bit")
+    bad_attr(sec, "AB bit number past 255", f"{ab_lgx}&name=TestBigArray[0].256",
+             r"Bit identifier must be between 0 and 255, inclusive, was 256!", elem_type="bit")
     bad_attr(sec, "AB zero element count", f"{ab_lgx}&elem_count=0&name=TestBigArray",
              r"Element count must be at least one, was 0!")
     bad_attr(sec, "AB negative element count", f"{ab_lgx}&elem_count=-1&name=TestBigArray",
@@ -554,7 +1095,7 @@ def build_manifest() -> Manifest:
     bad_attr(sec, "AB out-of-range numeric segment", f"{ab_lgx}&name=TestBigArray[4294967296]",
              r"Numeric segment must be less than or equal to")
 
-    # ab_server's --reject_fo=N used to have a bug (fixed): reject_fo_count
+    # ab_server's --dup-conn-id-tries=N used to have a bug (fixed): dup_conn_id_tries
     # lived in plc_s, which tcp_server.c copies fresh into every accepted TCP
     # connection, so the decrement never persisted across the client's
     # reconnect-per-retry behavior -- N>=1 rejected forever instead of N
@@ -565,25 +1106,96 @@ def build_manifest() -> Manifest:
     # alone wouldn't catch a bug that skipped the rejection and "succeeded"
     # some other way, or one that rejected every time).
     #
-    # Note: the client still doesn't take the PLCTAG_ERR_DUPLICATE-specific
-    # retry branch in session.c:1498 for this rejection -- it recovers via a
-    # different, outer session-recreation retry instead, treating it as
-    # PLCTAG_ERR_REMOTE_ERR. That's a separate, still-open issue (see the
-    # proposed byte-layout investigation) independent of this counter fix.
-    reject_fo_server = ServerSpec(
+    # The client takes the PLCTAG_ERR_DUPLICATE branch for this and retries inside the
+    # session with a fresh connection serial number, which the next check asserts.  It used
+    # to treat the rejection as PLCTAG_ERR_REMOTE_ERR and recover only via an outer
+    # session-recreation retry, tearing down the socket to re-ask a question the PLC had
+    # already told it how to fix.
+    dup_conn_id_server = ServerSpec(
         exe_path=exe("ab_server"),
         args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
-                        "--tag=TestBigArray:DINT[2000]", "--reject_fo=1"],
+                        "--tag=TestBigArray:DINT[2000]", "--dup-conn-id-tries=1"],
         startup_wait_s=3,
     )
-    reject_fo_test = sec.test("ForwardOpen rejection persists across reconnect, then succeeds",
+    dup_conn_id_test = sec.test("ForwardOpen rejection persists across reconnect, then succeeds",
               [exe("tag_rw2"), "--type=sint32",
                f"--tag=protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray",
-               "--debug=4"], T, server=reject_fo_server)
+               "--debug=4"], T, server=dup_conn_id_server)
     sec.test("check ForwardOpen was rejected exactly once before succeeding",
-              None, T, depends_on=reject_fo_test.id, ports_needed=0,
-              check=CheckSpec(log_file=reject_fo_test.log_file,
-                               pattern=r"Forward Open command failed", expected=1))
+              None, T, depends_on=dup_conn_id_test.id, ports_needed=0,
+              check=CheckSpec(log_file=dup_conn_id_test.log_file,
+                               pattern=r"Forward Open failed:", expected=1))
+    # The recovery has to be the in-session retry and not the outer reconnect: one rejection
+    # spends exactly one of the five duplicate-ID retries, and the socket is never dropped.
+    sec.test("check the duplicate connection ID was retried in-session",
+              None, T, depends_on=dup_conn_id_test.id, ports_needed=0,
+              check=CheckSpec(log_file=dup_conn_id_test.log_file,
+                               pattern=r"Duplicate connection ID, retry 1 of 20", expected=1))
+
+    # A PLC that refuses every connection ID is not going to be talked round, so the retries
+    # are budgeted.  Without the budget this is an unbounded loop at full speed: each refusal
+    # arrives immediately, the next request goes out immediately, and the handler thread spins
+    # for as long as the PLC keeps saying no.
+    #
+    # --dup-conn-id-tries keeps rejecting once its count is exhausted, so a count past any plausible
+    # number of attempts means every ForwardOpen in this test is refused.
+    dup_forever_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                        "--tag=TestBigArray:DINT[2000]", "--dup-conn-id-tries=1000"],
+        startup_wait_s=1,
+    )
+    dup_forever_test = sec.test("ForwardOpen refused with a duplicate ID forever gives up",
+              [exe("tag_rw2"), "--type=sint32",
+               f"--tag=protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray",
+               "--debug=4"], F, server=dup_forever_server, expect_failure=True)
+    # The whole budget is spent before giving up -- retry 20 of 20 is the last one attempted.
+    # The session then backs off and starts over, so this can appear more than once.
+    sec.test("check every duplicate ID retry in the budget was used",
+              None, T, depends_on=dup_forever_test.id, ports_needed=0,
+              check=CheckSpec(log_file=dup_forever_test.log_file,
+                               pattern=r"Duplicate connection ID, retry 20 of 20", expected=1, at_least=True))
+    sec.test("check the duplicate ID retry budget was enforced",
+              None, T, depends_on=dup_forever_test.id, ports_needed=0,
+              check=CheckSpec(log_file=dup_forever_test.log_file,
+                               pattern=r"it has no connection to give us", expected=1, at_least=True))
+    # Past the budget it must stop asking, not keep going.
+    sec.test("check the duplicate ID retries stopped at the budget",
+              None, T, depends_on=dup_forever_test.id, ports_needed=0,
+              check=CheckSpec(log_file=dup_forever_test.log_file,
+                               pattern=r"Duplicate connection ID, retry 21 of 20", expected=0))
+    # The backoff between give-ups has to grow.  It restarts only on reaching SESSION_IDLE, so a
+    # session that registers and then fails its ForwardOpen every time still backs off; resetting
+    # it any earlier pins the reconnect at the initial delay and spins the handler thread.
+    sec.test("check the reconnect backoff grows while the ForwardOpen keeps failing",
+              None, T, depends_on=dup_forever_test.id, ports_needed=0,
+              check=CheckSpec(log_file=dup_forever_test.log_file,
+                               pattern=r"waiting \d{4,}ms before reconnecting", expected=1, at_least=True))
+
+    # connection_retry_max_delay_ms caps that growth.  Same server and same endless refusal as
+    # above, so the only difference is the attribute: the test above reaches four-digit waits
+    # and this one must not.
+    capped_retry_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                        "--tag=TestBigArray:DINT[2000]", "--dup-conn-id-tries=1000"],
+        startup_wait_s=1,
+    )
+    capped_retry_test = sec.test("connection_retry_max_delay_ms caps the reconnect backoff",
+              [exe("tag_rw2"), "--type=sint32",
+               f"--tag=protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray"
+               "&connection_retry_max_delay_ms=999",
+               "--debug=4"], F, server=capped_retry_server, expect_failure=True)
+    sec.test("check the capped backoff still retried",
+              None, T, depends_on=capped_retry_test.id, ports_needed=0,
+              check=CheckSpec(log_file=capped_retry_test.log_file,
+                               pattern=r"waiting \d+ms before reconnecting", expected=1, at_least=True))
+    # 999 and not a round number: the check is a regex over the log and cannot compare numbers,
+    # so the cap is chosen to make "over the cap" exactly "four or more digits".
+    sec.test("check the capped backoff never exceeded the attribute",
+              None, T, depends_on=capped_retry_test.id, ports_needed=0,
+              check=CheckSpec(log_file=capped_retry_test.log_file,
+                               pattern=r"waiting \d{4,}ms before reconnecting", expected=0))
 
     # A partial-transfer status with no payload is legitimate -- packing several requests into
     # one packet leaves the later ones only a bare CIP header -- so a few in a row must be
@@ -629,6 +1241,86 @@ def build_manifest() -> Manifest:
                f"--tag=protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray",
                "--debug=2"], T, server=reject_size_server)
 
+    # A PLC without the Large Forward Open refuses it with 0x08: the client drops to the plain
+    # Forward Open at 504 bytes and connects.
+    no_large_fo_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                        "--tag=TestBigArray:DINT[2000]", "--no_large_fo"],
+        startup_wait_s=1,
+    )
+    no_large_fo_test = sec.test("Large Forward Open refused with 0x08 falls back to the plain one",
+              [exe("tag_rw2"), "--type=sint32",
+               f"--tag=protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray",
+               "--debug=4"], T, server=no_large_fo_server)
+    sec.test("check the plain Forward Open was used",
+              None, T, depends_on=no_large_fo_test.id, ports_needed=0,
+              check=CheckSpec(log_file=no_large_fo_test.log_file,
+                               pattern=r"Forward Open for 504 bytes using the plain service", expected=1))
+
+    # A PLC that is still starting up accepts connections and drops them.  The client backs off
+    # instead of storming it, and connects once it is up: 3s of drops, read timeout 10s.
+    startup_close_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                        "--tag=TestBigArray:DINT[2000]", "--startup-close-ms=3000"],
+        startup_wait_s=1,
+    )
+    startup_close_test = sec.test("a PLC that drops connections while it starts up is connected to once it is up",
+              [exe("tag_rw2"), "--type=sint32",
+               f"--tag=protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray",
+               "--timeout=10000"], T, server=startup_close_server)
+    sec.test("check: the starting-up PLC dropped connections, but was not stormed",
+              None, T, depends_on=startup_close_test.id, ports_needed=0,
+              check=CheckSpec(log_file=startup_close_test.server_log_file,
+                               pattern=r"Fault: closing the connection at once", expected=1, at_most=20))
+
+    # A PLC that accepts every connection and drops it at once, for longer than the read waits:
+    # the client never gets past RegisterSession.  The TCP connect succeeded, so each drop counts as
+    # a drop, as for Modbus: the first 5 in a second wait 100ms, then the waits double, so the 5s read
+    # sees about 11 connections.  Treated as failed connects, with the waits doubling from the
+    # first, it would be 6 or 7.
+    reg_drop_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                        "--tag=TestBigArray:DINT[2000]", "--startup-close-ms=60000"],
+        startup_wait_s=1,
+    )
+    reg_drop_test = sec.test("a PLC that drops every connection before RegisterSession is not reconnected to in a storm",
+              [exe("tag_rw2"), "--type=sint32",
+               f"--tag=protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray",
+               "--timeout=5000"], T, server=reg_drop_server, expect_failure=True)
+    sec.test("check: the RegisterSession drop test's client backed off",
+              None, T, depends_on=reg_drop_test.id, ports_needed=0,
+              check=CheckSpec(log_file=reg_drop_test.server_log_file,
+                               pattern=r"Fault: closing the connection at once", expected=8, at_most=20))
+
+    # A PLC that sets up the session and connection, then drops it on the first request.  The
+    # client must back off, not reconnect many times a second: the first 5 reconnects in a second
+    # wait 100ms, then the waits double.  In the 5s the read waits that is about 11 connections.
+    storm_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                        "--tag=TestBigArray:DINT[2000]", "--close-every=1"],
+        startup_wait_s=1,
+    )
+    storm_test = sec.test("a PLC that drops every connection is not reconnected to in a storm",
+              [exe("tag_rw2"), "--type=sint32",
+               f"--tag=protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray",
+               "--timeout=5000"], T, server=storm_server, expect_failure=True)
+    sec.test("check: the storm test's client backed off",
+              None, T, depends_on=storm_test.id, ports_needed=0,
+              check=CheckSpec(log_file=storm_test.server_log_file,
+                               pattern=r"Fault: closing the connection unanswered", expected=5, at_most=20))
+    unconnected_storm_test = sec.test("a PLC that drops every unconnected request's connection is not reconnected to in a storm",
+              [exe("tag_rw2"), "--type=sint32",
+               f"--tag=protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray&use_connected_msg=0",
+               "--timeout=5000"], T, server=storm_server, expect_failure=True)
+    sec.test("check: the unconnected storm test's client backed off",
+              None, T, depends_on=unconnected_storm_test.id, ports_needed=0,
+              check=CheckSpec(log_file=unconnected_storm_test.server_log_file,
+                               pattern=r"Fault: closing the connection unanswered", expected=5, at_most=20))
+
     tiny_size_server = ServerSpec(
         exe_path=exe("ab_server"),
         args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
@@ -642,7 +1334,7 @@ def build_manifest() -> Manifest:
     sec.test("check the tiny connection size was rejected",
               None, T, depends_on=tiny_size_test.id, ports_needed=0,
               check=CheckSpec(log_file=tiny_size_test.log_file,
-                               pattern=r"below the \d+ bytes this protocol needs", expected=1))
+                               pattern=r"No connection size left to try", expected=1))
 
     # --corrupt=<kind>[:<count>] makes the server send deliberately malformed responses, which is
     # the only way to reach the library's response-validation checks: every other fault-injection
@@ -653,15 +1345,15 @@ def build_manifest() -> Manifest:
     # the specific warning rather than just the failure -- otherwise deleting a check would still
     # "pass" as long as something later rejected the tag.
     def corrupt_test(section, name, kind, gateway, tag_attrs, pattern, elem_type="sint32", plc_args=None,
-                     tag_def="TestDINTArray:DINT[10]"):
+                     tag_def="TestDINTArray:DINT[10]", count=100, expect_failure=True):
         server = ServerSpec(
             exe_path=exe("ab_server"),
             args_template=(plc_args or []) + ["--debug", "--port={PORT}", f"--tag={tag_def}",
-                                              f"--corrupt={kind}:100"],
+                                              f"--corrupt={kind}:{count}"],
             startup_wait_s=1,
         )
         t = section.test(name, [exe("tag_rw2"), f"--type={elem_type}", f"--tag={tag_attrs}", "--debug=4"],
-                         F, server=server, expect_failure=True)
+                         F, server=server, expect_failure=expect_failure)
         # at_least: the client retries, and each attempt logs the warning again.
         section.test(f"check: {name}", None, F, depends_on=t.id, ports_needed=0,
                      check=CheckSpec(log_file=t.log_file, pattern=pattern, expected=1, at_least=True))
@@ -669,20 +1361,28 @@ def build_manifest() -> Manifest:
     ab_corrupt_tag = f"protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestDINTArray"
     ab_corrupt_args = ["--plc=ControlLogix", "--path=1,0"]
 
+    # Logix packs every request, so a bad frame is a bad packet: the requests go back on the queue,
+    # the connection is rebuilt, and the read succeeds once the corruption stops.
     corrupt_test(sec, "AB CPF item count", "cpf_count", egw, ab_corrupt_tag,
-                 r"Connected response has 3 CPF items, expected 2!", plc_args=ab_corrupt_args)
+                 r"Connected response has 3 CPF items, expected 2!", plc_args=ab_corrupt_args,
+                 count=3, expect_failure=False)
     corrupt_test(sec, "AB CPF item type", "cpf_type", egw, ab_corrupt_tag,
-                 r"Connected response CPF item types are 00ff/00b1, expected 00a1/00b1!", plc_args=ab_corrupt_args)
+                 r"Connected response CPF item types are 00ff/00b1, expected 00a1/00b1!", plc_args=ab_corrupt_args,
+                 count=3, expect_failure=False)
     corrupt_test(sec, "AB connection ID mismatch", "conn_id", egw, ab_corrupt_tag,
                  r"Connected response is for connection [0-9a-f]+ but ours is [0-9a-f]+!", plc_args=ab_corrupt_args)
     corrupt_test(sec, "AB CPF data item length mismatch", "item_len", egw, ab_corrupt_tag,
-                 r"Connected data item claims \d+ bytes but the response is \d+ bytes", plc_args=ab_corrupt_args)
+                 r"Connected data item claims \d+ bytes but the response is \d+ bytes", plc_args=ab_corrupt_args,
+                 count=3, expect_failure=False)
     # short_cpf lands on the ForwardOpen reply, which the client length-checks before the CIP
     # layer ever sees it; short_cip is connected-only, so it reaches the read response instead.
     corrupt_test(sec, "AB ForwardOpen reply too short", "short_cpf", egw, ab_corrupt_tag,
                  r"Forward Open response of \d+ bytes is too short", plc_args=ab_corrupt_args)
+    # The CIP tags carry only the CIP message now, so this length check sits in the transport
+    # (validate_response_cpf) rather than in ab_common.c / omron_common.c, neither of which sees
+    # the framing any more.  The Omron copy of this test reads the same for the same reason.
     corrupt_test(sec, "AB connected response too short for a CIP reply", "short_cip", egw, ab_corrupt_tag,
-                 r"Connected response of \d+ bytes is too short to hold a CIP response", plc_args=ab_corrupt_args)
+                 r"Connected response of \d+ bytes is too short for a CIP response", plc_args=ab_corrupt_args)
     corrupt_test(sec, "AB wrong EIP command in reply", "eip_cmd", egw, ab_corrupt_tag,
                  r"Received EIP command [0-9a-f]+ in response to command [0-9a-f]+!", plc_args=ab_corrupt_args)
     corrupt_test(sec, "AB wrong EIP session handle", "session", egw, ab_corrupt_tag,
@@ -690,7 +1390,7 @@ def build_manifest() -> Manifest:
     corrupt_test(sec, "AB wrong sender context echoed", "context", egw, ab_corrupt_tag,
                  r"Received a response with sender context [0-9a-f]+ but we sent", plc_args=ab_corrupt_args)
 
-    # --delay= applied to every response (including session register and
+    # --delay-ms= applied to every response (including session register and
     # ForwardOpen, not just reads -- see ab_server's request_handler) paired
     # with a short client timeout deterministically hits PLCTAG_ERR_TIMEOUT,
     # instead of relying on incidental resource contention the way most
@@ -698,7 +1398,7 @@ def build_manifest() -> Manifest:
     big_delay_server = ServerSpec(
         exe_path=exe("ab_server"),
         args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
-                        "--tag=TestBigArray:DINT[2000]", "--delay=5000"],
+                        "--tag=TestBigArray:DINT[2000]", "--delay-ms=5000"],
         startup_wait_s=3,
     )
     sec.test("deterministic timeout via injected response delay",
@@ -710,21 +1410,53 @@ def build_manifest() -> Manifest:
     # ERR_WAIT needs a port nothing is listening on; async/sync manage their
     # own ab_server internally (they take the ab_server path + port as argv).
     sec = m.section("standalone")
+    # Races plc_tag_create() against plc_tag_shutdown().  Needs no server: the creates are
+    # meant to fail to connect, and what is counted is whether every tag created during the
+    # shutdown got its DESTROYED event.
+    sec.test("create racing shutdown leaves no tag behind",
+              [exe("test_create_shutdown_race")], F, server=None, ports_needed=0)
+    # The system tags: version and debug, and what they refuse (auto-destroy, other names).
+    sec.test("system tags, and their refusals",
+              [exe("test_special")], F, server=None, ports_needed=0)
+    data_format_refused(sec, "json on a system tag", "protocol=system&name=version&data_format=json", server=None,
+                        ports_needed=0)
+    sec.test("plc_tag_set_size is refused on a system tag",
+              [exe("test_set_size_fixed"), "--tag=protocol=system&name=version"], F, server=None, ports_needed=0)
     sec.test("@connection tag ERR_WAIT on unreachable host (no server running)",
               [exe("test_connection_tag"),
                "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&plc=ControlLogix&name=@connection",
                "--expect-err"], T, ports_needed=1)
+    sec.test("@connection tag ERR_WAIT on unreachable host (Modbus, no server running)",
+              [exe("test_connection_tag"),
+               "--tag=protocol=modbus-tcp&gateway=127.0.0.1:{PORT}&path=0&name=@connection",
+               "--expect-err"], T, ports_needed=1)
+    sec.test("@connection tag ERR_WAIT on unreachable host (Omron, no server running)",
+              [exe("test_connection_tag"),
+               "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=18,127.0.0.1&plc=omron-njnx&name=@connection",
+               "--expect-err"], T, ports_needed=1)
     sec.test("Test async reconnect after PLC outage",
               [exe("test_reconnect_after_outage_async"), exe("ab_server"), "{PORT}"], T, ports_needed=1)
+    # Nothing listens on the port, so the connection keeps retrying; the cap is set after the retries start.
+    sec.test("a retry cap set at runtime caps the reconnect waits (AB, no server running)",
+              [exe("test_conn_settings"), "--mode=retry-runtime",
+               "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray"],
+              T, ports_needed=1)
+    sec.test("a retry cap set at runtime caps the reconnect waits (Modbus, no server running)",
+              [exe("test_conn_settings"), "--mode=retry-runtime",
+               "--tag=protocol=modbus-tcp&gateway=127.0.0.1:{PORT}&path=0&elem_count=2&name=hr10"], T, ports_needed=1)
     sec.test("Test sync reconnect after PLC outage",
               [exe("test_reconnect_after_outage_sync"), exe("ab_server"), "{PORT}"], T, ports_needed=1)
+    # Nothing is due and nothing is in flight, so only the handler watching the socket while it
+    # waits can see the server go away.
+    sec.test("a PLC closing an idle connection is noticed at once",
+              [exe("test_idle_peer_close"), exe("ab_server"), "{PORT}"], T, ports_needed=1)
 
     # --- ControlLogix functional/slow (delay=100) section -------------------
     slow_server = ServerSpec(
         exe_path=exe("ab_server"),
         args_template=["--port={PORT}", "--plc=ControlLogix", "--path=1,0",
                         "--tag=TestBigArray:DINT[2000]", "--tag=Test_Array_1:DINT[1000]",
-                        "--tag=Test_Array_2x3:DINT[2,3]", "--tag=Test_Array_2x3x4:DINT[2,3,4]", "--delay=100"],
+                        "--tag=Test_Array_2x3:DINT[2,3]", "--tag=Test_Array_2x3x4:DINT[2,3,4]", "--delay-ms=100"],
         startup_wait_s=1,
     )
     sgw = "127.0.0.1:{PORT}"
@@ -734,7 +1466,7 @@ def build_manifest() -> Manifest:
               [exe("test_callback"), f"--tag=protocol=ab-eip&gateway={sgw}&path=1,0&cpu=LGX&elem_count=10&name=TestBigArray"], F)
     # Hardcoded to the library's default gateway/port like the four
     # controllogix_fast tests above -- reuses that same pinned-port server
-    # config and serialization group (no need for --delay=100 here; this
+    # config and serialization group (no need for --delay-ms=100 here; this
     # test doesn't exercise that timing).
     sec.test("emulator test extended callbacks sync", [exe("test_callback_ex")], F,
               server=fast_default_port_server, ports_needed=0, exclusive_default_port=True)
@@ -745,37 +1477,92 @@ def build_manifest() -> Manifest:
     micro800_server = ServerSpec(
         exe_path=exe("ab_server"),
         args_template=["--debug", "--plc=Micro800", "--port={PORT}", "--tag=TestDINTArray:DINT[10]",
-                        "--tag=TestString:STRING[4]"],
+                        "--tag=VarShort:VSHORTSTRING[4]",
+                        "--udt=Point:x:DINT,y:REAL", "--tag=P:Point[1]", "--tag=Flags:BOOL[16]", "--tag=Flag:BOOL[1]"],
         startup_wait_s=1,
     )
 
     sec = m.section("micro800", server=micro800_server)
+    list_identity(sec, "Micro800", 1, 14, 200, "2080-LC50-24QWB")
+    sec.test("identity, unrouted",
+              [exe("get_identity"), "--tag=protocol=ab_eip&gateway=127.0.0.1:{PORT}&plc=generic&name=@identity&debug=3"], F)
+    # A Micro800 lists its UDTs but leaves its BOOL arrays out of the listing.  No path, so none in the tag strings.
+    list_tags_cip_tests(sec, "Micro800", "protocol=ab-eip&gateway=127.0.0.1:{PORT}",
+                        r'(?=.*"name":"Point","instance_size")'
+                        r'(?=.*&gateway=127\.0\.0\.1:\d+&plc=micro800&elem_count=10&name=TestDINTArray")'
+                        r'(?=.*"name":"Flag",)(?!.*"name":"Flags",)')
+    sec.test("tag listing read twice (Micro800)",
+              [exe("test_tag_listing_reread"), "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&plc=micro800&name=@tags"], F)
+    data_format_json_tests(sec, "Micro800", "protocol=ab-eip&gateway=127.0.0.1:{PORT}&plc=micro800",
+                           r'^JSON: (?=.*\{"name":"Flag","instance_id":\d+,"type":\{"kind":"atomic","code":193,"name":"BOOL"\},"elem_size":1,"dims":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&plc=micro800&elem_count=1&name=Flag"\})'
+                           r'(?=.*\{"name":"TestDINTArray","instance_id":\d+,"type":\{"kind":"atomic","code":196,"name":"DINT"\},"elem_size":4,"dims":\[10\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&plc=micro800&elem_count=10&name=TestDINTArray"\})',
+                           r'^JSON: (?=\{"format":"libplctag\.udt","version":1,"udt_id":1,"name":"Point","instance_size":8,"fields":\['
+                           r'\{"name":"x","offset":0,"type":\{"kind":"atomic","code":196,"name":"DINT"\}\},'
+                           r'\{"name":"y","offset":4,"type":\{"kind":"atomic","code":202,"name":"REAL"\}\}\]\}$)')
+    sec.test("identity, Micro800, connected",
+              [exe("get_identity"), "--tag=protocol=ab_eip&gateway=127.0.0.1:{PORT}&plc=micro800&name=@identity&debug=3"], F)
     sec.test("basic Micro800 read/write",
               [exe("tag_rw2"), "--type=sint32", "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&plc=micro800&name=TestDINTArray",
                "--write=42", "--debug=4"], F)
-    # Micro800's STRING is a SHORT_STRING: a 1-byte count and that many characters, up to 255.
-    # Two things have to be spelled out by hand here.  First, the library maps every AB CIP PLC
-    # onto the Logix 88-byte string definition (eip_cip.c cip_tag_byte_order), so it does not
-    # know about SHORT_STRING at all.  Second, a real Micro800 returns only the count byte and
-    # the valid characters, while ab_server stores every element in a full-size 256-byte slot,
-    # so the definition below is fixed-length to match the simulator, not the hardware.
-    sec.test("Micro800 SHORT_STRING read/write",
+    # No plc: identified from "2080-", connected, so the Message Router goes on the path.
+    no_plc_m800 = sec.test("no plc: identified as Micro800, read/write",
+              [exe("tag_rw2"), "--type=sint32", "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&name=TestDINTArray",
+               "--write=43", "--check", "--debug=4"], F)
+    sec.test("check: no plc identified the device as Micro800", None, F, depends_on=no_plc_m800.id, ports_needed=0,
+              check=CheckSpec(log_file=no_plc_m800.log_file, pattern=r"Identified a Micro800, connected\.", expected=1))
+    # A real Micro800 packs its strings: a one-byte count and exactly that many characters, no
+    # terminator, no padding to a capacity, so an array of them has no element stride.
+    # VSHORTSTRING is the simulator's version of that, and cip_short_string_byte_order is what lets
+    # the library read it with no string attributes given at all -- the defaults used to be the
+    # Logix STRING UDT's, whose four-byte count misreads even a single string.  Element i holds
+    # i+1 copies of 'a'+i, so a client that assumes a stride reads the wrong bytes.
+    var_short_test = sec.test("Micro800 packed SHORT_STRING array, default attributes",
               [exe("tag_rw2"), "--type=string",
-               "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&plc=micro800&elem_count=4&name=TestString"
-               "&str_is_counted=1&str_count_word_bytes=1&str_is_fixed_length=1&str_total_length=256"
-               "&str_max_capacity=255&str_pad_bytes=0&str_is_zero_terminated=0",
-               "--debug=4", "--write=str_zero,str_one,ShortStr,str_three"], F)
+               "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&plc=micro800&elem_count=4&name=VarShort",
+               "--debug=4"], F)
+    sec.test("check: Micro800 packed SHORT_STRING array", None, F, depends_on=var_short_test.id, ports_needed=0,
+              check=CheckSpec(log_file=var_short_test.log_file,
+                              pattern=r'^data\[0\]="a"$|^data\[1\]="bb"$|^data\[2\]="ccc"$|^data\[3\]="dddd"$',
+                              expected=4))
+    # Writing strings of different lengths changes the packed extent, which is what
+    # allow_field_resize permits and what the simulator has to reallocate for.
+    sec.test("Micro800 packed SHORT_STRING round trip with changed lengths",
+              [exe("tag_rw2"), "--type=string",
+               "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&plc=micro800&elem_count=4"
+               "&allow_field_resize=1&name=VarShort",
+               "--debug=4", "--write=w0,ww1,www2,wwww3"], F)
 
     # --- Omron section ---------------------------------------------------------
     omron_server = ServerSpec(
         exe_path=exe("ab_server"),
         args_template=["--debug", "--plc=Omron", "--port={PORT}", "--tag=TestDINTArray:DINT[10]",
-                        "--tag=TestString:STRING[4]"],
+                        "--tag=TestString:STRING[4]", "--tag=VarStrings:VSTRING[4]",
+                        "--udt=Point:x:DINT,y:REAL,z:INT", "--tag=P1:Point[1]", "--tag=_SysFlag:DINT[1]"],
         startup_wait_s=1,
     )
     ogw = "127.0.0.1:{PORT}"
 
     sec = m.section("omron", server=omron_server)
+    # Omron packs too, connected or not; allow_packing=0 sends a request bare.  Each case gets its
+    # own simulator so the server log holds only its requests.
+    for conn_name, conn_attr in (("connected", ""), ("unconnected", "&use_connected_msg=0")):
+        for pack_name, pack_attr, packed in (("packed", "", True), ("bare", "&allow_packing=0", False)):
+            t = sec.test(f"{conn_name} Omron requests go {pack_name}",
+                         [exe("tag_rw2"), "--type=sint32",
+                          f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=10"
+                          f"&name=TestDINTArray{conn_attr}{pack_attr}",
+                          "--write=1,2,3,4,5,6,7,8,9,10"], F,
+                         server=ServerSpec(exe_path=exe("ab_server"),
+                                           args_template=["--debug", "--plc=Omron", "--port={PORT}",
+                                                          "--tag=TestDINTArray:DINT[10]"],
+                                           startup_wait_s=1))
+            sec.test(f"check: {conn_name} Omron {pack_name} requests", None, F, depends_on=t.id, ports_needed=0,
+                     check=CheckSpec(log_file=t.server_log_file, pattern=r"Multi-service request contains",
+                                     expected=(2 if packed else 0), at_least=packed))
+    sec.test("identity, unrouted",
+              [exe("get_identity"), f"--tag=protocol=ab_eip&gateway={ogw}&plc=generic&name=@identity&debug=3"], F)
+    sec.test("identity, Omron, connected",
+              [exe("get_identity"), f"--tag=protocol=ab_eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=@identity&debug=3"], F)
     sec.test("basic Omron read/write",
               [exe("tag_rw2"), "--type=sint32", f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray",
                "--write=42", "--debug=4"], F)
@@ -783,6 +1570,84 @@ def build_manifest() -> Manifest:
               [exe("tag_rw2"), "--type=string",
                f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=4&name=TestString",
                "--debug=4", "--write=str_zero,str_one,CipStr,str_three"], F)
+    # A real NJ/NX packs its strings at their actual length -- two-byte count, that many
+    # characters, a zero terminator, no padding to a capacity -- so an array of them has no
+    # element stride.  VSTRING is the simulator's version of that; the STRING above is
+    # fixed-stride and cannot express it.  Element i holds i+1 copies of 'a'+i, so a client
+    # that assumes a stride reads the wrong bytes and the check below fails.
+    var_str_test = sec.test("Omron variable-length CIP STRING array",
+              [exe("tag_rw2"), "--type=string",
+               f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=4&name=VarStrings",
+               "--debug=4"], F)
+    sec.test("check: Omron variable-length CIP STRING array", None, F, depends_on=var_str_test.id, ports_needed=0,
+              check=CheckSpec(log_file=var_str_test.log_file,
+                              pattern=r'^data\[0\]="a"$|^data\[1\]="bb"$|^data\[2\]="ccc"$|^data\[3\]="dddd"$',
+                              expected=4))
+
+    # discovery: ab_server answers ListIdentity with the interface that faces the scanner.
+    list_identity(sec, "Omron", 47, 14, 142, "NX102-9000")
+
+    # Omron @tags (Get Instance List 0x5F, then Get Attributes All per variable) and @udt/N
+    # (the Variable Type Object, class 0x6C) fill the Logix layouts, so the JSON is the same
+    # as Logix's.  _SysFlag is a system variable, from a second instance list walk, and carries
+    # the system bit.
+    list_tags_cip_tests(sec, "Omron", f"protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1",
+                        r'(?=.*"name":"P1","instance_id":\d+,"type":\{"kind":"udt","udt_id":1\})'
+                        r'(?=.*"name":"_SysFlag","instance_id":\d+,"type":\{"kind":"system","code":196,"name":"DINT"\})'
+                        r'(?=.*"name":"TestDINTArray","instance_id":\d+,"type":\{[^}]*\},"elem_size":4,"dims":\[10\],'
+                        r'"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=18,127\.0\.0\.1&plc=omron-njnx&elem_count=10&name=TestDINTArray")'
+                        r'(?=.*"name":"Point","instance_size":12,"fields":\[\{"name":"x","offset":0,.*"name":"z","offset":8,)')
+
+    # An Omron packs a BOOL array and replies in whole 2-byte words: 17 BOOLs are 4 bytes.
+    obool = sec.test("Omron BOOL[17] reads as 4 packed bytes",
+                     [exe("tag_rw2"), "--type=uint8",
+                      f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=17&name=B17"], F,
+                     server=ServerSpec(exe_path=exe("ab_server"),
+                                       args_template=["--debug", "--plc=Omron", "--port={PORT}", "--tag=B17:BOOL[17]"],
+                                       startup_wait_s=1))
+    for idx, n in ((3, 1), (4, 0)):
+        sec.test(f"check: the Omron BOOL[17] read has {n} data[{idx}]", None, F, depends_on=obool.id, ports_needed=0,
+                 check=CheckSpec(log_file=obool.log_file, pattern=rf"^data\[{idx}\]=", expected=n))
+    # The whole array is written as the packed bytes it reads as.
+    sec.test("Omron BOOL[17] writes as 4 packed bytes",
+             [exe("tag_rw2"), "--type=uint8",
+              f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=17&name=B17",
+              "--write=165,3,1,0", "--check"], F,
+             server=ServerSpec(exe_path=exe("ab_server"),
+                               args_template=["--debug", "--plc=Omron", "--port={PORT}", "--tag=B17:BOOL[17]"],
+                               startup_wait_s=1))
+    # One element is written as one byte, type BOOL; --check reads that element back.
+    sec.test("Omron BOOL[17] element 5 writes as one byte",
+             [exe("tag_rw2"), "--type=uint8",
+              f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=B17[5]",
+              "--write=1", "--check"], F,
+             server=ServerSpec(exe_path=exe("ab_server"),
+                               args_template=["--debug", "--plc=Omron", "--port={PORT}", "--tag=B17:BOOL[17]"],
+                               startup_wait_s=1))
+    # One element of it is one byte holding that bit, still type BOOL.  --random-fill=7 makes byte 0
+    # 0xE7, so B17[2] is 1 and B17[3] is 0.
+    for idx, val in ((2, 1), (3, 0)):
+        one = sec.test(f"Omron BOOL[17] element {idx} reads as one byte",
+                       [exe("tag_rw2"), "--type=uint8",
+                        f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=B17[{idx}]"], F,
+                       server=ServerSpec(exe_path=exe("ab_server"),
+                                         args_template=["--debug", "--plc=Omron", "--port={PORT}", "--tag=B17:BOOL[17]",
+                                                        "--random-fill=7"],
+                                         startup_wait_s=1))
+        sec.test(f"check: Omron BOOL[17] element {idx} is the one byte {val}", None, F, depends_on=one.id, ports_needed=0,
+                 check=CheckSpec(log_file=one.log_file, pattern=rf"^data\[0\]={val} |^data\[1\]=", expected=1))
+
+    # R1 and R2: two reads of one @tags handle agree, and elem_count is the number of entries.
+    # ab_server has no Logix listing, so the Rockwell side of this runs on hardware.
+    sec.test("Omron @tags reread, elem_count is the entry count",
+              [exe("test_tag_listing_reread"), f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=@tags"], F)
+    data_format_json_tests(sec, "Omron", f"protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx",
+                           r'^JSON: (?=.*\{"name":"P1","instance_id":\d+,"type":\{"kind":"udt","udt_id":1\},"elem_size":12,"dims":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=18,127\.0\.0\.1&plc=omron-njnx&elem_count=1&name=P1"\})'
+                           r'(?=.*\{"name":"_SysFlag","instance_id":\d+,"type":\{"kind":"system","code":196,"name":"DINT"\},"elem_size":4,"dims":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=18,127\.0\.0\.1&plc=omron-njnx&elem_count=1&name=_SysFlag"\})',
+                           POINT_UDT_JSON)
+    data_format_refused(sec, "json on a data tag (Omron)",
+                        f"protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray&data_format=json")
+
     # The Omron module has its own copies of the attribute checks -- same wording, different
     # module tag in the log -- so they need their own tests rather than riding on the AB ones.
     # Note that omron_common.c only guards the element count; it has no elem_size or overall
@@ -828,11 +1693,11 @@ def build_manifest() -> Manifest:
     corrupt_test(sec, "Omron ForwardOpen reply too short", "short_cpf", ogw, omron_corrupt_tag,
                  r"Forward Open response of \d+ bytes is too short", plc_args=omron_corrupt_args)
     corrupt_test(sec, "Omron connected response too short for a CIP reply", "short_cip", ogw, omron_corrupt_tag,
-                 r"Connected response of \d+ bytes is too short to hold a CIP response", plc_args=omron_corrupt_args)
+                 r"Connected response of \d+ bytes is too short for a CIP response", plc_args=omron_corrupt_args)
     corrupt_test(sec, "Omron wrong EIP command in reply", "eip_cmd", ogw, omron_corrupt_tag,
                  r"Received EIP command [0-9a-f]+ in response to command [0-9a-f]+!", plc_args=omron_corrupt_args)
-    corrupt_test(sec, "Omron wrong EIP connection handle", "session", ogw, omron_corrupt_tag,
-                 r"Received a response for connection handle [0-9a-f]+ but this connection is", plc_args=omron_corrupt_args)
+    corrupt_test(sec, "Omron wrong EIP session handle", "session", ogw, omron_corrupt_tag,
+                 r"Received a response for session handle [0-9a-f]+ but this session is", plc_args=omron_corrupt_args)
     corrupt_test(sec, "Omron wrong sender context echoed", "context", ogw, omron_corrupt_tag,
                  r"Received a response with sender context [0-9a-f]+ but we sent", plc_args=omron_corrupt_args)
 
@@ -840,47 +1705,30 @@ def build_manifest() -> Manifest:
               [exe("thread_stress"), "10", f"protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray"], S)
     sec.test("idle disconnect and reconnect with runtime timeout change (Omron)",
               [exe("test_idle_disconnect"), f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray"], T)
+    sec.test("connection_retry_max_delay_ms read and clamped at create (Omron)",
+              [exe("test_retry_attr"), f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray"], F)
+    sec.test("connection settings set at create, on join and at runtime (Omron)",
+              [exe("test_conn_settings"),
+               f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray",
+               f"--conn-tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=@connection"], F)
     sec.test("@connection tag connection state transitions (Omron)",
               [exe("test_connection_tag"), f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&connection_inactivity_timeout_ms=5000&name=@connection"], T)
     sec.test("multiple simultaneous @connection tags on same session (Omron)",
               [exe("test_connection_tag"),
                f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=@connection",
                "--num-tags=3",
-               f"--data-tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=1&name=TestDINTArray[0]"], F)
+               f"--data-tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=1&name=TestDINTArray[0]",
+               "--idle-timeout-ms=5000"], F)
     sec.test("@connection tag 2-cycle reconnect (5 s idle timeout, Omron)",
               [exe("test_connection_tag"),
                f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=@connection",
                "--cycles=2",
                f"--data-tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=1&name=TestDINTArray[0]",
                "--idle-timeout-ms=5000"], T)
-    # Omron carries its own copy of the fragment-progress guard, so it needs its own coverage;
-    # the AB tests above run entirely different code.  Both cases need a dedicated server since
-    # --empty_frag counts down across the whole process.
-    omron_empty_frag_transient_server = ServerSpec(
-        exe_path=exe("ab_server"),
-        args_template=["--debug", "--plc=Omron", "--port={PORT}",
-                        "--tag=TestBigArray:DINT[2000]", "--empty_frag=3"],
-        startup_wait_s=1,
-    )
-    sec.test("transient empty fragment responses recover (Omron)",
-              [exe("tag_rw2"), "--type=sint32",
-               f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=1&name=TestBigArray",
-               "--debug=2"], T, server=omron_empty_frag_transient_server)
-
-    omron_empty_frag_stuck_server = ServerSpec(
-        exe_path=exe("ab_server"),
-        args_template=["--debug", "--plc=Omron", "--port={PORT}",
-                        "--tag=TestBigArray:DINT[2000]", "--empty_frag=1000"],
-        startup_wait_s=1,
-    )
-    omron_empty_frag_stuck_test = sec.test("endless empty fragment responses give up instead of looping (Omron)",
-              [exe("tag_rw2"), "--type=sint32",
-               f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=1&name=TestBigArray",
-               "--debug=2"], F, server=omron_empty_frag_stuck_server, expect_failure=True)
-    sec.test("check the stuck transfer reported no forward progress (Omron)",
-              None, T, depends_on=omron_empty_frag_stuck_test.id, ports_needed=0,
-              check=CheckSpec(log_file=omron_empty_frag_stuck_test.log_file,
-                               pattern=r"not making progress", expected=1))
+    # Omron refuses any CIP status but zero, so the AB fragment-progress cases above have no
+    # Omron counterpart -- both shapes of partial status are an error here.  test_omron_frag,
+    # registered below, is where that is covered; it needs its own servers because --empty_frag
+    # and --corrupt count down across the whole process.
 
     sec.test("@connection tag late join (Omron)",
               [exe("test_connection_tag_late_join"),
@@ -890,12 +1738,9 @@ def build_manifest() -> Manifest:
     sec.test("connection stress (multiple connections) Omron",
               [exe("test_connection_stress"), "--num-threads=200",
                f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray"], S)
-    sec.test("Omron tag scheduling fairness",
-              [exe("test_fairness"), f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray[0]&auto_sync_read_ms=200",
-               "--num-tags=200", "--test-duration-secs=10"], S)
     sec.test("emulator test extended callbacks async (Omron)",
               [exe("test_callback_ex_async"), f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=10&name=TestDINTArray"], F)
-    sec.test("create-from-tag API (17 permutation tests with Omron)",
+    sec.test("create-from-tag API (20 permutation tests with Omron)",
               [exe("test_create_from_tag"),
                f"--src-tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=1&name=TestDINTArray[0]",
                "--clone-attrib=name=TestDINTArray[1]&elem_count=1",
@@ -907,6 +1752,11 @@ def build_manifest() -> Manifest:
     sec.test("plc_tag_destroy does not hang after Omron connection loss (issue #625)",
               [exe("test_omron_destroy"), exe("ab_server"), "{PORT}"], F, server=None, ports_needed=1)
 
+    # The AB partial-transfer cases above, replayed against Omron, where every one of them is
+    # refused.  Runs its own ab_server per case on the one allocated port.
+    sec.test("Omron refuses every partial transfer (AB partial cases, Omron)",
+              [exe("test_omron_frag"), exe("ab_server"), "{PORT}"], F, server=None, ports_needed=1)
+
     # --- Micrologix section ----------------------------------------------------
     micrologix_server = ServerSpec(
         exe_path=exe("ab_server"),
@@ -917,18 +1767,78 @@ def build_manifest() -> Manifest:
     mgw = "127.0.0.1:{PORT}"
 
     sec = m.section("micrologix", server=micrologix_server)
+    list_identity(sec, "MicroLogix", 1, 12, 185, "1763-L16BWA B/12.00")
+    sec.test("allow_packing=1 refused, conn_only_use_old_forward_open always 1 (MicroLogix)",
+              [exe("test_conn_settings"), "--mode=no-packing",
+               f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&elem_count=1&name=N7:0"], F)
+    sec.test("abort a PCCC read, then read again",
+              [exe("test_write_before_read"), "--abort-reread",
+               f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&elem_count=1&name=N7:0"], F)
+    missing = sec.test("async create of a missing data file fails for good",
+              [exe("test_write_before_read"), "--missing-tag",
+               f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&elem_count=1&name=N250:0"], F)
+    sec.test("check: missing data file is NOT_FOUND", None, F, depends_on=missing.id, ports_needed=0,
+              check=CheckSpec(log_file=missing.log_file, pattern=r"^Create failed with PLCTAG_ERR_NOT_FOUND\.$", expected=1))
+    # A MicroLogix reached through a ControlLogix chassis: the PCCC request must go in an
+    # Unconnected Send along the path, padded after an odd-length PCCC message as a router
+    # requires.  ab_server rejects a bad layout, but it answers an unrouted request too, so
+    # the check on its log is what proves the routing.
+    mlgx_bridged_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--debug", "--plc=Micrologix", "--port={PORT}", "--path=1,4,18,10.206.1.36", "--tag=N7[10]"],
+        startup_wait_s=1,
+    )
+    mlgx_bridged = sec.test("CIP bridged MicroLogix tag read/write",
+              [exe("tag_rw2"), "--type=sint16",
+               f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&path=1,4,18,10.206.1.36&name=N7:0",
+               "--write=42", "--check", "--debug=4"], F, server=mlgx_bridged_server)
+    sec.test("check the bridged PCCC request went in an Unconnected Send",
+              None, F, depends_on=mlgx_bridged.id, ports_needed=0,
+              check=CheckSpec(log_file=mlgx_bridged.server_log_file, pattern=r"52 02 20 06", expected=2, at_least=True))
+    # The MicroLogix and the PLC/5 answer the Identity object while their data plane is PCCC,
+    # which is the case the bench proves and nothing here did.
+    sec.test("identity, unrouted",
+              [exe("get_identity"), f"--tag=protocol=ab_eip&gateway={mgw}&plc=generic&name=@identity&debug=3"], F)
     sec.test("B data file Micrologix tag read/write",
-              [exe("tag_rw2"), "--type=uint16", f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=B3:0", "--write=0", "--debug=4"], F)
+              [exe("tag_rw2"), "--type=uint16", f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=B3:0", "--write=0", "--check", "--debug=4"], F)
     sec.test("B bit data file Micrologix tag read/write",
-              [exe("tag_rw2"), "--type=bit", f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=B3:0/6", "--write=1", "--debug=4"], F)
+              [exe("tag_rw2"), "--type=bit", f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=B3:0/6", "--write=1", "--check=1", "--debug=4"], F)
     sec.test("N data file Micrologix tag read/write",
-              [exe("tag_rw2"), "--type=sint16", f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=N7:0", "--write=42", "--debug=4"], F)
+              [exe("tag_rw2"), "--type=sint16", f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=N7:0", "--write=42", "--check", "--debug=4"], F)
+    # No plc: identified from "1763-L16BWA", unconnected, so no Message Router on the path.
+    no_plc_mlgx = sec.test("no plc: identified as MicroLogix, N read/write",
+              [exe("tag_rw2"), "--type=sint16", f"--tag=protocol=ab-eip&gateway={mgw}&name=N7:1", "--write=43", "--check", "--debug=4"], F)
+    sec.test("check: no plc identified the device as MicroLogix", None, F, depends_on=no_plc_mlgx.id, ports_needed=0,
+              check=CheckSpec(log_file=no_plc_mlgx.log_file, pattern=r"Identified a MicroLogix, unconnected\.", expected=1))
     sec.test("N bit data file Micrologix tag read/write",
-              [exe("tag_rw2"), "--type=bit", f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=N7:0/10", "--write=1", "--debug=4"], F)
+              [exe("tag_rw2"), "--type=bit", f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=N7:0/10", "--write=1", "--check=1", "--debug=4"], F)
+    # Clearing matters as much as setting: a mask that turns on too much still passes a
+    # write-1 check.  The SLC masked write carries a mask word then a data word, and getting
+    # that layout wrong was accepted here while a real MicroLogix rejected it.
+    sec.test("B bit data file Micrologix tag clear",
+              [exe("tag_rw2"), "--type=bit", f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=B3:0/6", "--write=0", "--check=0", "--debug=4"], F)
+    sec.test("N bit data file Micrologix tag clear",
+              [exe("tag_rw2"), "--type=bit", f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=N7:0/10", "--write=0", "--check=0", "--debug=4"], F)
+    # --check on a bit tag re-reads only that bit, so a mask that also clobbered its
+    # neighbours passes every test above.  test_bit_write stamps a known alternating pattern
+    # on the whole word, flips the one bit, and reads the word back, so collateral damage in
+    # the read-modify-write is visible.  Both polarities, because an AND mask and an OR mask
+    # fail differently.
+    sec.test("Micrologix bit write changes only that bit (B3, SLC masked write)",
+              [exe("test_bit_write"), "--bit=6",
+               f"--word-tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&elem_count=1&name=B3:0",
+               f"--bit-tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=B3:0/6", "--debug=4"], F)
+    sec.test("Micrologix bit write changes only that bit (N7, SLC masked write)",
+              [exe("test_bit_write"), "--bit=10",
+               f"--word-tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&elem_count=1&name=N7:0",
+               f"--bit-tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=N7:0/10", "--debug=4"], F)
     sec.test("L data file Micrologix tag read/write",
-              [exe("tag_rw2"), "--type=sint32", f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=L19:0", "--write=0,1,2,3", "--debug=4"], F)
+              [exe("tag_rw2"), "--type=sint32", f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=L19:0", "--write=7", "--check", "--debug=4"], F)
+    # A bit in an L file reads like any other, but cannot be written: PCCC has no
+    # read-modify-write for 32-bit words.
     sec.test("L bit data file Micrologix tag read",
-              [exe("tag_rw2"), "--type=bit", f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=L19:0/23", "--debug=4"], F)
+              [exe("tag_rw2"), "--type=bit", f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=L19:0/23", "--debug=4"],
+              F)
     sec.test("L bit data file Micrologix tag write",
               [exe("tag_rw2"), "--type=bit", f"--tag=protocol=ab-eip&gateway={mgw}&plc=micrologix&name=L19:0/23", "--write=1", "--debug=4"],
               F, expect_failure=True)  # this write should NOT succeed
@@ -1012,16 +1922,40 @@ def build_manifest() -> Manifest:
     lgx_pccc_tag = f"protocol=ab-eip&gateway={lgw}&plc=lgxpccc&path=1,0&elem_count=1"
 
     sec = m.section("lgx_pccc", server=lgx_pccc_server)
+    list_identity(sec, "PCCC-mapped Logix", 1, 14, 164, "1756-L81E/B")
+    missing = sec.test("async create of a missing data file fails for good",
+              [exe("test_write_before_read"), "--missing-tag", f"--tag={lgx_pccc_tag}&name=N250:0"], F)
+    sec.test("check: missing data file is NOT_FOUND", None, F, depends_on=missing.id, ports_needed=0,
+              check=CheckSpec(log_file=missing.log_file, pattern=r"^Create failed with PLCTAG_ERR_NOT_FOUND\.$", expected=1))
+    sec.test("identity, routed",
+              [exe("get_identity"), f"--tag=protocol=ab_eip&gateway={lgw}&path=1,0&plc=generic&name=@identity&debug=3"], F)
     sec.test("B data file PCCC-mapped Logix tag read/write",
-              [exe("tag_rw2"), "--type=uint16", f"--tag={lgx_pccc_tag}&name=B3:0", "--write=0", "--debug=4"], F)
+              [exe("tag_rw2"), "--type=uint16", f"--tag={lgx_pccc_tag}&name=B3:0", "--write=0", "--check", "--debug=4"], F)
     sec.test("B bit data file PCCC-mapped Logix tag read/write",
-              [exe("tag_rw2"), "--type=bit", f"--tag={lgx_pccc_tag}&name=B3:0/6", "--write=1", "--debug=4"], F)
+              [exe("tag_rw2"), "--type=bit", f"--tag={lgx_pccc_tag}&name=B3:0/6", "--write=1", "--check=1", "--debug=4"], F)
     sec.test("N data file PCCC-mapped Logix tag read/write",
-              [exe("tag_rw2"), "--type=sint16", f"--tag={lgx_pccc_tag}&name=N7:0", "--write=42", "--debug=4"], F)
+              [exe("tag_rw2"), "--type=sint16", f"--tag={lgx_pccc_tag}&name=N7:0", "--write=42", "--check", "--debug=4"], F)
     sec.test("L data file PCCC-mapped Logix tag read/write",
-              [exe("tag_rw2"), "--type=sint32", f"--tag={lgx_pccc_tag}&name=L19:0", "--write=7", "--debug=4"], F)
+              [exe("tag_rw2"), "--type=sint32", f"--tag={lgx_pccc_tag}&name=L19:0", "--write=7", "--check", "--debug=4"], F)
     sec.test("F data file PCCC-mapped Logix tag read/write",
-              [exe("tag_rw2"), "--type=real32", f"--tag={lgx_pccc_tag}&name=F8:0", "--write=3.5", "--debug=4"], F)
+              [exe("tag_rw2"), "--type=real32", f"--tag={lgx_pccc_tag}&name=F8:0", "--write=3.5", "--check", "--debug=4"], F)
+    # lgx-pccc is only chosen by hand; a tag without plc gets Identify's ControlLogix, so the two
+    # never share a connection, whichever is created first.
+    lgx_pccc_no_plc_conn = f"--conn-tag=protocol=ab-eip&gateway={lgw}&path=1,0&name=@connection"
+    for first in ([], ["--other-first"]):
+        sec.test("lgx-pccc and no-plc tags get separate connections" + (", @connection first" if first else ""),
+                  [exe("test_conn_stats"), "--mode=separate", f"--tag={lgx_pccc_tag}&name=N7:0", lgx_pccc_no_plc_conn] + first, F)
+
+    # PCCC-mapped Logix has no masked write of its own: eip_lgx_pccc.c never looks at
+    # tag->is_bit, so a bit write is a whole-word typed write of the buffer the tag last read.
+    # The app has to read first, as test_bit_write does without --stale; these check that a
+    # refreshed word survives the write.
+    sec.test("PCCC-mapped Logix bit write changes only that bit (B3)",
+              [exe("test_bit_write"), "--bit=6",
+               f"--word-tag={lgx_pccc_tag}&name=B3:0", f"--bit-tag={lgx_pccc_tag}&name=B3:0/6", "--debug=4"], F)
+    sec.test("PCCC-mapped Logix bit write changes only that bit (N7)",
+              [exe("test_bit_write"), "--bit=10",
+               f"--word-tag={lgx_pccc_tag}&name=N7:0", f"--bit-tag={lgx_pccc_tag}&name=N7:0/10", "--debug=4"], F)
 
     # A multi-element read exercises the array type prefix in the typed-read reply; a single
     # element would still get one, but this is where a wrong total-size byte would show up.
@@ -1068,14 +2002,45 @@ def build_manifest() -> Manifest:
     pgw = "127.0.0.1:{PORT}"
 
     sec = m.section("plc5", server=plc5_server)
+    list_identity(sec, "PLC/5", 1, 14, 18, "PLC-5/30 C/K - 1785-ENET 2.17 ")
+    data_format_refused(sec, "json on a data file (PLC-5)",
+                        f"protocol=ab-eip&gateway={pgw}&plc=plc5&elem_count=1&name=N7:0&data_format=json")
+    missing = sec.test("async create of a missing data file fails for good",
+              [exe("test_write_before_read"), "--missing-tag",
+               f"--tag=protocol=ab-eip&gateway={pgw}&plc=plc5&elem_count=1&name=N250:0"], F)
+    sec.test("check: missing data file is NOT_FOUND", None, F, depends_on=missing.id, ports_needed=0,
+              check=CheckSpec(log_file=missing.log_file, pattern=r"^Create failed with PLCTAG_ERR_NOT_FOUND\.$", expected=1))
+    sec.test("identity, unrouted",
+              [exe("get_identity"), f"--tag=protocol=ab_eip&gateway={pgw}&plc=generic&name=@identity&debug=3"], F)
     sec.test("B data file PLC5 tag read/write",
-              [exe("tag_rw2"), "--type=uint16", f"--tag=protocol=ab-eip&gateway={pgw}&plc=plc5&elem_count=1&name=B3:0", "--debug=4", "--write=0"], F)
+              [exe("tag_rw2"), "--type=uint16", f"--tag=protocol=ab-eip&gateway={pgw}&plc=plc5&elem_count=1&name=B3:0", "--debug=4", "--write=0", "--check"], F)
     sec.test("B bit data file PLC5 tag read/write",
-              [exe("tag_rw2"), "--type=bit", f"--tag=protocol=ab-eip&gateway={pgw}&plc=plc5&elem_count=1&name=B3:0/10", "--debug=4", "--write=1"], F)
+              [exe("tag_rw2"), "--type=bit", f"--tag=protocol=ab-eip&gateway={pgw}&plc=plc5&elem_count=1&name=B3:0/10", "--debug=4", "--write=1", "--check=1"], F)
+    # The PLC/5 read-modify-write: an AND mask and an OR mask, one element each.
+    sec.test("B bit data file PLC5 tag clear",
+              [exe("tag_rw2"), "--type=bit", f"--tag=protocol=ab-eip&gateway={pgw}&plc=plc5&elem_count=1&name=B3:0/10", "--debug=4", "--write=0", "--check=0"], F)
     sec.test("N data file PLC5 tag read/write",
-              [exe("tag_rw2"), "--type=sint16", f"--tag=protocol=ab-eip&gateway={pgw}&plc=plc5&elem_count=1&name=N7:0", "--debug=4", "--write=0"], F)
+              [exe("tag_rw2"), "--type=sint16", f"--tag=protocol=ab-eip&gateway={pgw}&plc=plc5&elem_count=1&name=N7:0", "--debug=4", "--write=0", "--check"], F)
+    no_plc_plc5 = sec.test("no plc: identified as PLC/5, N read/write",
+              [exe("tag_rw2"), "--type=sint16", f"--tag=protocol=ab-eip&gateway={pgw}&elem_count=1&name=N7:1", "--debug=4", "--write=44", "--check"], F)
+    sec.test("check: no plc identified the device as PLC/5", None, F, depends_on=no_plc_plc5.id, ports_needed=0,
+              check=CheckSpec(log_file=no_plc_plc5.log_file, pattern=r"Identified a PLC/5, unconnected\.", expected=1))
     sec.test("N bit data file PLC5 tag read/write",
-              [exe("tag_rw2"), "--type=bit", f"--tag=protocol=ab-eip&gateway={pgw}&plc=plc5&elem_count=1&name=N7:0/10", "--debug=4", "--write=1"], F)
+              [exe("tag_rw2"), "--type=bit", f"--tag=protocol=ab-eip&gateway={pgw}&plc=plc5&elem_count=1&name=N7:0/10", "--debug=4", "--write=1", "--check=1"], F)
+    # --check on a bit tag re-reads only that bit, so a mask that also clobbered its
+    # neighbours passes every test above.  test_bit_write stamps a known alternating pattern
+    # on the whole word, flips the one bit, and reads the word back, so collateral damage in
+    # the read-modify-write is visible.  Both polarities, because an AND mask and an OR mask
+    # fail differently.
+    sec.test("PLC5 bit write changes only that bit (B3, AND/OR mask pair)",
+              [exe("test_bit_write"), "--bit=10",
+               f"--word-tag=protocol=ab-eip&gateway={pgw}&plc=plc5&elem_count=1&name=B3:0",
+               f"--bit-tag=protocol=ab-eip&gateway={pgw}&plc=plc5&name=B3:0/10", "--debug=4"], F)
+    sec.test("PLC5 bit write changes only that bit (N7, AND/OR mask pair)",
+              [exe("test_bit_write"), "--bit=10",
+               f"--word-tag=protocol=ab-eip&gateway={pgw}&plc=plc5&elem_count=1&name=N7:0",
+               f"--bit-tag=protocol=ab-eip&gateway={pgw}&plc=plc5&name=N7:0/10", "--debug=4"], F)
+
     # These two are the reason the PLC/5 word-count fix matters: both files are wider than the
     # two bytes that B3 and N7 use, so both used to be rejected outright by the simulator.
     plc5_st_test = sec.test("ST string data file PLC5 tag read/write",
@@ -1095,6 +2060,48 @@ def build_manifest() -> Manifest:
                f"--tag=protocol=ab-eip&gateway={pgw}&plc=plc5&elem_count=1&name=F8:1",
                "--write=1.5", "--debug=4"], F)
 
+    # --- PCCC high element section -------------------------------------------
+    # An address field over 254 goes on the wire as 0xFF and a u16 LE.  N7:300 reads as
+    # element 255 if the server takes the field as one byte, and every field after it shifts.
+    # Each flavour carries the address its own way, so each gets a word and a bit write.
+    def pccc_high_server(plc, extra=()):
+        return ServerSpec(exe_path=exe("ab_server"),
+                          args_template=["--debug", f"--plc={plc}", "--port={PORT}", *extra, "--tag=N7[400]"],
+                          startup_wait_s=1)
+
+    hgw = "127.0.0.1:{PORT}"
+    sec = m.section("pccc_high_element", server=None)
+    for label, plc, extra, tag in [
+            ("Micrologix", "Micrologix", (), f"protocol=ab-eip&gateway={hgw}&plc=micrologix&elem_count=1"),
+            ("PLC/5", "PLC/5", (), f"protocol=ab-eip&gateway={hgw}&plc=plc5&elem_count=1"),
+            ("PCCC-mapped Logix", "LgxPccc", ("--path=1,0",), f"protocol=ab-eip&gateway={hgw}&plc=lgxpccc&path=1,0&elem_count=1")]:
+        sec.test(f"{label} N7:300 read/write",
+                  [exe("tag_rw2"), "--type=sint16", f"--tag={tag}&name=N7:300", "--write=300", "--check", "--debug=4"], F,
+                  server=pccc_high_server(plc, extra))
+        sec.test(f"{label} N7:300/3 bit write",
+                  [exe("tag_rw2"), "--type=bit", f"--tag={tag}&name=N7:300/3", "--write=1", "--check=1", "--debug=4"], F,
+                  server=pccc_high_server(plc, extra))
+    # 200 bytes in one reply, as the lab PLC/5 sends.  ab_server used to cut it short.
+    for label, plc in [("Micrologix", "micrologix"), ("PLC/5", "plc5")]:
+        sec.test(f"{label} 100-word read in one request",
+                  [exe("tag_rw2"), "--type=sint16",
+                   f"--tag=protocol=ab-eip&gateway={hgw}&plc={plc}&elem_count=100&name=N7:0", "--debug=4"], F,
+                  server=pccc_high_server(label))
+    # 800 bytes take four requests each way.  Every value differs, so a chunk at the wrong offset fails --check.
+    split_vals = ",".join(str(i * 7 - 1400) for i in range(400))
+    for label, server_plc, plc in [("Micrologix", "Micrologix", "micrologix"), ("SLC 500", "SLC500", "slc500"),
+                                   ("PLC/5", "PLC/5", "plc5")]:
+        sec.test(f"{label} 400-word write and read split over several requests",
+                  [exe("tag_rw2"), "--type=sint16",
+                   f"--tag=protocol=ab-eip&gateway={hgw}&plc={plc}&elem_count=400&name=N7:0",
+                   f"--write={split_vals}", "--check", "--debug=4"], F,
+                  server=pccc_high_server(server_plc))
+    # Auto sync on a PCCC tag larger than one request: every read and write takes four.
+    plc5_big_tag = f"protocol=ab-eip&gateway={hgw}&plc=plc5&name=N7:0&elem_count=400"
+    sec.test("auto-sync reads and writes of a PLC/5 tag larger than one request",
+              [exe("test_auto_sync"), f"--tag={plc5_big_tag}&auto_sync_read_ms=600&auto_sync_write_ms=20"], T,
+              server=pccc_high_server("PLC/5"))
+
     # --- Modbus section ------------------------------------------------------
     modbus_server = ServerSpec(
         exe_path=exe("modbus_server"),
@@ -1111,15 +2118,57 @@ def build_manifest() -> Manifest:
               [exe("test_connection_tag"),
                f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&name=@connection",
                "--num-tags=3",
-               f"--data-tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10"], F)
+               f"--data-tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10",
+               "--idle-timeout-ms=5000"], F)
     sec.test("@connection tag 2-cycle reconnect (5 s idle timeout, Modbus)",
               [exe("test_connection_tag"),
                f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&name=@connection",
                "--cycles=2",
                f"--data-tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10",
                "--idle-timeout-ms=5000"], T)
+    data_format_refused(sec, "json on a register (Modbus)", f"protocol=modbus-tcp&gateway={mbgw}&path=0&name=hr10&data_format=json")
+    data_format_refused(sec, "json on @connection (Modbus)",
+                        f"protocol=modbus-tcp&gateway={mbgw}&path=0&name=@connection&data_format=json")
+    sec.test("plc_tag_set_size is refused on a Modbus tag",
+              [exe("test_set_size_fixed"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10"], F)
+    sec.test("auto-destroy idle tags (Modbus)",
+              [exe("test_auto_destroy"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10"], T)
+    sec.test("find_or_create_tag finds or creates a shared tag (Modbus)",
+              [exe("test_find_or_create_tag"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10"], T)
+    mb_conn_stats_tag = f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10"
+    sec.test("connection statistics: traffic, times, tag count (Modbus)",
+              [exe("test_conn_stats"), "--mode=basic", mb_conn_stats_tag], F)
+    sec.test("connection statistics: requests in flight (Modbus)",
+              [exe("test_conn_stats"), "--mode=in-flight", mb_conn_stats_tag], F,
+              server=ServerSpec(exe_path=exe("modbus_server"),
+                                args_template=["--listen=127.0.0.1:{PORT}", "--listen=127.0.0.1:{PORT2}", "--delay-ms=300"],
+                                startup_wait_s=3))
+    sec.test("connection statistics: error responses (Modbus)",
+              [exe("test_conn_stats"), "--mode=errors", mb_conn_stats_tag, "--error-attrs=name=hr65530&elem_count=20"], F)
+    sec.test("connection statistics: idle disconnect and reconnect (Modbus)",
+              [exe("test_conn_stats"), "--mode=idle", mb_conn_stats_tag], T)
+    sec.test("connection statistics: failed connects and retry wait (Modbus)",
+              [exe("test_conn_stats"), "--mode=dead",
+               "--conn-tag=protocol=modbus-tcp&gateway=127.0.0.1:{PORT}&path=0&name=@connection"],
+              T, server=None, ports_needed=1)
+    sec.test("auto-destroy does not reconnect an idle connection (Modbus)",
+              [exe("test_auto_destroy"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10",
+               f"--conn-tag=protocol=modbus-tcp&gateway={mbgw}&path=0&name=@connection"], T)
     sec.test("test idle disconnect with Modbus",
               [exe("test_idle_disconnect"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10"], T)
+    sec.test("connection_retry_max_delay_ms read and clamped at create (Modbus)",
+              [exe("test_retry_attr"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10"], F)
+    sec.test("connection settings set at create, on join and at runtime (Modbus)",
+              [exe("test_conn_settings"), "--max-requests",
+               f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10",
+               f"--conn-tag=protocol=modbus-tcp&gateway={mbgw}&path=0&name=@connection"], F)
+    sec.test("io_events set at runtime on an @connection tag (Modbus)",
+              [exe("test_conn_settings"), "--mode=io-events",
+               f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10",
+               f"--conn-tag=protocol=modbus-tcp&gateway={mbgw}&path=0&name=@connection"], F)
+    sec.test("a joining tag's idle timeout disconnects the connection (Modbus)",
+              [exe("test_conn_settings"), "--mode=idle-join",
+               f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10"], T)
     sec.test("thread stress Modbus",
               [exe("thread_stress"), "10", f"protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10"], S)
     sec.test("connection stress (multiple connections) Modbus",
@@ -1127,12 +2176,14 @@ def build_manifest() -> Manifest:
                f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10"], S)
     sec.test("callback events Modbus",
               [exe("test_callback_ex_async"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=10&name=hr1"], F)
+    sec.test("destroy tag from inside its own callback (Modbus)",
+              [exe("test_callback_destroy"), f"protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10"], F)
     sec.test("@connection tag late join (Modbus)",
               [exe("test_connection_tag_late_join"),
                f"--data-tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10",
                f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&name=@connection",
                "--timeout=5000"], F)
-    sec.test("create-from-tag API (17 permutation tests with Modbus)",
+    sec.test("create-from-tag API (20 permutation tests with Modbus)",
               [exe("test_create_from_tag"),
                f"--src-tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10",
                "--clone-attrib=name=hr20&elem_count=2",
@@ -1141,9 +2192,178 @@ def build_manifest() -> Manifest:
     sec.test("hard library shutdown (Modbus)",
               [exe("test_shutdown"),
                f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=1&name=hr5&auto_sync_read_ms=200&auto_sync_write_ms=20"], F)
-    sec.test("Modbus tag scheduling fairness",
-              [exe("test_fairness"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=1&name=hr10&auto_sync_read_ms=200",
-               "--num-tags=200", "--test-duration-secs=10"], S)
+    # Modbus operations under pipelining, reordered replies, aborts, dropped connections and
+    # auto-sync.  Each fault server is the test's own, so the fault cannot reach other tests.
+    def mb_fault_server(*fault_args: str) -> ServerSpec:
+        return ServerSpec(exe_path=exe("modbus_server"),
+                          args_template=["--listen=127.0.0.1:{PORT}", "--debug=INFO", *fault_args],
+                          startup_wait_s=1)
+    mb_ops_base = f"--base=protocol=modbus-tcp&gateway={mbgw}&path=0"
+    mb_inflight8 = f"{mb_ops_base}&max_requests_in_flight=8"
+    # An abort while the create read is queued fails the create for good, as on CIP.  The abort
+    # puts the tag back on its PLC's list due now; the create read must not go out after it.
+    # The delay keeps a one-register reply from beating the abort on a slow runner (TSan, Intel).
+    sec.test("aborted create read fails the create for good (Modbus)",
+              [exe("test_write_before_read"), "--abort-create-read",
+               f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&name=hr10&elem_count=1",
+               f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&name=hr20&elem_count=100"], F,
+              server=mb_fault_server("--delay-ms=100"))
+    mb_redial = "&connection_retry_max_delay_ms=200"
+    sec.test("pipelined writes and reads, one request in flight (Modbus)",
+              [exe("test_modbus_ops"), "--mode=pipelined", "--count=20", mb_ops_base], F, server=mb_fault_server())
+    sec.test("pipelined writes and reads, eight requests in flight (Modbus)",
+              [exe("test_modbus_ops"), "--mode=pipelined", "--count=20", mb_inflight8], F, server=mb_fault_server())
+    reordered = sec.test("pipelined writes and reads with replies out of order (Modbus)",
+              [exe("test_modbus_ops"), "--mode=pipelined", "--count=20", mb_inflight8], F,
+              server=mb_fault_server("--reorder=true"))
+    sec.test("check: the reorder test's replies were reordered", None, F, depends_on=reordered.id, ports_needed=0,
+              check=CheckSpec(log_file=reordered.server_log_file, pattern=r"Fault: holding the reply",
+                              expected=1, at_least=True))
+    sec.test("abort storm, one request in flight (Modbus)",
+              [exe("test_modbus_ops"), "--mode=abort-storm", "--count=10", mb_ops_base], F, server=mb_fault_server())
+    sec.test("abort storm, eight requests in flight (Modbus)",
+              [exe("test_modbus_ops"), "--mode=abort-storm", "--count=10", mb_inflight8], F, server=mb_fault_server())
+    sec.test("abort storm with replies out of order (Modbus)",
+              [exe("test_modbus_ops"), "--mode=abort-storm", "--count=10", mb_inflight8], F,
+              server=mb_fault_server("--reorder=true"))
+    # An abort must not free the request's slot: its reply still comes back, so the next request
+    # would put two on the wire with one allowed (known issue 16).  The server counts.
+    limited = sec.test("abort storm keeps to one request in flight (Modbus)",
+              [exe("test_modbus_ops"), "--mode=abort-storm", "--count=4", mb_ops_base], F,
+              server=mb_fault_server("--delay-ms=10", "--max-in-flight=1"))
+    sec.test("check: the abort storm's server counted requests in flight", None, F, depends_on=limited.id,
+              ports_needed=0, check=CheckSpec(log_file=limited.server_log_file,
+                                              pattern=r"Requests in flight: new high of 1\.", expected=1))
+    sec.test("check: the abort storm never had more than one request in flight", None, F, depends_on=limited.id,
+              ports_needed=0, check=CheckSpec(log_file=limited.server_log_file, pattern=r"Over the limit", expected=0))
+    # max_requests_in_flight changed at runtime through an @connection tag.  The handler applies it between passes;
+    # the server counts what reaches it.
+    mb_settings = [f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10",
+                   f"--conn-tag=protocol=modbus-tcp&gateway={mbgw}&path=0&name=@connection"]
+    raised = sec.test("max_requests_in_flight raised from 1 to 4 at runtime (Modbus)",
+              [exe("test_conn_settings"), "--mode=raise-limit", *mb_settings], F,
+              server=mb_fault_server("--delay-ms=10", "--max-in-flight=4"))
+    sec.test("check: the raised limit put 4 requests in flight", None, F, depends_on=raised.id,
+              ports_needed=0, check=CheckSpec(log_file=raised.server_log_file,
+                                              pattern=r"Requests in flight: new high of 4\.", expected=1))
+    sec.test("check: the raised limit never went over 4", None, F, depends_on=raised.id,
+              ports_needed=0, check=CheckSpec(log_file=raised.server_log_file, pattern=r"Over the limit", expected=0))
+    lowered = sec.test("max_requests_in_flight lowered from 8 to 2 at runtime (Modbus)",
+              [exe("test_conn_settings"), "--mode=lower-limit", *mb_settings], F,
+              server=mb_fault_server("--delay-ms=10", "--max-in-flight=2"))
+    sec.test("check: the lowered limit put 2 requests in flight", None, F, depends_on=lowered.id,
+              ports_needed=0, check=CheckSpec(log_file=lowered.server_log_file,
+                                              pattern=r"Requests in flight: new high of 2\.", expected=1))
+    sec.test("check: the lowered limit never went over 2", None, F, depends_on=lowered.id,
+              ports_needed=0, check=CheckSpec(log_file=lowered.server_log_file, pattern=r"Over the limit", expected=0))
+    # Known issues 7, 8 and 14, each against old code in test_modbus_ops.c's mode notes.
+    sec.test("failed write build leaves nothing queued, so the idle connection stays down (Modbus)",
+              [exe("test_modbus_ops"), "--mode=write-readonly", mb_ops_base], T, server=mb_fault_server())
+    sec.test("split read's partial reply with every request slot full (Modbus)",
+              [exe("test_modbus_ops"), "--mode=split-pipelined", "--count=30", mb_inflight8], F,
+              server=mb_fault_server("--holding-registers=200"))
+    sec.test("auto-destroy expires on time while a slow read holds the only request slot (Modbus)",
+              [exe("test_modbus_ops"), "--mode=expire-busy", "--count=3", mb_ops_base], T,
+              server=mb_fault_server("--delay-ms=2000"))
+    dropped = sec.test("write and read back while the server drops every 7th request's connection (Modbus)",
+              [exe("test_modbus_ops"), "--mode=write-read", mb_ops_base + mb_redial], F,
+              server=mb_fault_server("--close-every=7"))
+    sec.test("check: the dropped-connection test's server dropped connections", None, F, depends_on=dropped.id,
+              ports_needed=0, check=CheckSpec(log_file=dropped.server_log_file, pattern=r"Fault: closing the connection",
+                                              expected=1, at_least=True))
+    dropped_pipelined = sec.test("pipelined operations resent after dropped connections (Modbus)",
+              [exe("test_modbus_ops"), "--mode=pipelined", "--count=20", mb_inflight8 + mb_redial], F,
+              server=mb_fault_server("--close-every=7"))
+    sec.test("check: the pipelined dropped-connection test's server dropped connections", None, F,
+              depends_on=dropped_pipelined.id, ports_needed=0,
+              check=CheckSpec(log_file=dropped_pipelined.server_log_file, pattern=r"Fault: closing the connection",
+                              expected=1, at_least=True))
+    # The server sends 40 bytes on each connection and closes: 12-byte write and 11-byte read replies
+    # never fill that exactly, so every close cuts a reply short.  The client must drop the partial
+    # reply and resend.  One request in flight leaves nothing unread at the server, so the partial
+    # reply always arrives; eight in flight also reads every whole reply in front of it.
+    for inflight_name, inflight_base in (("one request", mb_ops_base), ("eight requests", mb_inflight8)):
+        cut = sec.test(f"operations resent after a reply is cut short, {inflight_name} in flight (Modbus)",
+                  [exe("test_modbus_ops"), "--mode=pipelined", "--count=20", inflight_base + mb_redial], F,
+                  server=mb_fault_server("--close-after-bytes=40"))
+        sec.test(f"check: the cut-reply test's server cut replies short, {inflight_name} in flight", None, F,
+                  depends_on=cut.id, ports_needed=0,
+                  check=CheckSpec(log_file=cut.server_log_file, pattern=r"Fault: closing the connection after",
+                                  expected=1, at_least=True))
+    # A device that accepts every connection and drops it on the first request.  The client must
+    # back off, not reconnect hundreds of times a second: the first 5 reconnects in a second wait
+    # 100ms, then the waits double.  In the 5s the read waits that is about 11 connections.
+    storm = sec.test("a device that drops every connection is not reconnected to in a storm (Modbus)",
+              [exe("tag_rw2"), "--type=sint16", f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&name=hr0",
+               "--timeout=5000"], F, server=mb_fault_server("--close-every=1"), expect_failure=True)
+    sec.test("check: the storm test's client backed off", None, F, depends_on=storm.id, ports_needed=0,
+              check=CheckSpec(log_file=storm.server_log_file, pattern=r"Fault: closing the connection unanswered",
+                              expected=5, at_most=20))
+    # A device that is still starting up accepts connections and drops them: the client backs off
+    # and connects once it is up.  3s of drops, read timeout 10s.
+    startup = sec.test("a device that drops connections while it starts up is connected to once it is up (Modbus)",
+              [exe("tag_rw2"), "--type=sint16", f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&name=hr0",
+               "--timeout=10000"], F, server=mb_fault_server("--startup-close-ms=3000"))
+    sec.test("check: the starting-up device dropped connections, but was not stormed (Modbus)", None, F,
+              depends_on=startup.id, ports_needed=0,
+              check=CheckSpec(log_file=startup.server_log_file, pattern=r"Fault: closing the connection at once",
+                              expected=1, at_most=20))
+    # A request that arrives in pieces waits in the server's buffer until it is whole.
+    sec.test("modbus_server request framing: requests split across reads",
+              [exe("test_modbus_server_framing"), "{PORT}"], F, server=mb_fault_server())
+    sec.test("transaction ID wraps past 65535 (Modbus)",
+              [exe("test_modbus_ops"), "--mode=tid-wrap", "--count=16", f"{mb_ops_base}&max_requests_in_flight=16"], S,
+              server=mb_fault_server("--reorder=true"))
+    sec.test("writes split over two requests reach every holding register, 120-130 of 140 (Modbus, #686)",
+              [exe("test_modbus_split_write"), "--type=hr", "--total=140", "--first=120", "--last=130", mb_ops_base], F,
+              server=mb_fault_server("--holding-registers=140"))
+    sec.test("writes split over two requests reach every coil, 1963-1973 of 2000 (Modbus, #686)",
+              [exe("test_modbus_split_write"), "--type=co", "--total=2000", "--first=1963", "--last=1973", mb_ops_base], F,
+              server=mb_fault_server("--coils=2000"))
+    sec.test("auto-sync writes and reads split over two requests, 120-130 of 140 holding registers (Modbus)",
+              [exe("test_modbus_split_write"), "--auto", "--type=hr", "--total=140", "--first=120", "--last=130", mb_ops_base], F,
+              server=mb_fault_server("--holding-registers=140"))
+    sec.test("auto-sync writes and reads split over two requests, 1963-1973 of 2000 coils (Modbus)",
+              [exe("test_modbus_split_write"), "--auto", "--type=co", "--total=2000", "--first=1963", "--last=1973", mb_ops_base], F,
+              server=mb_fault_server("--coils=2000"))
+    # The held response lets a set land between the two requests of the split auto write; a later
+    # request used to clear the dirty flag, so that set was never written.
+    sec.test("a set between the requests of a split auto write reaches the server, 130 holding registers (Modbus)",
+              [exe("test_modbus_split_write"), "--late-set", "--type=hr", "--total=140", "--last=130", mb_ops_base], F,
+              server=mb_fault_server("--holding-registers=140", "--delay-ms=200"))
+    sec.test("a set between the requests of a split auto write reaches the server, 1973 coils (Modbus)",
+              [exe("test_modbus_split_write"), "--late-set", "--type=co", "--total=2000", "--last=1973", mb_ops_base], F,
+              server=mb_fault_server("--coils=2000", "--delay-ms=200"))
+    sec.test("data written during auto-sync reads reaches the server (Modbus)",
+              [exe("test_modbus_ops"), "--mode=auto-dirty", mb_ops_base], F, server=mb_fault_server())
+    sec.test("auto-sync read and write on one tag (Modbus)",
+              [exe("test_auto_sync"),
+               f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=1&name=hr40&auto_sync_read_ms=600&auto_sync_write_ms=20",
+               "--run-ms=10000"], T)
+    sec.test("restart the library after shutdown (Modbus)",
+              [exe("test_shutdown_restart"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=1&name=hr2"], F)
+    sec.test("holding register int16 array write and read back (Modbus)",
+              [exe("tag_rw2"), "--type=sint16", f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=4&name=hr100",
+               "--write=1,-2,300,-4000", "--check"], F)
+    sec.test("holding register uint16 extremes write and read back (Modbus)",
+              [exe("tag_rw2"), "--type=uint16", f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr110",
+               "--write=65535,7", "--check"], F)
+    sec.test("coil set and read back (Modbus)",
+              [exe("tag_rw2"), "--type=bit", f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=1&name=co10",
+               "--write=1", "--check"], F)
+    sec.test("coil clear and read back (Modbus)",
+              [exe("tag_rw2"), "--type=bit", f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=1&name=co11",
+               "--write=0", "--check"], F)
+    sec.test("input register read (Modbus)",
+              [exe("tag_rw2"), "--type=uint16", f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=4&name=ir5"], F)
+    sec.test("discrete input read (Modbus)",
+              [exe("tag_rw2"), "--type=bit", f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=1&name=di5"], F)
+    ir_write = sec.test("input register write is refused (Modbus)",
+              [exe("tag_rw2"), "--type=uint16", f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=1&name=ir5",
+               "--write=1"], F, expect_failure=True)
+    sec.test("check: the input register write was refused as unsupported", None, F, depends_on=ir_write.id,
+              ports_needed=0, check=CheckSpec(log_file=ir_write.log_file, pattern=r"PLCTAG_ERR_UNSUPPORTED",
+                                              expected=1, at_least=True))
     reconnect_test = sec.test("for Modbus reconnect bug",
               [exe("test_modbus_multiple"), f"--gateway1={mbgw}", f"--gateway2={mbgw2}"], T)
     # Depends on the reconnect test's own log; a CheckSpec test always runs
@@ -1153,6 +2373,79 @@ def build_manifest() -> Manifest:
               None, T, depends_on=reconnect_test.id, ports_needed=0,
               check=CheckSpec(log_file=reconnect_test.log_file,
                                pattern=r"Creating new PLC connection\.", expected=2))
+
+    # --- examples sections ---------------------------------------------------
+    # The programs in src/examples, run as src/examples/README.txt shows them, so a change that
+    # breaks one is caught.  get_identity is covered by the identity tests above.  data_dumper
+    # runs until it is stopped, so it is not here.
+    def example_server(*args: str) -> ServerSpec:
+        return ServerSpec(exe_path=exe("ab_server"), args_template=["--debug", "--port={PORT}", *args], startup_wait_s=1)
+
+    egw = "127.0.0.1:{PORT}"
+
+    lgx = f"protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix"
+    sec = m.section("examples_controllogix",
+                    server=example_server("--plc=ControlLogix", "--path=1,0", "--tag=TestBigArray:DINT[10]",
+                                          "--tag=TestBOOL:BOOL[1]", "--tag=TestBOOLArray:BOOL[64]",
+                                          "--tag=TestSTRINGArray:STRING[4]"))
+    sec.test("example simple, ControlLogix", [exe("simple"), f"--tag={lgx}&elem_count=10&name=TestBigArray"], F)
+    sec.test("example bits, ControlLogix bit tag", [exe("bits"), f"--tag={lgx}&name=TestBigArray[3].17"], F)
+    sec.test("example bits, ControlLogix BOOL", [exe("bits"), f"--tag={lgx}&name=TestBOOL"], F)
+    sec.test("example bits, ControlLogix BOOL array element", [exe("bits"), f"--tag={lgx}&name=TestBOOLArray[5]"], F)
+    sec.test("example strings, ControlLogix", [exe("strings"), f"--tag={lgx}&elem_count=4&name=TestSTRINGArray", "--write"], F)
+    sec.test("example async, ControlLogix", [exe("async"), f"--tag={lgx}&name=TestBigArray[%d]"], F)
+    sec.test("example multithread, ControlLogix",
+             [exe("multithread"), f"--tag={lgx}&name=TestBigArray[0]", "--seconds=2"], F)
+    sec.test("example shared_tag, ControlLogix", [exe("shared_tag"), f"--tag={lgx}&name=TestBigArray[0]"], T)
+
+    for label, plc, path in [("Micro800", "Micro800", ""), ("Omron", "omron-njnx", "&path=18,127.0.0.1")]:
+        tag = f"protocol=ab-eip&gateway={egw}{path}&plc={plc}"
+        sec = m.section(f"examples_{label.lower()}",
+                        server=example_server(f"--plc={label}", "--tag=TestBigArray:DINT[10]", "--tag=TestSTRINGArray:STRING[4]"))
+        sec.test(f"example simple, {label}", [exe("simple"), f"--tag={tag}&elem_count=10&name=TestBigArray"], F)
+        sec.test(f"example bits, {label}", [exe("bits"), f"--tag={tag}&name=TestBigArray[3].17"], F)
+        # Omron strings wait on a hardware check of their layout; see docs/TODO.md.
+        if label == "Micro800":
+            sec.test(f"example strings, {label}",
+                     [exe("strings"), f"--tag={tag}&elem_count=4&allow_field_resize=1&name=TestSTRINGArray", "--write"], F)
+        sec.test(f"example async, {label}", [exe("async"), f"--tag={tag}&name=TestBigArray[%d]"], F)
+
+    for label, plc in [("PLC/5", "plc5"), ("SLC500", "slc500"), ("Micrologix", "micrologix")]:
+        tag = f"protocol=ab-eip&gateway={egw}&plc={plc}"
+        sec = m.section(f"examples_{plc}",
+                        server=example_server(f"--plc={label}", "--tag=N7[10]", "--tag=B3[10]", "--tag=ST18[300]"))
+        sec.test(f"example simple, {label}", [exe("simple"), f"--tag={tag}&elem_count=10&name=N7:0"], F)
+        sec.test(f"example bits, {label}", [exe("bits"), f"--tag={tag}&name=B3:0/4"], F)
+        # Six strings are 504 bytes, more than one PCCC reply holds, so the library reads and
+        # writes them in several requests, each at the element where the last one stopped.
+        sec.test(f"example strings, {label}", [exe("strings"), f"--tag={tag}&elem_count=6&name=ST18:0", "--write"], F)
+        # The same across element 255, where the element number in the address grows from one
+        # byte to three.
+        sec.test(f"example strings past element 254, {label}",
+                 [exe("strings"), f"--tag={tag}&elem_count=6&name=ST18:252", "--write"], F)
+        sec.test(f"example async, {label}", [exe("async"), f"--tag={tag}&name=N7:%d"], F)
+        sec.test(f"example multithread, {label}", [exe("multithread"), f"--tag={tag}&name=N7:1", "--seconds=2"], F)
+
+    tag = f"protocol=ab-eip&gateway={egw}&path=1,0&plc=lgx-pccc"
+    sec = m.section("examples_lgx_pccc", server=example_server("--plc=LgxPccc", "--path=1,0", "--tag=N7[10]", "--tag=B3[10]",
+                                                                 "--tag=ST18[6]"))
+    sec.test("example simple, PCCC-mapped Logix", [exe("simple"), f"--tag={tag}&elem_count=10&name=N7:0"], F)
+    sec.test("example bits, PCCC-mapped Logix", [exe("bits"), f"--tag={tag}&name=B3:0/4"], F)
+    # PCCC-mapped Logix does not split a tag across requests yet, so a tag too large for one
+    # fails the create with TOO_LARGE.  It used to create and then report every read BUSY.
+    too_large = sec.test("PCCC-mapped Logix tag too large for one request fails the create",
+                         [exe("tag_rw2"), "--type=string", f"--tag={tag}&elem_count=6&name=ST18:0"], F, expect_failure=True)
+    sec.test("check: PCCC-mapped Logix too-large create reports TOO_LARGE", None, F, depends_on=too_large.id, ports_needed=0,
+             check=CheckSpec(log_file=too_large.log_file, pattern=r"PLCTAG_ERR_TOO_LARGE", expected=1, at_least=True))
+
+    tag = f"protocol=modbus-tcp&gateway={egw}&path=1"
+    sec = m.section("examples_modbus",
+                    server=ServerSpec(exe_path=exe("modbus_server"), args_template=["--listen=127.0.0.1:{PORT}"],
+                                      startup_wait_s=1))
+    sec.test("example simple, Modbus", [exe("simple"), f"--tag={tag}&elem_count=10&name=hr0"], F)
+    sec.test("example bits, Modbus coil", [exe("bits"), f"--tag={tag}&name=co5"], F)
+    sec.test("example async, Modbus", [exe("async"), f"--tag={tag}&name=hr%d"], F)
+    sec.test("example multithread, Modbus", [exe("multithread"), f"--tag={tag}&name=hr1", "--seconds=2"], F)
 
     return m
 
@@ -1173,18 +2466,21 @@ _default_port_sema = None
 _client_wrapper: list[str] = []
 # Multiplies the per-test kill budgets (see --timeout-scale).
 _timeout_scale = 1.0
+# Seed passed to every ab_server and modbus_server (see --random-fill); 0 is off.
+_random_fill = 0
 
 
 def _worker_init(port_counter, port_lock, stress_sema, default_port_sema,
-                 client_wrapper, timeout_scale) -> None:
+                 client_wrapper, timeout_scale, random_fill) -> None:
     global _port_counter, _port_lock, _stress_sema, _default_port_sema
-    global _client_wrapper, _timeout_scale
+    global _client_wrapper, _timeout_scale, _random_fill
     _port_counter = port_counter
     _port_lock = port_lock
     _stress_sema = stress_sema
     _default_port_sema = default_port_sema
     _client_wrapper = client_wrapper
     _timeout_scale = timeout_scale
+    _random_fill = random_fill
     raise_fd_limit(1024)
 
 
@@ -1280,6 +2576,8 @@ def run_test_in_worker(test: Test) -> Result:
         for attempt in range(2):
             if test.server is not None:
                 server_cmd = [test.server.exe_path] + _fill(test.server.args_template, ports)
+                if _random_fill and Path(test.server.exe_path).stem in ("ab_server", "modbus_server"):
+                    server_cmd.append(f"--random-fill={_random_fill}")
                 server_proc = spawn(server_cmd, Path(test.server_log_file))
                 ready_port = ports[0] if ports else DEFAULT_LIB_PORT
                 # Generous upper bound (not just startup_wait_s) so a slow/contended CI
@@ -1303,8 +2601,10 @@ def run_test_in_worker(test: Test) -> Result:
             base_timeout = STRESS_TEST_TIMEOUT_S if test.group == Group.STRESS else DEFAULT_TEST_TIMEOUT_S
             timeout_s = base_timeout * _timeout_scale
             try:
+                # in its log directory: a test that starts its own server leaves the logs there.
                 with open(test.log_file, "w") as log:
-                    proc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, timeout=timeout_s)
+                    proc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, timeout=timeout_s,
+                                          cwd=Path(test.log_file).parent)
                 ok = (proc.returncode == 0) != test.expect_failure
                 detail = ""
             except subprocess.TimeoutExpired:
@@ -1399,6 +2699,10 @@ def main() -> int:
     parser.add_argument("--timeout-scale", type=float, default=1.0,
                          help="multiplier for the per-test kill budgets; raise it when --client-wrapper "
                               "slows the client down (Valgrind costs roughly 20-50x)")
+    parser.add_argument("--random-fill", type=int, default=0,
+                         help="start every ab_server and modbus_server with its tags and registers filled "
+                              "from this seed instead of zeros, to find tests that expect zeros.  Tests that "
+                              "start their own server are not covered.")
     parser.add_argument("--skip-groups", default="",
                          help="comma-separated groups to skip entirely (functional, stress, timing). "
                               "TIMING tests assert on wall-clock behaviour and STRESS tests spawn hundreds "
@@ -1413,7 +2717,8 @@ def main() -> int:
         print(f"--skip-groups: {e}")
         return 1
 
-    TEST_DIR = Path(args.test_dir)
+    # absolute, because each test client runs in its log directory.
+    TEST_DIR = Path(args.test_dir).resolve()
     LOG_DIR = Path(args.log_dir)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -1475,7 +2780,7 @@ def main() -> int:
         print(f"Starting phase '{names}': {len(phase_tests)} tests, {workers} workers...")
         with ProcessPoolExecutor(max_workers=workers, mp_context=ctx, initializer=_worker_init,
                                   initargs=(port_counter, port_lock, stress_sema, default_port_sema,
-                                            client_wrapper, args.timeout_scale)) as pool:
+                                            client_wrapper, args.timeout_scale, args.random_fill)) as pool:
             results, elapsed = run_phase(pool, phase_tests)
         all_results.extend(results)
         # Record the name alongside the time: with --skip-groups, phases can be

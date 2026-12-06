@@ -34,6 +34,7 @@
 #include <ctype.h>
 #include <float.h>
 #include <inttypes.h>
+#include <libplctag/lib/conn_stats.h>
 #include <libplctag/lib/libplctag.h>
 #include <libplctag/protocols/mb/modbus.h>
 #include <limits.h>
@@ -41,17 +42,23 @@
 #include <stdlib.h>
 #include <utils/atomic_utils.h>
 #include <utils/attr.h>
+#include <utils/backoff.h>
 #include <utils/debug.h>
 #include <utils/random_utils.h>
 #include <utils/rc.h>
 #include <utils/vector.h>
+#include <utils/time_utils.h>
 
 /* data definitions */
 
-#define PLC_SOCKET_ERR_MAX_DELAY (5000)
-#define PLC_SOCKET_ERR_START_DELAY (50)
+/* reconnect waits, as on CIP: at least 100ms, and up to connection_retry_max_delay_ms (default 10s). */
+#define RETRY_WAIT_INITIAL_MS (100)
+#define RETRY_WAIT_MAX_MS (10000)
+#define CONN_RETRY_MAX_DELAY_MIN_MS (100)
+#define CONN_RETRY_MAX_DELAY_LIMIT_MS (300000)
 #define PLC_SOCKET_ERR_DELAY_WAIT_INCREMENT (10)
 #define MODBUS_DEFAULT_PORT (502)
+/* a DNS name is at most 253 characters. */
 #define PLC_READ_DATA_LEN (300)
 #define PLC_WRITE_DATA_LEN (300)
 #define MODBUS_MBAP_SIZE (6)
@@ -70,31 +77,9 @@
 #define SOCKET_CONNECT_TIMEOUT (20)    /* connect timeout step in milliseconds */
 #define MODBUS_IDLE_WAIT_TIMEOUT (100) /* idle wait timeout in milliseconds */
 #define MAX_MODBUS_REQUESTS (16)       /* per the Modbus specification */
-
-/* Microsecond timing for performance analysis */
-#ifdef _WIN32
-/* windows.h already included by platform.h */
-static inline int64_t time_us(void) {
-    FILETIME ft;
-    int64_t res;
-    GetSystemTimeAsFileTime(&ft);
-    /* FILETIME is in 100ns increments since Jan 1, 1601 */
-    res = (int64_t)(ft.dwLowDateTime) + ((int64_t)(ft.dwHighDateTime) << 32);
-    /* Convert to microseconds. Magic offset is for Jan 1, 1970 Unix epoch. */
-    res = (res - 116444736000000000) / 10;
-    return res;
-}
-#else
-#    include <sys/time.h>
-static inline int64_t time_us(void) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return ((int64_t)tv.tv_sec * 1000000) + (int64_t)tv.tv_usec;
-}
-#endif
+#define MB_DEFAULT_REQUESTS_IN_FLIGHT (1)
 
 typedef struct modbus_tag_t *modbus_tag_p;
-typedef struct modbus_tag_list_t *modbus_tag_list_p;
 
 #define MB_CONN_EVENT_RING_SIZE 64
 #define MB_CONN_EVENT_RING_MASK (MB_CONN_EVENT_RING_SIZE - 1)
@@ -105,6 +90,11 @@ struct modbus_plc_t {
     /* Active tag vector: holds only tags with pending or upcoming operations,
      * sorted ascending by op_time. Idle tags are absent. */
     vector_p active_tags;
+
+    /* This PLC's connection tags, guarded by plc->mutex.  The handler delivers their events itself,
+     * so the global tickler is never woken for Modbus.  Nothing is published for I/O without one. */
+    vector_p conn_tags;
+    atomic_int32_t conn_tag_count;
 
     /* Count of tags currently attached to this PLC */
     atomic_int32_t tag_count;
@@ -119,6 +109,7 @@ struct modbus_plc_t {
     int64_t last_packet_time_ms;
     int64_t disconnect_at_time_ms; /* Calculated deadline for disconnection based on inactivity timeout */
     int64_t next_auto_sync_time_ms;
+    int64_t next_expiry_sweep_ms; /* the next time the whole due prefix is searched for expired idle tags */
     int32_t cached_inactivity_timeout_ms; /* Cached value for detecting timeout changes */
 
     /* hostname/ip and possibly port of the server. */
@@ -137,26 +128,36 @@ struct modbus_plc_t {
         atomic_bool terminate;
         atomic_bool response_ready;
         atomic_bool request_ready;
-        // unsigned int request_in_flight:1;
     } flags;
     uint16_t seq_id;
 
     /* thread related state */
     thread_p handler_thread;
-    mutex_p mutex;
+    mutex_t mutex;
 
     enum {
         PLC_CONNECT_START = 0,
         PLC_CONNECT_WAIT,
         PLC_READY,
-        PLC_BUILD_REQUEST,
         PLC_SEND_REQUEST,
         PLC_RECEIVE_RESPONSE,
         PLC_IDLE_WAIT,
         PLC_ERR_WAIT
     } state;
-    int max_requests_in_flight;
+    int max_requests_in_flight; /* handler thread only: copied from max_requests_in_flight_setting once per loop */
+    atomic_int32_t max_requests_in_flight_setting; /* any thread writes it; the handler applies it */
     atomic_int32_t pending_request_count;
+
+    /*
+     * One entry per request in flight, guarded by plc->mutex.  tid 0 = free.  A tag that is
+     * aborted or removed keeps its slot with tag NULL: the device still owes the reply, so the
+     * slot stays busy until that reply arrives or the connection resets.  A reply is matched
+     * by its transaction ID here, not by the tag's place in active_tags.
+     */
+    struct {
+        uint16_t tid;
+        modbus_tag_p tag;
+    } slots[MAX_MODBUS_REQUESTS];
 
     /* Timing statistics - queue time (request to send) and network time (send to response) */
     int64_t queue_time_min;
@@ -179,6 +180,10 @@ struct modbus_plc_t {
 
     /* comms timeout/disconnect - readable/writable by tags via atomics */
     atomic_int32_t connection_inactivity_timeout_ms; /* milliseconds */
+    atomic_int32_t connection_retry_max_delay_ms;    /* the longest reconnect wait, milliseconds */
+
+    /* statistics read by @connection tags; the handler thread writes them. */
+    conn_stats_t stats;
 
     /* data */
     int read_data_len;
@@ -210,7 +215,7 @@ typedef enum {
     MB_CMD_WRITE_HOLDING_REGISTER_SINGLE = 0x06,
     MB_CMD_WRITE_COIL_MULTI = 0x0F,
     MB_CMD_WRITE_HOLDING_REGISTER_MULTI = 0x10
-} modbug_cmd_t;
+} modbus_cmd_t;
 
 
 typedef enum {
@@ -227,8 +232,20 @@ typedef enum {
      */
     TAG_OP_READ_SCHEDULED,
     TAG_OP_READ_RESPONSE,
+    /* auto-sync read past READ_STARTED: resend after a partial reply or reconnect, and in flight. */
+    TAG_OP_AUTO_READ_REQUEST,
+    TAG_OP_AUTO_READ_RESPONSE,
     TAG_OP_WRITE_REQUEST,
-    TAG_OP_WRITE_RESPONSE
+    TAG_OP_WRITE_RESPONSE,
+    /* auto-sync write past WRITE_STARTED: resend after a partial reply or reconnect, and in flight. */
+    TAG_OP_AUTO_WRITE_REQUEST,
+    TAG_OP_AUTO_WRITE_RESPONSE,
+    /*
+     * Idle, with destroy_tag_after_idle_sec set: the tag sits in active_tags keyed on when it
+     * expires.  Due, the handler destroys it.  A read or write moves it to now, as for an idle
+     * tag.  Nothing is in flight, and it needs no connection.
+     */
+    TAG_OP_IDLE_EXPIRY
 } tag_op_type_t;
 
 
@@ -246,12 +263,16 @@ struct modbus_tag_t {
     /* the PLC we are using */
     modbus_plc_p plc;
 
-    tag_op_type_t op;
+    /* a tag_op_type_t, read without a lock by status and the handler's scans: use tag_op_get()/tag_op_set(). */
+    atomic_int32_t op;
     uint16_t request_num;
     uint16_t seq_id;
 
     /* transaction ID of current pending request (0 = none) */
     uint16_t pending_transaction_id;
+
+    /* chains the idle tags one pass of tickle_all_tags takes off active_tags, until it destroys them. */
+    modbus_tag_p expire_next;
 
     /*
      * Function code of the request in flight.  A server answering a holding-register read with
@@ -273,7 +294,7 @@ struct modbus_tag_t {
 
     /* request timing - tracks time from entering REQUEST state to receiving response */
     int64_t request_start_time;
-    int64_t request_sent_time; /* timestamp when request was sent over wire */
+    int64_t request_sent_time; /* time_us() when the request was built, for the response time */
 
     /* data for the tag. */
     int elem_count;
@@ -294,7 +315,7 @@ typedef modbus_connection_tag_t *modbus_connection_tag_p;
 
 
 /* default string types used for Modbus PLCs. */
-tag_byte_order_t modbus_tag_byte_order = {.is_allocated = 0,
+static tag_byte_order_t modbus_tag_byte_order = {.is_allocated = 0,
 
                                           .int16_order = {1, 0},
                                           .int32_order = {3, 2, 1, 0},
@@ -316,15 +337,13 @@ tag_byte_order_t modbus_tag_byte_order = {.is_allocated = 0,
 
 
 /* Modbus module globals. */
-mutex_p mb_mutex = NULL;
-modbus_plc_p plcs = NULL;
+static mutex_t mb_mutex;
+static modbus_plc_p plcs = NULL;
+static bool mb_shutting_down = false; /* under mb_mutex: set by mb_teardown(), cleared by mb_init() */
 
 /* PLC lifecycle management */
-static atomic_int32_t plc_count;
-static cond_p plc_cleanup_cond = NULL;
 
 /* Track active handler threads for proper shutdown synchronization */
-static atomic_int32_t handler_threads_active = ATOMIC_INT_STATIC_INIT;
 
 
 /* device tag functions */
@@ -334,9 +353,18 @@ static plc_tag_p mb_connection_tag_create(attr attribs,
 static int mb_connection_tag_abort(plc_tag_p tag);
 static int mb_connection_tag_status(plc_tag_p tag);
 static int mb_connection_tag_tickler(plc_tag_p tag);
-static int mb_connection_get_int_attrib(plc_tag_p tag, const char *attrib_name, int default_value);
+static int32_t mb_connection_get_connection_status(plc_tag_p tag, int32_t *result);
+static int32_t mb_connection_get_inactivity_timeout_ms(plc_tag_p tag, int32_t *result);
+static int32_t mb_connection_set_inactivity_timeout_ms(plc_tag_p tag, int32_t value);
+static int32_t mb_connection_get_retry_max_delay_ms(plc_tag_p tag, int32_t *result);
+static int32_t mb_connection_set_retry_max_delay_ms(plc_tag_p tag, int32_t value);
+static int32_t mb_connection_get_max_requests_in_flight(plc_tag_p tag, int32_t *result);
+static int32_t mb_connection_set_max_requests_in_flight(plc_tag_p tag, int32_t value);
+static int32_t mb_connection_get_io_events(plc_tag_p tag, int32_t *result);
+static int32_t mb_connection_set_io_events(plc_tag_p tag, int32_t value);
 static void mb_connection_tag_destructor(void *ptr);
 static void mb_plc_publish_event(modbus_plc_p plc, int32_t event_type, int32_t status);
+static void mb_plc_deliver_conn_events(modbus_plc_p plc);
 static void mb_plc_set_conn_status(modbus_plc_p plc, int32_t new_status);
 
 /* helper functions */
@@ -347,6 +375,14 @@ static void modbus_tag_destructor(void *tag_arg);
 static void modbus_plc_destructor(void *plc_arg);
 static THREAD_FUNC(modbus_plc_handler);
 static void wake_plc_thread(modbus_plc_p plc);
+
+/* the PLC whose handler runs on this thread: it needs no wake byte, it computes its next wait after every pass. */
+static THREAD_LOCAL modbus_plc_p handler_plc = NULL;
+
+static int32_t mb_clamp(int32_t tag_id, const char *name, int32_t value, int32_t min_value, int32_t max_value, int32_t *result);
+static int32_t mb_plc_set_inactivity_timeout_ms(modbus_plc_p plc, int32_t tag_id, int32_t value);
+static int32_t mb_plc_set_retry_max_delay_ms(modbus_plc_p plc, int32_t tag_id, int32_t value);
+static int32_t mb_plc_set_max_requests_in_flight(modbus_plc_p plc, int32_t tag_id, int32_t value);
 static int connect_plc(modbus_plc_p plc);
 static int tickle_all_tags(modbus_plc_p plc, int64_t *out_wait_time_ms);
 static int tickle_tag(modbus_plc_p plc, modbus_tag_p tag, int64_t now, int64_t *min_wait_time);
@@ -358,6 +394,9 @@ static int check_write_response(modbus_plc_p plc, modbus_tag_p tag);
 static int create_write_request(modbus_plc_p plc, modbus_tag_p tag);
 static int translate_modbus_error(uint8_t err_code);
 static const char *op_to_str(tag_op_type_t op);
+static tag_op_type_t tag_op_get(modbus_tag_p tag);
+static void tag_op_set(modbus_tag_p tag, tag_op_type_t op);
+static bool op_is_response(tag_op_type_t op);
 
 /* tag list functions */
 static int add_tag(modbus_plc_p plc, modbus_tag_p tag);
@@ -367,7 +406,12 @@ static int remove_tag(modbus_plc_p plc, modbus_tag_p tag);
 static void insert_tag_sorted(modbus_plc_p plc, modbus_tag_p tag, int64_t op_time);
 static void move_tag_sorted(modbus_plc_p plc, modbus_tag_p tag, int current_index, int64_t new_op_time);
 static void remove_tag_from_active(modbus_plc_p plc, modbus_tag_p tag);
-static modbus_tag_p find_response_tag(modbus_plc_p plc, uint16_t transaction_id);
+static void idle_tag_unsafe(modbus_plc_p plc, modbus_tag_p tag, int64_t now);
+static int slot_find_unsafe(modbus_plc_p plc, uint16_t tid);
+static void slot_acquire_unsafe(modbus_plc_p plc, modbus_tag_p tag, uint16_t tid);
+static void slot_release_unsafe(modbus_plc_p plc, uint16_t tid);
+static void slot_release(modbus_plc_p plc, uint16_t tid);
+static void slot_orphan_unsafe(modbus_plc_p plc, modbus_tag_p tag);
 
 /* atomic decrement of pending_request_count, clamped at zero */
 static void decrement_request_count(modbus_plc_p plc);
@@ -380,6 +424,7 @@ static int mb_abort(plc_tag_p p_tag);
 static int mb_activate(plc_tag_p p_tag);
 static int mb_read_start(plc_tag_p p_tag);
 static int mb_tag_data_written(plc_tag_p p_tag);
+static int mb_idle_changed(plc_tag_p p_tag);
 static int mb_tag_status(plc_tag_p p_tag);
 static int mb_tickler(plc_tag_p p_tag);
 static int mb_write_start(plc_tag_p p_tag);
@@ -388,24 +433,9 @@ static int mb_wake_plc(plc_tag_p p_tag);
 
 /* data accessors */
 static uint16_t next_seq_id(uint16_t current);
-static int mb_get_int_attrib(plc_tag_p tag, const char *attrib_name, int default_value);
-static int mb_set_int_attrib(plc_tag_p tag, const char *attrib_name, int new_value);
+static struct tag_vtable_t modbus_vtable;
+static struct tag_vtable_t mb_connection_tag_vtable;
 
-struct tag_vtable_t modbus_vtable = {
-    .abort = mb_abort,
-    .read = mb_read_start,
-    .status = mb_tag_status,
-    .tickler = mb_tickler,
-    .write = mb_write_start,
-    .wake_plc = mb_wake_plc,
-    .activate = mb_activate,
-    .tag_data_written = mb_tag_data_written,
-
-    /* data accessors */
-    .get_int_attrib = mb_get_int_attrib,
-    .set_int_attrib = mb_set_int_attrib,
-    .get_byte_array_attrib = NULL,
-};
 
 
 /****** main entry point *******/
@@ -436,30 +466,24 @@ plc_tag_p mb_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_id, 
         return (plc_tag_p)NULL;
     }
 
-    tag->protocol_type = TAG_PROTOCOL_MODBUS;
+    if(attr_get_str(attribs, "data_format", NULL)) {
+        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "data_format is only supported on AB/Omron @tags and @udt/N tags!");
+        tag->status = PLCTAG_ERR_UNSUPPORTED;
+        return (plc_tag_p)tag;
+    }
+
+    tag->can_auto_destroy = 1;
 
     /* find the PLC object. */
     if(src_tag) {
-        switch(src_tag->protocol_type) {
-            case TAG_PROTOCOL_MODBUS: {
-                modbus_tag_p src = (modbus_tag_p)src_tag;
-                tag->plc = rc_inc(src->plc);
-                break;
-            }
-
-            case TAG_PROTOCOL_MB_CONNECTION: {
-                modbus_connection_tag_p src_device = (modbus_connection_tag_p)src_tag;
-                tag->plc = rc_inc(src_device->plc);
-                break;
-            }
-
-            default: tag->plc = NULL; break;
-        }
-
+        tag->plc = rc_inc((modbus_plc_p)src_tag->conn);
         rc = tag->plc ? PLCTAG_STATUS_OK : PLCTAG_ERR_NOT_FOUND;
     } else {
         rc = find_or_create_plc(attribs, &(tag->plc), NULL);
     }
+
+    tag->conn = tag->plc;
+    tag->create_func = mb_tag_create;
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Unable to create new tag!  Error %s!", plc_tag_decode_error(rc));
         tag->status = (int8_t)rc;
@@ -544,6 +568,7 @@ int create_tag_object(attr attribs, modbus_tag_p *tag) {
 
     /* point the data just after the tag struct. */
     (*tag)->data = (uint8_t *)((*tag) + 1);
+    (*tag)->data_is_fixed = true;
 
     /* set the various size/element fields. */
     (*tag)->reg_base = (uint16_t)(unsigned int)reg_base;
@@ -559,7 +584,7 @@ int create_tag_object(attr attribs, modbus_tag_p *tag) {
     (*tag)->byte_order = &modbus_tag_byte_order;
 
     /* set initial tag operation state. */
-    (*tag)->op = TAG_OP_IDLE;
+    atomic_init_int32(&(*tag)->op, (int32_t)TAG_OP_IDLE);
 
     /* initialize the pending transaction ID */
     (*tag)->pending_transaction_id = 0;
@@ -580,12 +605,12 @@ void modbus_tag_destructor(void *tag_arg) {
     modbus_tag_p tag = (modbus_tag_p)tag_arg;
     modbus_plc_p plc = NULL;
 
-    pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, tag->tag_id, "Starting.");
-
     if(!tag) {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Destructor called with null pointer!");
+        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Destructor called with null pointer!");
         return;
     }
+
+    pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, tag->tag_id, "Starting.");
 
     /* Take a reference to the PLC to safely check its state */
     if(tag->plc) { plc = rc_inc(tag->plc); }
@@ -617,14 +642,12 @@ void modbus_tag_destructor(void *tag_arg) {
         tag->plc = rc_dec(tag->plc);
     }
 
-    if(tag->api_mutex) {
+    if(tag->api_mutex.initialized) {
         mutex_destroy(&(tag->api_mutex));
-        tag->api_mutex = NULL;
     }
 
-    if(tag->ext_mutex) {
+    if(tag->ext_mutex.initialized) {
         mutex_destroy(&(tag->ext_mutex));
-        tag->ext_mutex = NULL;
     }
 
     if(tag->tag_cond_wait) {
@@ -650,37 +673,10 @@ int find_or_create_plc(attr attribs, modbus_plc_p *plc, bool *out_is_new) {
     const char *server = attr_get_str(attribs, "gateway", NULL);
     int server_id = attr_get_int(attribs, "path", -1);
     int connection_group_id = attr_get_int(attribs, "connection_group_id", 0);
-    int max_requests_in_flight = attr_get_int(attribs, "max_requests_in_flight", 1);
-    int connection_inactivity_timeout_ms = MODBUS_INACTIVITY_TIMEOUT;
     int is_new = 0;
     int rc = PLCTAG_STATUS_OK;
 
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0, "Starting.");
-
-    /* clamp maximum requests in flight. */
-    if(max_requests_in_flight > MAX_MODBUS_REQUESTS) {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0,
-               "max_requests_in_flight set to %d which is higher than the Modbus limit of %d.", max_requests_in_flight,
-               MAX_MODBUS_REQUESTS);
-        max_requests_in_flight = MAX_MODBUS_REQUESTS;
-    }
-
-    if(max_requests_in_flight < 1) {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "max_requests_in_flight must be between 1 and %d, inclusive, was %d.",
-               MAX_MODBUS_REQUESTS, max_requests_in_flight);
-        max_requests_in_flight = 1;
-    }
-
-    connection_inactivity_timeout_ms = attr_get_int(attribs, "connection_inactivity_timeout_ms", MODBUS_INACTIVITY_TIMEOUT);
-    if(connection_inactivity_timeout_ms < 1 || connection_inactivity_timeout_ms > MODBUS_INACTIVITY_TIMEOUT) {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0,
-               "Invalid connection_inactivity_timeout_ms %d. Must be between 1 and %d. Using default %d.",
-               connection_inactivity_timeout_ms, MODBUS_INACTIVITY_TIMEOUT, MODBUS_INACTIVITY_TIMEOUT);
-        connection_inactivity_timeout_ms = MODBUS_INACTIVITY_TIMEOUT;
-    } else {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Setting connection_inactivity_timeout_ms to %dms.",
-               connection_inactivity_timeout_ms);
-    }
 
     if(server_id < 0 || server_id > 255) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Server ID, %d, out of bounds or missing!", server_id);
@@ -688,7 +684,7 @@ int find_or_create_plc(attr attribs, modbus_plc_p *plc, bool *out_is_new) {
     }
 
     /* see if we can find a matching server. */
-    critical_block(mb_mutex) {
+    critical_block(&mb_mutex) {
         /* Keep searching until we find a valid PLC or run out of existing plc objects */
         modbus_plc_p *walker = &plcs;
 
@@ -721,6 +717,13 @@ int find_or_create_plc(attr attribs, modbus_plc_p *plc, bool *out_is_new) {
             break;
         }
 
+        /* mb_teardown() has started: a handler made now would never be joined. */
+        if(mb_shutting_down) {
+            pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "The library is shutting down, not creating a new PLC.");
+            rc = PLCTAG_ERR_NOT_ALLOWED;
+            break;
+        }
+
         /* we did not find a matching PLC, create a new one. */
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "No matching PLC found, creating a new one.");
 
@@ -737,6 +740,7 @@ int find_or_create_plc(attr attribs, modbus_plc_p *plc, bool *out_is_new) {
          * Note: rc_alloc() already zero-initializes the memory. */
         *plc = (modbus_plc_p)rc_alloc((int)(unsigned int)sizeof(struct modbus_plc_t), modbus_plc_destructor);
         if(*plc) {
+
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Setting connection_group_id to %d.", connection_group_id);
             (*plc)->connection_group_id = connection_group_id;
 
@@ -751,7 +755,9 @@ int find_or_create_plc(attr attribs, modbus_plc_p *plc, bool *out_is_new) {
 
                 /* create the active tag vector */
                 (*plc)->active_tags = vector_create(16, 16);
-                if(!(*plc)->active_tags) {
+                (*plc)->conn_tags = vector_create(4, 4);
+                atomic_init_int32(&(*plc)->conn_tag_count, 0);
+                if(!(*plc)->active_tags || !(*plc)->conn_tags) {
                     pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Unable to create active tag vector!");
                     rc = PLCTAG_ERR_NO_MEM;
                 }
@@ -760,19 +766,23 @@ int find_or_create_plc(attr attribs, modbus_plc_p *plc, bool *out_is_new) {
                 (*plc)->last_packet_time_ms = time_ms();
                 (*plc)->next_auto_sync_time_ms = 0;
 
-                /* create the PLC mutex to protect the tag list. */
-                rc = mutex_create(&((*plc)->mutex));
-                if(rc != PLCTAG_STATUS_OK) {
+                /* create the PLC mutex to protect the tag list.  Not if the vector failed: keep its error. */
+                if(rc == PLCTAG_STATUS_OK && (rc = mutex_init(&((*plc)->mutex))) != PLCTAG_STATUS_OK) {
                     pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Unable to create new mutex, error %s!", plc_tag_decode_error(rc));
                     rc = PLCTAG_ERR_MUTEX_INIT;
-                } else {
-                    /* set up the maximum request depth. */
-                    (*plc)->max_requests_in_flight = max_requests_in_flight;
+                }
+
+                if(rc == PLCTAG_STATUS_OK) {
+                    /* the defaults; a value in the tag string is applied below, as for a joining tag. */
+                    (*plc)->max_requests_in_flight = MB_DEFAULT_REQUESTS_IN_FLIGHT;
+                    atomic_init_int32(&(*plc)->max_requests_in_flight_setting, MB_DEFAULT_REQUESTS_IN_FLIGHT);
 
                     /* Initialize PLC state before making it visible to other threads */
                     (*plc)->state = PLC_CONNECT_START;
-                    atomic_init_int32(&(*plc)->connection_inactivity_timeout_ms, connection_inactivity_timeout_ms);
+                    atomic_init_int32(&(*plc)->connection_inactivity_timeout_ms, MODBUS_INACTIVITY_TIMEOUT);
+                    atomic_init_int32(&(*plc)->connection_retry_max_delay_ms, RETRY_WAIT_MAX_MS);
                     atomic_init_int32(&(*plc)->connection_status, PLCTAG_CONN_STATUS_DOWN);
+                    conn_stats_init(&(*plc)->stats);
 
                     /* conn_event_ring_write_idx always points at the ring slot holding the
                      * current state, not the next free slot: mb_plc_publish_event() dedups
@@ -801,13 +811,11 @@ int find_or_create_plc(attr attribs, modbus_plc_p *plc, bool *out_is_new) {
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Unable to allocate Modbus PLC object!");
             rc = PLCTAG_ERR_NO_MEM;
         }
-    }
 
-    /* if everything went well and it is new, set up the new PLC. */
-    if(rc == PLCTAG_STATUS_OK && is_new) {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0, "Initializing new PLC.");
+        /* still under mb_mutex, so mb_teardown() sees either no PLC or one with its handler thread set. */
+        if(rc == PLCTAG_STATUS_OK) {
+            pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0, "Initializing new PLC.");
 
-        do {
             /*
              * With deferred cleanup, the handler thread does NOT need to hold an explicit
              * reference to the PLC. The tags hold the references through tag->plc pointers.
@@ -823,16 +831,31 @@ int find_or_create_plc(attr attribs, modbus_plc_p *plc, bool *out_is_new) {
             if(rc != PLCTAG_STATUS_OK) {
                 pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Unable to create new handler thread, error %s!",
                        plc_tag_decode_error(rc));
-                break;
+            } else {
+                pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Created thread %p.", (void *)(*plc)->handler_thread);
             }
+        }
+    }
 
-            pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Created thread %p.", (*plc)->handler_thread);
+    /*
+     * The PLC takes the latest value it is given, from the tag that creates it or one that joins it.  Only a value in
+     * the tag string counts: a tag without one must not reset the PLC to the default.  Out of range is clamped with a
+     * warning; create does not fail on it (#689).
+     */
+    if(rc == PLCTAG_STATUS_OK && *plc) {
+        if(attr_get_str(attribs, "connection_inactivity_timeout_ms", NULL)) {
+            mb_plc_set_inactivity_timeout_ms(*plc, 0,
+                                             attr_get_int(attribs, "connection_inactivity_timeout_ms", MODBUS_INACTIVITY_TIMEOUT));
+        }
 
-            /* Increment PLC count for lifecycle tracking */
-            atomic_add_int32(&plc_count, 1);
+        if(attr_get_str(attribs, "connection_retry_max_delay_ms", NULL)) {
+            mb_plc_set_retry_max_delay_ms(*plc, 0, attr_get_int(attribs, "connection_retry_max_delay_ms", RETRY_WAIT_MAX_MS));
+        }
 
-            pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "PLC created, count now %d.", atomic_get_int32(&plc_count));
-        } while(0);
+        if(attr_get_str(attribs, "max_requests_in_flight", NULL)) {
+            mb_plc_set_max_requests_in_flight(*plc, 0,
+                                              attr_get_int(attribs, "max_requests_in_flight", MB_DEFAULT_REQUESTS_IN_FLIGHT));
+        }
     }
 
     if(rc != PLCTAG_STATUS_OK && *plc) {
@@ -863,7 +886,7 @@ void modbus_plc_destructor(void *plc_arg) {
     }
 
     /* remove the plc from the list. */
-    critical_block(mb_mutex) {
+    critical_block(&mb_mutex) {
         modbus_plc_p *walker = &plcs;
 
         /*
@@ -885,7 +908,7 @@ void modbus_plc_destructor(void *plc_arg) {
 
     /* shut down the thread. */
     if(plc->handler_thread) {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Terminating Modbus handler thread %p.", plc->handler_thread);
+        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Terminating Modbus handler thread %p.", (void *)plc->handler_thread);
 
         /* set the flag to cause the thread to terminate. */
         atomic_set_bool(&plc->flags.terminate, true);
@@ -894,8 +917,8 @@ void modbus_plc_destructor(void *plc_arg) {
          * below, so the handler thread may still be running (e.g. inside connect_plc()
          * creating plc->sock for the first time) -- plc->mutex is required here, not
          * optional, despite this being the destructor. */
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Waking Modbus handler thread %p.", plc->handler_thread);
-        critical_block(plc->mutex) {
+        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Waking Modbus handler thread %p.", (void *)plc->handler_thread);
+        critical_block(&plc->mutex) {
             if(plc->sock) {
                 pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Waking socket directly.");
                 socket_wake(plc->sock);
@@ -906,14 +929,13 @@ void modbus_plc_destructor(void *plc_arg) {
         thread_join(plc->handler_thread);
         thread_destroy(&plc->handler_thread);
 
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Modbus handler thread %p destroyed.", plc->handler_thread);
+        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Modbus handler thread %p destroyed.", (void *)plc->handler_thread);
 
         plc->handler_thread = NULL;
     }
 
-    if(plc->mutex) {
+    if(plc->mutex.initialized) {
         mutex_destroy(&plc->mutex);
-        plc->mutex = NULL;
     }
 
     if(plc->sock) {
@@ -936,21 +958,11 @@ void modbus_plc_destructor(void *plc_arg) {
         plc->active_tags = NULL;
     }
 
-    /* Decrement PLC count and signal cleanup when last one is destroyed. This must
-     * share mb_mutex with mb_teardown()'s destruction of plc_cleanup_cond below:
-     * holding the mutex here guarantees mb_teardown can never free the condvar out
-     * from under a signal call that is still in flight. */
-    int32_t remaining = 0;
-    critical_block(mb_mutex) {
-        atomic_add_int32(&plc_count, -1);
-        remaining = atomic_get_int32(&plc_count);
-
-        if(remaining == 0 && plc_cleanup_cond) {
-            pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0, "Last PLC destroyed, signaling cleanup condition.");
-            cond_signal(plc_cleanup_cond);
-        }
+    if(plc->conn_tags) {
+        vector_destroy(plc->conn_tags);
+        plc->conn_tags = NULL;
     }
-    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "PLC destroyed, count now %d.", remaining);
+
 
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0, "Done.");
 }
@@ -978,48 +990,60 @@ static int reset_plc(modbus_plc_p plc) {
         return PLCTAG_ERR_NULL_PTR;
     }
 
-    if(!plc->mutex) {
+    if(!plc->mutex.initialized) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "PLC mutex is null!");
         return PLCTAG_ERR_NULL_PTR;
     }
 
+    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0,
+           "Clearing all pending transaction IDs due to socket disconnect. In-flight was: %" PRId32,
+           atomic_get_int32(&plc->pending_request_count));
+
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "MUTEX: Acquire. Resetting PLC.");
-    critical_block(plc->mutex) {
-        /* Reset all RESPONSE-state tags back to REQUEST state.
+    critical_block(&plc->mutex) {
+        /*
+         * Reset all RESPONSE-state tags back to REQUEST state.
          * Their op_time values are already in the past (responses may take
          * milliseconds), so they naturally stay at the front of active_tags
          * and will fire immediately when the connection is re-established.
-         * No op_time update is needed -- the stale past value is intentional. */
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0,
-               "Clearing all pending transaction IDs due to socket disconnect. In-flight was: %" PRId32,
-               atomic_get_int32(&plc->pending_request_count));
+         * No op_time update is needed -- the stale past value is intentional.
+         *
+         * No tag's api_mutex is needed.  plc->mutex keeps out every other change to
+         * pending_transaction_id and the request count, and only this thread sets a RESPONSE
+         * state.  op changes by compare-and-set, so a tag some other thread moved out of its
+         * RESPONSE state is skipped.
+         */
         int active_count = vector_length(plc->active_tags);
         for(int i = 0; i < active_count; i++) {
             modbus_tag_p cur = vector_get(plc->active_tags, i);
+            tag_op_type_t op = TAG_OP_IDLE;
+            tag_op_type_t next = TAG_OP_IDLE;
+
             if(!cur) { continue; }
 
-            if(cur->op == TAG_OP_READ_RESPONSE || cur->op == TAG_OP_WRITE_RESPONSE) {
-                pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0,
-                       "Resetting tag %" PRId32 " from %s to request state due to socket disconnect.", cur->tag_id,
-                       op_to_str(cur->op));
-
-                /* If this tag had a pending request, clear it and decrement counter */
-                if(cur->pending_transaction_id != 0) {
-                    cur->pending_transaction_id = 0;
-                    decrement_request_count(plc);
-                }
-
-                /* Reset to the corresponding REQUEST state to allow retry on reconnect */
-                if(cur->op == TAG_OP_READ_RESPONSE) {
-                    cur->op = TAG_OP_READ_REQUEST;
-                } else {
-                    cur->op = TAG_OP_WRITE_REQUEST;
-                }
+            op = tag_op_get(cur);
+            switch(op) {
+                case TAG_OP_READ_RESPONSE: next = TAG_OP_READ_REQUEST; break;
+                case TAG_OP_AUTO_READ_RESPONSE: next = TAG_OP_AUTO_READ_REQUEST; break;
+                case TAG_OP_WRITE_RESPONSE: next = TAG_OP_WRITE_REQUEST; break;
+                case TAG_OP_AUTO_WRITE_RESPONSE: next = TAG_OP_AUTO_WRITE_REQUEST; break;
+                default: continue;
             }
+
+            if(atomic_compare_and_set_int32(&cur->op, (int32_t)op, (int32_t)next) != (int32_t)op) { continue; }
+
+            pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Resetting tag %" PRId32 " from %s to %s due to socket disconnect.",
+                   cur->tag_id, op_to_str(op), op_to_str(next));
+
+            cur->pending_transaction_id = 0;
         }
 
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "After reset, in-flight count is: %" PRId32,
                atomic_get_int32(&plc->pending_request_count));
+
+        /* the socket closes below, so nothing is in flight; this frees every slot, aborted requests' too. */
+        mem_set(plc->slots, 0, (int)sizeof(plc->slots));
+        atomic_set_int32(&plc->pending_request_count, 0);
 
         if(plc->sock) {
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Closing socket due to error or disconnect.");
@@ -1039,25 +1063,38 @@ static int reset_plc(modbus_plc_p plc) {
 
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0, "Done.");
 
-    /* Wake the PLC handler thread to process the reset state immediately */
-    wake_plc_thread(plc);
-
     return PLCTAG_STATUS_OK;
 }
 
 
-#define UPDATE_ERR_DELAY()                                                                 \
-    do {                                                                                   \
-        err_delay = err_delay * 2;                                                         \
-        if(err_delay > PLC_SOCKET_ERR_MAX_DELAY) { err_delay = PLC_SOCKET_ERR_MAX_DELAY; } \
-        err_delay_until = (int64_t)random_u64((uint64_t)err_delay) + time_ms();            \
-    } while(0)
+/*
+ * A failed connect or a lost connection: close it and wait in PLC_ERR_WAIT before connecting again.
+ * The backoff makes a connection that keeps dropping wait longer and longer, so a device that
+ * accepts and then closes at once does not get reconnected to hundreds of times a second.
+ */
+static void retry_later(modbus_plc_p plc, backoff_t *retry_backoff, int64_t *err_delay_until) {
+    int64_t retry_wait_ms = 0;
+
+    reset_plc(plc);
+    mb_plc_set_conn_status(plc, PLCTAG_CONN_STATUS_DOWN);
+
+    /* the cap is read on every retry, as on CIP. */
+    backoff_set_max_ms(retry_backoff, atomic_get_int32(&plc->connection_retry_max_delay_ms));
+    retry_wait_ms = backoff_retry_wait_ms(retry_backoff, time_ms());
+    *err_delay_until = time_ms() + retry_wait_ms;
+    conn_stats_retry_wait(&plc->stats, retry_wait_ms);
+
+    pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Retry %" PRIu32 ", waiting %" PRId64 "ms before reconnecting.",
+           retry_backoff->attempts, retry_wait_ms);
+
+    plc->state = PLC_ERR_WAIT;
+}
 
 
 THREAD_FUNC(modbus_plc_handler) {
     int rc = PLCTAG_STATUS_OK;
     modbus_plc_p plc = (modbus_plc_p)arg;
-    int64_t err_delay = PLC_SOCKET_ERR_START_DELAY;
+    backoff_t retry_backoff;
     int64_t err_delay_until = 0;
     int sock_events = SOCK_EVENT_NONE;
     int waitable_events = SOCK_EVENT_NONE;
@@ -1070,17 +1107,28 @@ THREAD_FUNC(modbus_plc_handler) {
         THREAD_RETURN(0);
     }
 
-    /* Increment the count of active handler threads */
-    atomic_add_int32(&handler_threads_active, 1);
+    backoff_init(&retry_backoff, RETRY_WAIT_INITIAL_MS, atomic_get_int32(&plc->connection_retry_max_delay_ms));
+
+    handler_plc = plc;
 
     while(!atomic_get_bool(&plc->flags.terminate) && atomic_get_bool(&lib_active)) {
         int64_t wait_time_ms = MODBUS_IDLE_WAIT_TIMEOUT;
         int64_t tickle_start_us, tickle_end_us;
 
+        /*
+         * The safe point for max_requests_in_flight: between passes, so one pass sees one limit.  Every use is a
+         * "pending < max" gate on a new send, so a lower limit sends nothing new until the requests in flight
+         * finish below it, and a higher one sends more at once.  Nothing is sized by it.
+         */
+        plc->max_requests_in_flight = atomic_get_int32(&plc->max_requests_in_flight_setting);
+
         tickle_start_us = time_us();
         rc = tickle_all_tags(plc, &wait_time_ms);
         tickle_end_us = time_us();
         plc->cycle_tickle_time_sum_us += (tickle_end_us - tickle_start_us);
+
+        /* the tickle sends and completes requests, so publish the count before any wait. */
+        conn_stats_requests_in_flight(&plc->stats, atomic_get_int32(&plc->pending_request_count));
 
         if(rc != PLCTAG_STATUS_OK) {
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Error %s tickling tags!", plc_tag_decode_error(rc));
@@ -1092,7 +1140,7 @@ THREAD_FUNC(modbus_plc_handler) {
          * while tickle_all_tags() is running. A tag's response might arrive
          * after its tag_op_read_response() check but before tickle_all_tags()
          * completes, so we need atomic access to the flag. */
-        critical_block(plc->mutex) {
+        critical_block(&plc->mutex) {
             if(atomic_get_bool(&plc->flags.response_ready)) {
                 pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Orphan response found.");
                 atomic_set_bool(&plc->flags.response_ready, false);
@@ -1127,8 +1175,7 @@ THREAD_FUNC(modbus_plc_handler) {
                 } else if(rc == PLCTAG_STATUS_OK) {
                     pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Successfully connected to the PLC.  Going to PLC_READY state.");
 
-                    /* reset err_delay */
-                    err_delay = PLC_SOCKET_ERR_START_DELAY;
+                    backoff_connected(&retry_backoff, time_ms());
 
                     /* Update timestamp for inactivity tracking now that we're connected */
                     plc->last_packet_time_ms = time_ms();
@@ -1145,14 +1192,8 @@ THREAD_FUNC(modbus_plc_handler) {
                     pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Error %s received while starting socket connection.",
                            plc_tag_decode_error(rc));
 
-                    /* exponential increase with jitter. */
-                    UPDATE_ERR_DELAY();
-
-                    pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0,
-                           "Unable to connect to the PLC, will retry later! Going to PLC_ERR_WAIT state to wait %" PRId64 "ms.",
-                           err_delay);
-
-                    plc->state = PLC_ERR_WAIT;
+                    /* the connect failed, so the connection is down before the retry wait starts. */
+                    retry_later(plc, &retry_backoff, &err_delay_until);
                 }
                 break;
 
@@ -1173,8 +1214,7 @@ THREAD_FUNC(modbus_plc_handler) {
                            " (connection established in PLC_CONNECT_WAIT).",
                            plc->last_packet_time_ms, plc->disconnect_at_time_ms);
 
-                    /* reset err_delay */
-                    err_delay = PLC_SOCKET_ERR_START_DELAY;
+                    backoff_connected(&retry_backoff, time_ms());
 
                     plc->state = PLC_READY;
                 } else if(rc == PLCTAG_ERR_TIMEOUT) {
@@ -1185,14 +1225,8 @@ THREAD_FUNC(modbus_plc_handler) {
                     pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Error %s received while waiting for socket connection.",
                            plc_tag_decode_error(rc));
 
-                    /* exponential increase with jitter. */
-                    UPDATE_ERR_DELAY();
-
-                    pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0,
-                           "Unable to connect to the PLC, will retry later! Going to PLC_ERR_WAIT state to wait %" PRId64 "ms.",
-                           err_delay);
-
-                    plc->state = PLC_ERR_WAIT;
+                    /* the connect failed, so the connection is down before the retry wait starts. */
+                    retry_later(plc, &retry_backoff, &err_delay_until);
                 }
                 break;
 
@@ -1257,6 +1291,16 @@ THREAD_FUNC(modbus_plc_handler) {
                     }
                 }
 
+                /*
+                 * a closed connection can still hold answers: read them first.  The read hits EOF once they are gone.
+                 * A reset is reported as an error as well, and still leaves what arrived before it to read.
+                 */
+                if((sock_events & SOCK_EVENT_DISCONNECT) && (sock_events & SOCK_EVENT_CAN_READ)) {
+                    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Peer closed the connection; reading the responses it sent first.");
+                    plc->state = PLC_RECEIVE_RESPONSE;
+                    break;
+                }
+
                 /* check for socket errors or disconnects. */
                 if((sock_events & SOCK_EVENT_ERROR) || (sock_events & SOCK_EVENT_DISCONNECT)) {
                     if(sock_events & SOCK_EVENT_DISCONNECT) {
@@ -1265,10 +1309,7 @@ THREAD_FUNC(modbus_plc_handler) {
                         pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Unexpected socket error!");
                     }
 
-                    pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Going to state PLC_CONNECT_START");
-
-                    /* try to reconnect immediately */
-                    plc->state = PLC_CONNECT_START;
+                    retry_later(plc, &retry_backoff, &err_delay_until);
                     break;
                 }
 
@@ -1314,6 +1355,7 @@ THREAD_FUNC(modbus_plc_handler) {
                     mb_plc_publish_event(plc, TAG_CONN_EVENT_SEND_REQUEST_COMPLETED, PLCTAG_STATUS_OK);
                     pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, 0, "Request sent, going to back to state PLC_READY.");
                     plc->cycle_count++;
+                    conn_stats_request_sent(&plc->stats);
 
                     atomic_set_bool(&plc->flags.request_ready, false);
                     plc->write_data_len = 0;
@@ -1324,9 +1366,7 @@ THREAD_FUNC(modbus_plc_handler) {
                     pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, 0, "Not all data written, will try again.");
                 } else {
                     pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Resetting PLC due to write error %s.", plc_tag_decode_error(rc));
-
-                    /* try to reconnect immediately. */
-                    plc->state = PLC_CONNECT_START;
+                    retry_later(plc, &retry_backoff, &err_delay_until);
                 }
 
                 /* if we did not send all the packet, we stay in this state and keep trying. */
@@ -1344,15 +1384,14 @@ THREAD_FUNC(modbus_plc_handler) {
                 if(rc == PLCTAG_STATUS_OK) {
                     pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, 0, "Response ready, going back to PLC_READY state.");
                     mb_plc_publish_event(plc, TAG_CONN_EVENT_RECEIVE_RESPONSE_COMPLETED, PLCTAG_STATUS_OK);
+                    conn_stats_response_received(&plc->stats);
                     atomic_set_bool(&plc->flags.response_ready, true);
                     plc->state = PLC_READY;
                 } else if(rc == PLCTAG_STATUS_PENDING) {
                     pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, 0, "Response not complete, continue reading data.");
                 } else {
                     pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Reconnecting due to read error %s.", plc_tag_decode_error(rc));
-
-                    /* try to reconnect immediately. */
-                    plc->state = PLC_CONNECT_START;
+                    retry_later(plc, &retry_backoff, &err_delay_until);
                 }
 
                 /* in all cases we want to cycle through the state machine immediately. */
@@ -1368,7 +1407,13 @@ THREAD_FUNC(modbus_plc_handler) {
                  * All access to active_tags must hold plc->mutex -- mb_read_start()/
                  * mb_write_start() insert into it under that same lock. */
                 bool has_active_tags = false;
-                critical_block(plc->mutex) { has_active_tags = (vector_length(plc->active_tags) > 0); }
+                critical_block(&plc->mutex) {
+                    /* a tag only waiting to expire needs no connection. */
+                    for(int i = 0; i < vector_length(plc->active_tags) && !has_active_tags; i++) {
+                        modbus_tag_p t = vector_get(plc->active_tags, i);
+                        has_active_tags = (t && tag_op_get(t) != TAG_OP_IDLE_EXPIRY);
+                    }
+                }
                 if(has_active_tags) {
                     pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0,
                            "PLC has active tags needing connection, transitioning to PLC_CONNECT_START.");
@@ -1405,7 +1450,6 @@ THREAD_FUNC(modbus_plc_handler) {
         }
 
         /* wait if needed, could be signalled already. */
-        // cond_wait(plc->wait_cond, MODBUS_IDLE_WAIT_TIMEOUT);
     }
 
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0, "Handler thread exiting.");
@@ -1421,8 +1465,6 @@ THREAD_FUNC(modbus_plc_handler) {
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0,
            "Handler thread exiting without decrementing PLC reference (deferred cleanup will handle it).");
 
-    /* Decrement the count of active handler threads */
-    atomic_add_int32(&handler_threads_active, -1);
 
     THREAD_RETURN(0);
 }
@@ -1432,6 +1474,9 @@ void wake_plc_thread(modbus_plc_p plc) {
     modbus_plc_p plc_ref = NULL;
 
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Starting.");
+
+    /* the handler waking itself: its wait time comes from active_tags after this pass, so skip the pipe write. */
+    if(plc && plc == handler_plc) { return; }
 
     if(plc) {
         /* Take a reference to the PLC to safely access it */
@@ -1459,7 +1504,7 @@ void wake_plc_thread(modbus_plc_p plc) {
          * creating plc_ref->sock for the first time in connect_plc(), so reading it
          * must be synchronized with that write.
          */
-        critical_block(plc_ref->mutex) {
+        critical_block(&plc_ref->mutex) {
             if(plc_ref->sock) {
                 socket_wake(plc_ref->sock);
             } else {
@@ -1533,7 +1578,7 @@ int connect_plc(modbus_plc_p plc) {
          * wake_plc_thread() and the destructor's pre-join wake can read it from another
          * thread while this handler thread is still running, so the write must be
          * synchronized with those reads via plc->mutex. */
-        critical_block(plc->mutex) { rc = socket_create(&(plc->sock)); }
+        critical_block(&plc->mutex) { rc = socket_create(&(plc->sock)); }
         if(rc != PLCTAG_STATUS_OK) {
             /* done with the split string. */
             mem_free(server_port);
@@ -1579,9 +1624,11 @@ static int tickle_all_tags(modbus_plc_p plc, int64_t *out_wait_time_ms) {
     int rc = PLCTAG_STATUS_OK;
     modbus_tag_p response_tag = NULL;          /* matched RESPONSE-state tag, ref incremented */
     modbus_tag_p deferred_response_tag = NULL; /* matched tag whose api_mutex was busy */
+    modbus_tag_p expired_tag = NULL;           /* idled past destroy_tag_after_idle_sec, ref incremented */
     int64_t min_wait_time = MODBUS_IDLE_WAIT_TIMEOUT;
     int64_t now = time_ms();
     bool has_due_request_pending = false; /* REQUEST-state tag is due now but was not sent this cycle */
+    uint16_t response_tid_phase1 = 0;     /* transaction ID of the reply seen in phase 1; its slot frees when it is discarded */
 
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, 0, "Starting.");
 
@@ -1589,65 +1636,116 @@ static int tickle_all_tags(modbus_plc_p plc, int64_t *out_wait_time_ms) {
      * Phase 1 -- inside plc->mutex.
      *
      * a) Find the tag that owns the pending response (if any).
-     * b) Send a request for the first due REQUEST-state tag (if a slot is free).
-     * c) Compute min_wait_time from the first future REQUEST-state tag's op_time.
+     * b) (Phase 1b) Walk the due tags: expire IDLE_EXPIRY tags, send one request if a slot
+     *    is free, and compute min_wait_time from the first tag due in the future.
      *
      * Response processing is done OUTSIDE the mutex (Phase 2/3) so that
      * tag_op_*_response can acquire plc->mutex for remove/re-insert.
      * The lock ordering is api_mutex -> plc->mutex throughout.
      */
-    critical_block(plc->mutex) {
+    critical_block(&plc->mutex) {
         uint16_t response_transaction_id = 0;
-        int active_count = vector_length(plc->active_tags);
 
         /* Extract transaction ID from the pending response buffer. */
         if(atomic_get_bool(&plc->flags.response_ready) && plc->read_data_len >= 2) {
             response_transaction_id = (uint16_t)((uint16_t)plc->read_data[1] + (uint16_t)(plc->read_data[0] << 8));
+            response_tid_phase1 = response_transaction_id;
         }
 
-        /* Find the RESPONSE-state tag that owns this response, and hold a reference. */
+        /* The slot holding this transaction ID names the tag that owns the response; hold a reference. */
         if(response_transaction_id != 0) {
-            modbus_tag_p candidate = find_response_tag(plc, response_transaction_id);
-            if(candidate) {
-                response_tag = rc_inc(candidate);
+            int slot = slot_find_unsafe(plc, response_transaction_id);
+            if(slot >= 0 && plc->slots[slot].tag) {
+                response_tag = rc_inc(plc->slots[slot].tag);
                 pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Response TID %u matched tag %" PRId32 ".", response_transaction_id,
-                       response_tag->tag_id);
+                       response_tag ? response_tag->tag_id : 0);
             }
         }
 
-        /* If a response is ready but no tag owns it, discard it now. */
+        /* If a response is ready but no tag owns it, discard it now.  An orphaned slot frees here; an unknown ID frees nothing. */
         if(atomic_get_bool(&plc->flags.response_ready) && response_tag == NULL) {
-            pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "No tag matched response TID %u -- discarding.", response_transaction_id);
+            pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "No tag owns response TID %u -- discarding.", response_transaction_id);
             atomic_set_bool(&plc->flags.response_ready, false);
             plc->read_data_len = 0;
-            decrement_request_count(plc);
+            slot_release_unsafe(plc, response_transaction_id);
         }
 
-        /*
-         * Send a request for the first due REQUEST-state tag.
-         * active_tags is sorted ascending by op_time; RESPONSE-state tags are at the
-         * front (their op_times are in the past).  Scan past them to find the first
-         * REQUEST-state tag with op_time <= now.
-         *
-         * Only one request is queued per tickle call because request_ready is a
-         * single-entry buffer; pipelining happens across successive main-loop iterations.
-         */
-        if(!atomic_get_bool(&plc->flags.request_ready) && atomic_get_int32(&plc->pending_request_count) < plc->max_requests_in_flight) {
-            for(int i = 0; i < active_count; i++) {
-                modbus_tag_p candidate = vector_get(plc->active_tags, i);
-                if(!candidate) { continue; }
+    } /* end critical_block(&plc->mutex) */
 
-                /* RESPONSE-state tags sort to the front; skip them. */
-                if(candidate->op == TAG_OP_READ_RESPONSE || candidate->op == TAG_OP_WRITE_RESPONSE) { continue; }
+    /*
+     * Phase 1b -- due tags, inside plc->mutex.
+     *
+     * active_tags is sorted by op_time, so every due tag, request or expiry, is ahead of every
+     * future tag.  Requests go out in order: the walk skips the (at most MAX_MODBUS_REQUESTS)
+     * tags waiting for a reply, sends the first due request tag if a slot is free, and stops.
+     * It never goes past a due request tag it could not send, so one pass is O(requests in flight).
+     *
+     * A due IDLE_EXPIRY tag met on the way is taken off the list.  A due request tag in front of
+     * the expired ones would hide them, so once a second the walk goes through the whole due
+     * part of the list for them.  Expiry is on second boundaries, so that is soon enough.
+     *
+     * An expired tag's entry is set to NULL, so nothing shifts during the walk, and the entries
+     * are closed up once at the end.  The destroy of an expired tag takes the tag's api_mutex and
+     * plc->mutex itself, so it runs after the walk, with no lock held.
+     */
+    critical_block(&plc->mutex) {
+        bool sweep = (now >= plc->next_expiry_sweep_ms);
+        bool requests_done = false; /* the first due request tag has been dealt with */
+        int next_index = 0;
+        int first_hole = -1;        /* index of the first NULLed entry */
 
-                /* First REQUEST-state tag.  If its time is in the future, nothing is due. */
-                if(candidate->op_time > now) { break; }
+        if(sweep) { plc->next_expiry_sweep_ms = now - (now % 1000) + 1000; }
 
-                /* Due REQUEST-state tag found.  Try to grab its mutex. */
+        for(int i = 0; i < vector_length(plc->active_tags); i++) {
+            modbus_tag_p candidate = vector_get(plc->active_tags, i);
+            tag_op_type_t op = TAG_OP_IDLE;
+
+            if(!candidate) { continue; }
+
+            op = tag_op_get(candidate);
+
+            /* waiting for a reply; its op_time is not a due time. */
+            if(op_is_response(op)) { continue; }
+
+            /* sorted, so nothing after this is due either. */
+            if(candidate->op_time > now) {
+                int64_t wait = candidate->op_time - now;
+                if(wait < min_wait_time) { min_wait_time = wait; }
+                break;
+            }
+
+            if(op == TAG_OP_IDLE_EXPIRY) {
                 if(rc_inc(candidate)) {
-                    if(mutex_try_lock(candidate->api_mutex) == PLCTAG_STATUS_OK) {
-                        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Sending request for tag %" PRId32 " (op=%s).",
-                               candidate->tag_id, op_to_str(candidate->op));
+                    if(mutex_try_lock(&candidate->api_mutex) == PLCTAG_STATUS_OK) {
+                        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Tag %" PRId32 " idled past its limit.", candidate->tag_id);
+                        slot_orphan_unsafe(plc, candidate);
+                        vector_set(plc->active_tags, i, NULL);
+                        candidate->in_active_vector = false;
+                        tag_op_set(candidate, TAG_OP_IDLE);
+                        candidate->op_changed_time = now;
+                        candidate->expire_next = expired_tag; /* keeps the reference */
+                        expired_tag = candidate;
+                        if(first_hole < 0) { first_hole = i; }
+                        mutex_unlock(&candidate->api_mutex);
+                    } else {
+                        candidate = rc_dec(candidate);
+                    }
+                }
+
+                continue;
+            }
+
+            /* only the sweep goes on after the first due request tag: it looks for expired tags. */
+            if(requests_done) { continue; }
+
+            /* a due request tag: send it if a slot is free.  Requests go out in order, so no tag behind it is sent. */
+            requests_done = true;
+
+            if(!atomic_get_bool(&plc->flags.request_ready) && atomic_get_int32(&plc->pending_request_count) < plc->max_requests_in_flight) {
+                if(rc_inc(candidate)) {
+                    if(mutex_try_lock(&candidate->api_mutex) == PLCTAG_STATUS_OK) {
+                        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Sending request for tag %" PRId32 " (op=%s).", candidate->tag_id,
+                               op_to_str(tag_op_get(candidate)));
 
                         rc = tickle_tag(plc, candidate, now, &min_wait_time);
                         if(rc == PLCTAG_STATUS_PENDING) {
@@ -1657,41 +1755,61 @@ static int tickle_all_tags(modbus_plc_p plc, int64_t *out_wait_time_ms) {
                                    plc_tag_decode_error(rc), candidate->tag_id);
                         }
 
-                        mutex_unlock(candidate->api_mutex);
+                        mutex_unlock(&candidate->api_mutex);
                     } else {
-                        pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, 0, "Tag %" PRId32 " api_mutex busy; skipping request send.",
-                               candidate->tag_id);
+                        pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, 0, "Tag %" PRId32 " api_mutex busy; skipping request send.", candidate->tag_id);
+                        has_due_request_pending = true;
                     }
-                    candidate = rc_dec(candidate);
-                }
 
-                /* Only process one REQUEST-state tag per tickle (single request_ready slot). */
+                    /* the tag may have moved or left the list; look at what is behind its place. */
+                    next_index = (vector_get(plc->active_tags, i) == candidate) ? i + 1 : i;
+                    candidate = rc_dec(candidate);
+                } else {
+                    has_due_request_pending = true;
+                }
+            } else {
+                has_due_request_pending = true; /* due, but no slot is free */
+            }
+
+            /* the next tag not waiting for a reply tells when to wake: now if it is due, else at its time. */
+            for(int j = next_index; !has_due_request_pending && j < vector_length(plc->active_tags); j++) {
+                modbus_tag_p next = vector_get(plc->active_tags, j);
+
+                if(!next || op_is_response(tag_op_get(next))) { continue; }
+
+                if(next->op_time > now) {
+                    if(next->op_time - now < min_wait_time) { min_wait_time = next->op_time - now; }
+                } else {
+                    has_due_request_pending = true;
+                }
                 break;
             }
+
+            if(!sweep) { break; }
         }
 
-        /*
-         * Compute min_wait_time: find the first REQUEST-state tag whose op_time is
-         * in the future.  RESPONSE-state tags at the front are skipped (their
-         * op_times are in the past and are not used for scheduling).
-         */
-        for(int i = 0; i < active_count; i++) {
-            modbus_tag_p candidate = vector_get(plc->active_tags, i);
-            if(!candidate) { continue; }
+        /* close up the NULLed entries in one pass, so the sorted searches never see one. */
+        if(first_hole >= 0) {
+            int len = vector_length(plc->active_tags);
+            int w = first_hole;
 
-            if(candidate->op == TAG_OP_READ_RESPONSE || candidate->op == TAG_OP_WRITE_RESPONSE) { continue; }
-
-            /* First REQUEST-state tag. */
-            if(candidate->op_time > now) {
-                int64_t wait = candidate->op_time - now;
-                if(wait < min_wait_time) { min_wait_time = wait; }
-            } else {
-                /* Tag is already due but could not be sent this cycle (at capacity or request_ready set). */
-                has_due_request_pending = true;
+            for(int r = first_hole + 1; r < len; r++) {
+                modbus_tag_p t = vector_get(plc->active_tags, r);
+                if(t) { vector_set(plc->active_tags, w++, t); }
             }
-            break; /* sorted, so only need the first REQUEST-state entry */
+
+            for(int k = len - 1; k >= w; k--) { vector_remove(plc->active_tags, k); }
         }
-    } /* end critical_block(plc->mutex) */
+    }
+
+    while(expired_tag) {
+        modbus_tag_p done = expired_tag;
+
+        expired_tag = done->expire_next;
+        done->expire_next = NULL;
+        plc_tag_generic_auto_destroy((plc_tag_p)done);
+        done = rc_dec(done);
+    }
 
     /*
      * Phase 2 -- outside plc->mutex.
@@ -1702,14 +1820,15 @@ static int tickle_all_tags(modbus_plc_p plc, int64_t *out_wait_time_ms) {
      */
     if(response_tag != NULL) {
 
-        if(mutex_try_lock(response_tag->api_mutex) == PLCTAG_STATUS_OK) {
+        if(mutex_try_lock(&response_tag->api_mutex) == PLCTAG_STATUS_OK) {
             /*
              * Re-verify: pending_transaction_id may have been cleared by mb_abort
              * while we were outside the mutex.
              */
             if(atomic_get_bool(&plc->flags.response_ready) && response_tag->pending_transaction_id != 0) {
-                uint16_t resp_tid =
-                    (plc->read_data_len >= 2) ? (uint16_t)((uint16_t)plc->read_data[1] + (uint16_t)(plc->read_data[0] << 8)) : 0;
+                uint16_t resp_tid = (uint16_t)((plc->read_data_len >= 2)
+                                                  ? ((uint16_t)plc->read_data[1] + (uint16_t)(plc->read_data[0] << 8))
+                                                  : 0);
 
                 /* Did the tag get aborted before we cause it here? */
                 if(resp_tid == response_tag->pending_transaction_id) {
@@ -1729,7 +1848,7 @@ static int tickle_all_tags(modbus_plc_p plc, int64_t *out_wait_time_ms) {
                            response_tag->tag_id, response_tag->pending_transaction_id, resp_tid);
                     atomic_set_bool(&plc->flags.response_ready, false);
                     plc->read_data_len = 0;
-                    decrement_request_count(plc);
+                    slot_release(plc, resp_tid);
                 }
             } else {
                 /* Tag aborted or response already consumed. Discard. */
@@ -1737,13 +1856,13 @@ static int tickle_all_tags(modbus_plc_p plc, int64_t *out_wait_time_ms) {
                        "Response no longer valid for tag %" PRId32 " (response_ready=%d, pending_tid=%u); discarding.",
                        response_tag->tag_id, atomic_get_bool(&plc->flags.response_ready), response_tag->pending_transaction_id);
                 if(atomic_get_bool(&plc->flags.response_ready)) {
+                    slot_release(plc, response_tid_phase1);
                     atomic_set_bool(&plc->flags.response_ready, false);
                     plc->read_data_len = 0;
-                    decrement_request_count(plc);
                 }
             }
 
-            mutex_unlock(response_tag->api_mutex);
+            mutex_unlock(&response_tag->api_mutex);
             response_tag = rc_dec(response_tag);
         } else {
             /* api_mutex busy -- hand off to Phase 3 deferred path. */
@@ -1763,11 +1882,12 @@ static int tickle_all_tags(modbus_plc_p plc, int64_t *out_wait_time_ms) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Deferred: blocking on api_mutex for tag %" PRId32 ".",
                deferred_response_tag->tag_id);
 
-        mutex_lock(deferred_response_tag->api_mutex);
+        mutex_lock(&deferred_response_tag->api_mutex);
 
         if(atomic_get_bool(&plc->flags.response_ready) && deferred_response_tag->pending_transaction_id != 0) {
-            uint16_t resp_tid =
-                (plc->read_data_len >= 2) ? (uint16_t)((uint16_t)plc->read_data[1] + (uint16_t)(plc->read_data[0] << 8)) : 0;
+            uint16_t resp_tid = (uint16_t)((plc->read_data_len >= 2)
+                                              ? ((uint16_t)plc->read_data[1] + (uint16_t)(plc->read_data[0] << 8))
+                                              : 0);
 
             if(resp_tid == deferred_response_tag->pending_transaction_id) {
                 pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Deferred: processing response TID %u for tag %" PRId32 ".",
@@ -1785,20 +1905,20 @@ static int tickle_all_tags(modbus_plc_p plc, int64_t *out_wait_time_ms) {
                        deferred_response_tag->tag_id, deferred_response_tag->pending_transaction_id, resp_tid);
                 atomic_set_bool(&plc->flags.response_ready, false);
                 plc->read_data_len = 0;
-                decrement_request_count(plc);
+                slot_release(plc, resp_tid);
             }
         } else {
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0,
                    "Deferred response no longer valid for tag %" PRId32 " (response_ready=%d, pending_tid=%u); discarding.",
                    deferred_response_tag->tag_id, atomic_get_bool(&plc->flags.response_ready), deferred_response_tag->pending_transaction_id);
             if(atomic_get_bool(&plc->flags.response_ready)) {
+                slot_release(plc, response_tid_phase1);
                 atomic_set_bool(&plc->flags.response_ready, false);
                 plc->read_data_len = 0;
-                decrement_request_count(plc);
             }
         }
 
-        mutex_unlock(deferred_response_tag->api_mutex);
+        mutex_unlock(&deferred_response_tag->api_mutex);
         deferred_response_tag = rc_dec(deferred_response_tag);
     }
 
@@ -1809,7 +1929,7 @@ static int tickle_all_tags(modbus_plc_p plc, int64_t *out_wait_time_ms) {
      * when there is actually a due REQUEST-state tag waiting (has_due_request_pending),
      * to avoid spinning when all active tags have future op_times.
      */
-    critical_block(plc->mutex) {
+    critical_block(&plc->mutex) {
         if(!atomic_get_bool(&plc->flags.response_ready) && atomic_get_int32(&plc->pending_request_count) < plc->max_requests_in_flight
            && has_due_request_pending) {
             min_wait_time = 0;
@@ -1848,11 +1968,11 @@ static int tag_op_read_request(modbus_plc_p plc, modbus_tag_p tag) {
     if(rc == PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Read request created with transaction_id=%d.", tag->seq_id);
 
-        /* Store the transaction ID in the tag for matching responses */
+        /* The request is encoded: now the tag gets its transaction ID and a slot. */
         tag->pending_transaction_id = tag->seq_id;
+        tag->request_sent_time = time_us();
 
-        /* Increment in-flight counter */
-        atomic_add_int32(&plc->pending_request_count, 1);
+        slot_acquire_unsafe(plc, tag, tag->seq_id);
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Incremented request count to %" PRId32 "/%d.",
                atomic_get_int32(&plc->pending_request_count), plc->max_requests_in_flight);
 
@@ -1867,21 +1987,25 @@ static int tag_op_read_request(modbus_plc_p plc, modbus_tag_p tag) {
             do { tag->auto_sync_next_read += tag->auto_sync_read_ms; } while(tag->auto_sync_next_read <= now_for_sched);
         }
 
+        /* plc_tag_read() sets read_in_flight; the create-time read has neither. */
+        bool auto_read = tag->auto_sync_read_ms > 0 && !tag->read_in_flight;
+        bool raise_started = auto_read && tag_op_get(tag) != TAG_OP_AUTO_READ_REQUEST;
+
         /* Flip to RESPONSE state in-place (no movement in active_tags required). */
-        tag->op = TAG_OP_READ_RESPONSE;
+        tag_op_set(tag, auto_read ? TAG_OP_AUTO_READ_RESPONSE : TAG_OP_READ_RESPONSE);
         tag->op_changed_time = time_ms();
         atomic_set_bool(&plc->flags.request_ready, true);
 
         /* For auto-sync reads, plc_tag_read() is never called so lib.c does not raise
          * READ_STARTED.  Raise it here when the request is built and sent. */
-        if(tag->auto_sync_read_ms > 0) { tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_STARTED, PLCTAG_STATUS_OK); }
+        if(raise_started) { tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_STARTED, PLCTAG_STATUS_OK); }
 
         rc = PLCTAG_STATUS_PENDING;
     } else {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Error %s creating read request!", plc_tag_decode_error(rc));
 
-        tag->op = TAG_OP_IDLE;
-        tag->op_changed_time = time_ms();
+        /* off active_tags, or no other tag on this PLC is sent; phase 1 holds plc->mutex. */
+        idle_tag_unsafe(plc, tag, time_ms());
         tag->read_complete = 1;
         tag->read_in_flight = 0;
         tag->status = (int8_t)rc;
@@ -1907,28 +2031,31 @@ static int tag_op_read_response(modbus_plc_p plc, modbus_tag_p tag) {
     /*
      * Called only after find_response_tag() confirmed a match and response_ready is set.
      * plc->mutex is NOT held here.  pending_request_count is atomic_int32_t so it is
-     * safe to decrement without the mutex even when mb_abort may concurrently do the same.
+     * safe to decrement without the mutex.
      * No need to re-check state regression: reset_plc() already resets all
      * RESPONSE-state tags back to REQUEST state when the connection drops.
      */
     rc = check_read_response(plc, tag);
+    conn_stats_response_time(&plc->stats, time_us() - tag->request_sent_time);
+
     switch(rc) {
-        case PLCTAG_ERR_PARTIAL:
+        case PLCTAG_STATUS_PENDING: /* send the next piece */
             /* Partial response: need to send another request for remaining data.
              * The tag stays in active_tags; op_time is already in the past so it
              * fires again on the next send-request pass. */
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Partial read response for tag %d, sending another request.",
                    tag->tag_id);
 
-            decrement_request_count(plc);
+            slot_release(plc, tag->pending_transaction_id);
 
             atomic_set_bool(&plc->flags.response_ready, false);
 
             tag->pending_transaction_id = 0;
-            tag->op = TAG_OP_READ_REQUEST;
+            tag_op_set(tag, (tag_op_get(tag) == TAG_OP_AUTO_READ_RESPONSE) ? TAG_OP_AUTO_READ_REQUEST : TAG_OP_READ_REQUEST);
             tag->op_changed_time = now;
             tag->request_start_time = now;
-            tag->op_time = now; /* ensure it fires immediately on next pass */
+            /* fire on the next pass; re-sort so the scans, which stop early, see it. */
+            critical_block(&plc->mutex) { move_tag_sorted(plc, tag, vector_find_index(plc->active_tags, tag), now); }
             tag->status = PLCTAG_STATUS_PENDING;
 
             rc = PLCTAG_STATUS_PENDING;
@@ -1945,13 +2072,14 @@ static int tag_op_read_response(modbus_plc_p plc, modbus_tag_p tag) {
             }
 
             tag->status = (int8_t)rc;
+            conn_stats_tag_ops(&plc->stats, 1, (rc != PLCTAG_STATUS_OK) ? 1 : 0);
 
-            decrement_request_count(plc);
+            slot_release(plc, tag->pending_transaction_id);
 
             atomic_set_bool(&plc->flags.response_ready, false);
 
             tag->pending_transaction_id = 0;
-            tag->op = TAG_OP_IDLE;
+            tag_op_set(tag, TAG_OP_IDLE);
             tag->op_changed_time = now;
             tag->read_in_flight = 0;
             tag->read_complete = 1;
@@ -2013,13 +2141,13 @@ static int tag_op_read_response(modbus_plc_p plc, modbus_tag_p tag) {
              * Auto-sync reads: advance next_read past now and move the tag to its
              * new scheduled slot (single rotate instead of remove + insert).
              * One-shot explicit reads: remove -- tag returns to idle. */
-            critical_block(plc->mutex) {
+            critical_block(&plc->mutex) {
                 if(tag->auto_sync_read_ms > 0) {
                     while(tag->auto_sync_next_read <= now) { tag->auto_sync_next_read += tag->auto_sync_read_ms; }
                     pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Rescheduling auto-sync tag %d for next read in %dms.",
                            tag->tag_id, (int)(tag->auto_sync_next_read - now));
                     /* armed, not in flight -- see TAG_OP_READ_SCHEDULED. */
-                    tag->op = TAG_OP_READ_SCHEDULED;
+                    tag_op_set(tag, TAG_OP_READ_SCHEDULED);
                     tag->op_changed_time = now;
                     tag->request_start_time = now;
                     int idx = vector_find_index(plc->active_tags, tag);
@@ -2027,7 +2155,7 @@ static int tag_op_read_response(modbus_plc_p plc, modbus_tag_p tag) {
                            "Rotating tag %d from index %d to new index based on auto_sync_next_read.", tag->tag_id, idx);
                     move_tag_sorted(plc, tag, idx, tag->auto_sync_next_read);
                 } else {
-                    remove_tag_from_active(plc, tag);
+                    idle_tag_unsafe(plc, tag, now);
                 }
             }
 
@@ -2071,34 +2199,40 @@ static int tag_op_write_request(modbus_plc_p plc, modbus_tag_p tag) {
     if(rc == PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Write request created with transaction_id=%d.", tag->seq_id);
 
-        /* Store the transaction ID in the tag for matching responses */
+        /* The request is encoded: now the tag gets its transaction ID and a slot. */
         tag->pending_transaction_id = tag->seq_id;
+        tag->request_sent_time = time_us();
 
-        /* Increment in-flight counter */
-        atomic_add_int32(&plc->pending_request_count, 1);
+        slot_acquire_unsafe(plc, tag, tag->seq_id);
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Incremented request count to %" PRId32 "/%d.",
                atomic_get_int32(&plc->pending_request_count), plc->max_requests_in_flight);
 
-        /* Clear dirty flag now that the request captures the current data.
+        /* Clear the dirty flag when the first request of the write captures the data.
          * Any data written by the user after this point will set tag_is_dirty
-         * again and trigger a follow-up write once this one completes. */
-        tag->tag_is_dirty = 0;
+         * again and trigger a follow-up write once this one completes.  Not on later
+         * requests of a split write: they carry only their own part of the buffer, so
+         * a set that landed after the first request went out would otherwise be lost. */
+        if(tag->request_num == 0) { tag->tag_is_dirty = 0; }
+
+        /* plc_tag_write() sets write_in_flight. */
+        bool auto_write = tag->auto_sync_write_ms > 0 && !tag->write_in_flight;
+        bool raise_started = auto_write && tag_op_get(tag) != TAG_OP_AUTO_WRITE_REQUEST;
 
         /* Flip to RESPONSE state in-place (no movement in active_tags required). */
-        tag->op = TAG_OP_WRITE_RESPONSE;
+        tag_op_set(tag, auto_write ? TAG_OP_AUTO_WRITE_RESPONSE : TAG_OP_WRITE_RESPONSE);
         tag->op_changed_time = time_ms();
         atomic_set_bool(&plc->flags.request_ready, true);
 
         /* For auto-sync writes, plc_tag_write() is never called so lib.c does not raise
          * WRITE_STARTED.  Raise it here when the request is built and sent. */
-        if(tag->auto_sync_write_ms > 0) { tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_WRITE_STARTED, PLCTAG_STATUS_OK); }
+        if(raise_started) { tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_WRITE_STARTED, PLCTAG_STATUS_OK); }
 
         rc = PLCTAG_STATUS_PENDING;
     } else {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Error %s creating write request!", plc_tag_decode_error(rc));
 
-        tag->op = TAG_OP_IDLE;
-        tag->op_changed_time = time_ms();
+        /* off active_tags, or no other tag on this PLC is sent; phase 1 holds plc->mutex. */
+        idle_tag_unsafe(plc, tag, time_ms());
         tag->write_complete = 1;
         tag->write_in_flight = 0;
         tag->status = (int8_t)rc;
@@ -2124,28 +2258,30 @@ static int tag_op_write_response(modbus_plc_p plc, modbus_tag_p tag) {
     /*
      * Called only after find_response_tag() confirmed a match and response_ready is set.
      * plc->mutex is NOT held here.  pending_request_count is atomic_int32_t so it is
-     * safe to decrement without the mutex even when mb_abort may concurrently do the same.
+     * safe to decrement without the mutex.
      * No need to re-check state regression: reset_plc() already resets all
      * RESPONSE-state tags back to REQUEST state when the connection drops.
      */
     rc = check_write_response(plc, tag);
+    conn_stats_response_time(&plc->stats, time_us() - tag->request_sent_time);
 
     switch(rc) {
-        case PLCTAG_ERR_PARTIAL:
+        case PLCTAG_STATUS_PENDING: /* send the next piece */
             /* Partial response: need to send another request for remaining data.
              * The tag stays in active_tags; op_time is already in the past so it
              * fires again on the next send-request pass. */
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Partial write response for tag %d, sending another request.",
                    tag->tag_id);
 
-            decrement_request_count(plc);
+            slot_release(plc, tag->pending_transaction_id);
 
             atomic_set_bool(&plc->flags.response_ready, false);
 
             tag->pending_transaction_id = 0;
-            tag->op = TAG_OP_WRITE_REQUEST;
+            tag_op_set(tag, (tag_op_get(tag) == TAG_OP_AUTO_WRITE_RESPONSE) ? TAG_OP_AUTO_WRITE_REQUEST : TAG_OP_WRITE_REQUEST);
             tag->op_changed_time = now;
-            tag->op_time = now; /* ensure it fires immediately on next pass */
+            /* fire on the next pass; re-sort so the scans, which stop early, see it. */
+            critical_block(&plc->mutex) { move_tag_sorted(plc, tag, vector_find_index(plc->active_tags, tag), now); }
 
             rc = PLCTAG_STATUS_PENDING;
             break;
@@ -2159,29 +2295,30 @@ static int tag_op_write_response(modbus_plc_p plc, modbus_tag_p tag) {
                        plc_tag_decode_error(rc), tag->tag_id);
             }
 
-            decrement_request_count(plc);
+            slot_release(plc, tag->pending_transaction_id);
 
             atomic_set_bool(&plc->flags.response_ready, false);
 
             tag->pending_transaction_id = 0;
-            tag->op = TAG_OP_IDLE;
+            tag_op_set(tag, TAG_OP_IDLE);
             tag->op_changed_time = now;
             tag->write_complete = 1;
             tag->write_in_flight = 0;
             tag->status = (int8_t)rc;
+            conn_stats_tag_ops(&plc->stats, 1, (rc != PLCTAG_STATUS_OK) ? 1 : 0);
 
             /* Reschedule or remove from active_tags.
              * If a dirty write arrived while this write was in-flight, move the tag
              * to its follow-up slot (single rotate instead of remove + insert).
              * Otherwise remove -- tag returns to idle. */
-            critical_block(plc->mutex) {
+            critical_block(&plc->mutex) {
                 if(tag->auto_sync_write_ms > 0 && tag->tag_is_dirty) {
-                    tag->op = TAG_OP_WRITE_REQUEST;
+                    tag_op_set(tag, TAG_OP_WRITE_REQUEST);
                     tag->op_changed_time = now;
                     int idx = vector_find_index(plc->active_tags, tag);
                     move_tag_sorted(plc, tag, idx, now + tag->auto_sync_write_ms);
                 } else {
-                    remove_tag_from_active(plc, tag);
+                    idle_tag_unsafe(plc, tag, now);
                 }
             }
 
@@ -2213,7 +2350,7 @@ static int tag_op_write_response(modbus_plc_p plc, modbus_tag_p tag) {
  */
 static int tickle_tag(modbus_plc_p plc, modbus_tag_p tag, int64_t now, int64_t *min_wait_time) {
     int rc = PLCTAG_STATUS_OK;
-    tag_op_type_t op = tag->op;
+    tag_op_type_t op = tag_op_get(tag);
 
     /* now and min_wait_time are kept for API compatibility but are not used in this
      * simplified dispatch -- scheduling is handled by tickle_all_tags directly. */
@@ -2231,6 +2368,7 @@ static int tickle_tag(modbus_plc_p plc, modbus_tag_p tag, int64_t now, int64_t *
      * the correct op and op_time).
      */
     switch(op) {
+        case TAG_OP_IDLE_EXPIRY: /* fall through: tickle_all_tags() handles the expiry. */
         case TAG_OP_IDLE:
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Tag is idle.");
             rc = PLCTAG_STATUS_OK;
@@ -2238,17 +2376,21 @@ static int tickle_tag(modbus_plc_p plc, modbus_tag_p tag, int64_t now, int64_t *
 
         /* A scheduled auto-sync read only reaches here once its op_time is due. */
         case TAG_OP_READ_SCHEDULED: /* fall through */
+        case TAG_OP_AUTO_READ_REQUEST: /* fall through */
         case TAG_OP_READ_REQUEST: rc = tag_op_read_request(plc, tag); break;
 
+        case TAG_OP_AUTO_READ_RESPONSE: /* fall through */
         case TAG_OP_READ_RESPONSE: rc = tag_op_read_response(plc, tag); break;
 
+        case TAG_OP_AUTO_WRITE_REQUEST: /* fall through */
         case TAG_OP_WRITE_REQUEST: rc = tag_op_write_request(plc, tag); break;
 
+        case TAG_OP_AUTO_WRITE_RESPONSE: /* fall through */
         case TAG_OP_WRITE_RESPONSE: rc = tag_op_write_response(plc, tag); break;
 
         default:
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Unknown tag operation %d!", op);
-            tag->op = TAG_OP_IDLE;
+            tag_op_set(tag, TAG_OP_IDLE);
             tag->op_changed_time = time_ms();
             tag->status = (int8_t)PLCTAG_ERR_NOT_IMPLEMENTED;
             plc_tag_generic_wake_tag((plc_tag_p)tag);
@@ -2256,9 +2398,9 @@ static int tickle_tag(modbus_plc_p plc, modbus_tag_p tag, int64_t now, int64_t *
             break;
     }
 
-    if(op != tag->op) {
+    if(op != tag_op_get(tag)) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Tag operation changed from %s to %s.", op_to_str(op),
-               op_to_str(tag->op));
+               op_to_str(tag_op_get(tag)));
         tag->op_changed_time = time_ms();
     }
 
@@ -2322,6 +2464,7 @@ int receive_response(modbus_plc_p plc) {
         if(rc >= 0) {
             /* got data! Or got nothing, but no error. */
             plc->read_data_len += rc;
+            conn_stats_bytes_received(&plc->stats, rc);
 
             pdebug_dump_bytes(DEBUG_MODULE_MODBUS, DEBUG_SPEW, 0, plc->read_data, plc->read_data_len);
         } else if(rc == PLCTAG_ERR_TIMEOUT) {
@@ -2427,6 +2570,7 @@ int send_request(modbus_plc_p plc) {
     if(rc >= 0) {
         plc->write_data_offset += rc;
         data_left = plc->write_data_len - plc->write_data_offset;
+        conn_stats_bytes_sent(&plc->stats, rc);
     } else if(rc == PLCTAG_ERR_TIMEOUT) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, 0, "Done.  Timeout writing to socket.");
     } else {
@@ -2720,7 +2864,7 @@ int check_read_response(modbus_plc_p plc, modbus_tag_p tag) {
         } else {
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id,
                    "Read is partially complete.  We need to do at least one more request.");
-            rc = PLCTAG_ERR_PARTIAL;
+            rc = PLCTAG_STATUS_PENDING;
             tag->request_num++;
             tag->status = (int8_t)PLCTAG_STATUS_PENDING;
         }
@@ -2855,8 +2999,19 @@ int create_write_request(modbus_plc_p plc, modbus_tag_p tag) {
     plc->write_data[plc->write_data_len] = (uint8_t)(unsigned int)(request_payload_size);
     plc->write_data_len++;
 
-    /* copy the tag data. */
-    mem_copy(&plc->write_data[plc->write_data_len], &tag->data[byte_offset], request_payload_size);
+    /*
+     * Copy the tag data into the fixed write buffer.  request_payload_size is derived from the
+     * tag's element count and size, so bound it against what is left in write_data[] rather than
+     * trusting the arithmetic above to have stayed under PLC_WRITE_DATA_LEN.
+     */
+    if(mem_copy_bounded(&plc->write_data[plc->write_data_len], PLC_WRITE_DATA_LEN - plc->write_data_len,
+                        &tag->data[byte_offset], request_payload_size)
+       < 0) {
+        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id,
+               "Write payload of %d bytes does not fit in the remaining %d bytes of the request buffer!", request_payload_size,
+               PLC_WRITE_DATA_LEN - plc->write_data_len);
+        return PLCTAG_ERR_TOO_LARGE;
+    }
     plc->write_data_len += request_payload_size;
 
     tag->seq_id = (uint16_t)(unsigned int)seq_id;
@@ -2927,7 +3082,8 @@ int check_write_response(modbus_plc_p plc, modbus_tag_p tag) {
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Got write response %ud, with error %s, of length %d.",
                    (int)(unsigned int)seq_id, plc_tag_decode_error(rc), plc->read_data_len);
         } else {
-            int registers_per_request = (MAX_MODBUS_RESPONSE_PAYLOAD * 8) / tag->elem_size;
+            /* must match the chunking in create_write_request(). */
+            int registers_per_request = (MAX_MODBUS_REQUEST_PAYLOAD * 8) / tag->elem_size;
             int next_register_offset = ((tag->request_num + 1) * registers_per_request);
             int next_byte_offset = (next_register_offset * tag->elem_size) / 8;
 
@@ -2965,14 +3121,14 @@ int check_write_response(modbus_plc_p plc, modbus_tag_p tag) {
         } else {
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id,
                    "Write partially complete.  We need to do at least one more write request.");
-            rc = PLCTAG_ERR_PARTIAL;
+            rc = PLCTAG_STATUS_PENDING;
             tag->request_num++;
             tag->status = (int8_t)PLCTAG_STATUS_PENDING;
         }
     } else {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Not our response.");
 
-        rc = PLCTAG_STATUS_PENDING;
+        rc = PLCTAG_ERR_NO_MATCH;
     }
 
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Done.");
@@ -3008,7 +3164,7 @@ int translate_modbus_error(uint8_t err_code) {
 
         case 0x05:
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "The server will take a long time processing this request!");
-            rc = PLCTAG_ERR_PARTIAL;
+            rc = PLCTAG_STATUS_PENDING;
             break;
 
         case 0x06:
@@ -3083,7 +3239,7 @@ int parse_register_name(attr attribs, modbus_reg_type_t *reg_type, int *reg_base
 }
 
 static void debug_vector(modbus_plc_p plc) {
-    critical_block(plc->mutex) {
+    critical_block(&plc->mutex) {
         int count = vector_length(plc->active_tags);
 
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Dumping active tag vector:");
@@ -3097,7 +3253,7 @@ static void debug_vector(modbus_plc_p plc) {
             modbus_tag_p tag = vector_get(plc->active_tags, i);
             if(tag) {
                 pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "  [%d] Tag ID %" PRId32 " op=%s op_time=%" PRId64 " %p.", i,
-                       tag->tag_id, op_to_str(tag->op), tag->op_time, tag);
+                       tag->tag_id, op_to_str(tag_op_get(tag)), tag->op_time, (void *)tag);
             } else {
                 pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "  [%d] NULL tag pointer!", i);
             }
@@ -3218,6 +3374,9 @@ static void move_tag_sorted(modbus_plc_p plc, modbus_tag_p tag, int current_inde
  * Must be called while holding plc->mutex.
  */
 static void remove_tag_from_active(modbus_plc_p plc, modbus_tag_p tag) {
+    /* a tag leaving the list must not stay reachable from a slot. */
+    slot_orphan_unsafe(plc, tag);
+
     if(!tag->in_active_vector) { return; }
 
     int idx = vector_find_index(plc->active_tags, tag);
@@ -3234,52 +3393,113 @@ static void remove_tag_from_active(modbus_plc_p plc, modbus_tag_p tag) {
 
 
 /*
- * find_response_tag
+ * idle_tag_unsafe
  *
- * Scan RESPONSE-state tags at the front of active_tags for one whose
- * pending_transaction_id matches transaction_id.
- * Stops scanning at the first REQUEST-state tag (invariant: RESPONSE tags are always at the front).
- * Returns the matched tag or NULL.
- * Must be called while holding plc->mutex.
+ * A tag with nothing left to do: off active_tags as IDLE, or with destroy_tag_after_idle_sec
+ * set, on it as IDLE_EXPIRY keyed on when it expires.  Hold plc->mutex and the tag's api_mutex.
  */
-static modbus_tag_p find_response_tag(modbus_plc_p plc, uint16_t transaction_id) {
-    int count = vector_length(plc->active_tags);
+static void idle_tag_unsafe(modbus_plc_p plc, modbus_tag_p tag, int64_t now) {
+    int32_t idle_sec = atomic_get_int32(&tag->destroy_idle_sec);
+    int64_t expiry = now + (int64_t)idle_sec * 1000;
 
-    for(int i = 0; i < count; i++) {
-        modbus_tag_p tag = vector_get(plc->active_tags, i);
-        if(!tag) { continue; }
+    tag->op_changed_time = now;
 
-        if(tag->op != TAG_OP_READ_RESPONSE && tag->op != TAG_OP_WRITE_RESPONSE) {
-            /* Past the RESPONSE-state prefix; no match possible. */
-            break;
-        }
-
-        if(tag->pending_transaction_id == transaction_id) { return tag; }
+    if(idle_sec <= 0) {
+        remove_tag_from_active(plc, tag);
+        tag_op_set(tag, TAG_OP_IDLE);
+        return;
     }
 
-    return NULL;
+    tag_op_set(tag, TAG_OP_IDLE_EXPIRY);
+
+    if(tag->in_active_vector) {
+        move_tag_sorted(plc, tag, vector_find_index(plc->active_tags, tag), expiry);
+    } else {
+        insert_tag_sorted(plc, tag, expiry);
+    }
+}
+
+
+/*
+ * Slot table.  All of these need plc->mutex, except slot_release(), which takes it.
+ * There are at most MAX_MODBUS_REQUESTS slots, so every lookup is a short loop.
+ */
+static int slot_find_unsafe(modbus_plc_p plc, uint16_t tid) {
+    if(tid == 0) { return -1; }
+
+    for(int i = 0; i < MAX_MODBUS_REQUESTS; i++) {
+        if(plc->slots[i].tid == tid) { return i; }
+    }
+
+    return -1;
+}
+
+
+/* the tag's request was encoded with this transaction ID; the caller checked that a slot is free. */
+static void slot_acquire_unsafe(modbus_plc_p plc, modbus_tag_p tag, uint16_t tid) {
+    for(int i = 0; i < MAX_MODBUS_REQUESTS; i++) {
+        if(plc->slots[i].tid == 0) {
+            plc->slots[i].tid = tid;
+            plc->slots[i].tag = tag;
+            atomic_add_int32(&plc->pending_request_count, 1);
+            return;
+        }
+    }
+
+    pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "No free request slot for TID %u!", tid);
+}
+
+
+/* the reply arrived, or was discarded: free the slot.  Unknown IDs free nothing. */
+static void slot_release_unsafe(modbus_plc_p plc, uint16_t tid) {
+    int i = slot_find_unsafe(plc, tid);
+
+    if(i < 0) { return; }
+
+    plc->slots[i].tid = 0;
+    plc->slots[i].tag = NULL;
+    decrement_request_count(plc);
+}
+
+
+static void slot_release(modbus_plc_p plc, uint16_t tid) {
+    critical_block(&plc->mutex) { slot_release_unsafe(plc, tid); }
+}
+
+
+/* the tag is gone or aborted but its reply is still owed: keep the slot busy, drop the tag. */
+static void slot_orphan_unsafe(modbus_plc_p plc, modbus_tag_p tag) {
+    for(int i = 0; i < MAX_MODBUS_REQUESTS; i++) {
+        if(plc->slots[i].tid != 0 && plc->slots[i].tag == tag) { plc->slots[i].tag = NULL; }
+    }
 }
 
 
 static int add_tag(modbus_plc_p plc, modbus_tag_p tag) {
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Starting to add tag %" PRIu32 ".", (uint32_t)tag->tag_id);
 
-    critical_block(plc->mutex) {
+    critical_block(&plc->mutex) {
         /* Count all tags (active + idle) for terminate detection. */
         atomic_add_int32(&plc->tag_count, 1);
+        conn_stats_tag_added(&plc->stats);
 
         /* Tags with auto-sync read configured fire their first read immediately. */
         if(tag->auto_sync_read_ms > 0) {
             int64_t now = time_ms();
-            tag->auto_sync_next_read = now;
-            tag->op = TAG_OP_READ_REQUEST;
+            /* The first read goes out now.  The send then adds one period, so this puts the second read at now + a random
+             * part of the period: tags created together must not stay in step, or each period starts with a burst and, when
+             * the PLC cannot keep up, the same tags at the end of it always lose.  The generic code does the same. */
+            tag->auto_sync_next_read = now - (int64_t)random_u64((uint64_t)tag->auto_sync_read_ms);
+            tag_op_set(tag, TAG_OP_READ_REQUEST);
             tag->op_changed_time = now;
             tag->request_start_time = now;
             insert_tag_sorted(plc, tag, now);
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id,
                    "Auto-sync tag %" PRId32 " inserted into active_tags with op_time=now.", tag->tag_id);
+        } else {
+            /* idle; on active_tags only to expire, when destroy_tag_after_idle_sec is set. */
+            idle_tag_unsafe(plc, tag, time_ms());
         }
-        /* else: idle tag; enters active_tags only when read/write is requested. */
     }
 
     if(get_debug_level() >= DEBUG_SPEW) {
@@ -3301,12 +3521,13 @@ static int remove_tag(modbus_plc_p plc, modbus_tag_p tag) {
 
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Starting to remove tag %" PRIu32 ".", (uint32_t)tag->tag_id);
 
-    critical_block(plc->mutex) {
+    critical_block(&plc->mutex) {
         /* Remove from active_tags if present (uses in_active_vector flag for fast skip). */
         remove_tag_from_active(plc, tag);
 
         /* Decrement total tag count. */
         atomic_add_int32(&plc->tag_count, -1);
+        conn_stats_tag_removed(&plc->stats);
         remaining = atomic_get_int32(&plc->tag_count);
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Tag removed, count now %" PRId32 ".", remaining);
     }
@@ -3332,12 +3553,12 @@ static int remove_tag(modbus_plc_p plc, modbus_tag_p tag) {
 int mb_abort(plc_tag_p p_tag) {
     modbus_tag_p tag = (modbus_tag_p)p_tag;
 
-    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Starting.");
-
     if(!tag) {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Null tag pointer!");
+        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Null tag pointer!");
         return PLCTAG_ERR_NULL_PTR;
     }
+
+    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Starting.");
 
     if(!tag->plc || atomic_get_bool(&tag->plc->flags.terminate)) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "PLC is terminating or null, skipping abort operations.");
@@ -3348,20 +3569,25 @@ int mb_abort(plc_tag_p p_tag) {
     /*
      * Remove from active_tags FIRST (requires plc->mutex) before clearing
      * tag state fields, so the handler cannot observe an incoherent state.
-     * We hold tag->api_mutex here; the handler uses mutex_try_lock on api_mutex,
-     * so lock ordering (plc->mutex -> api_mutex) is not violated.
+     * We hold tag->api_mutex here and take plc->mutex inside it, the required
+     * order (api_mutex -> plc->mutex).  The handler, holding plc->mutex, only
+     * try-locks api_mutex.
      */
-    critical_block(tag->plc->mutex) {
+    critical_block(&tag->plc->mutex) {
         remove_tag_from_active(tag->plc, tag);
 
-        /* Clear any in-flight request counter slot this tag occupied. */
-        if(tag->pending_transaction_id != 0) {
-            tag->pending_transaction_id = 0;
-            decrement_request_count(tag->plc);
-        }
+        /* orphan any reply; its slot frees when the reply arrives or the connection resets. */
+        tag->pending_transaction_id = 0;
     }
 
     /* Now safe to reset tag state fields with no other thread observing the tag. */
+    if(tag_op_get(tag) == TAG_OP_AUTO_READ_REQUEST || tag_op_get(tag) == TAG_OP_AUTO_READ_RESPONSE) {
+        tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_COMPLETED, (int8_t)PLCTAG_ERR_ABORT);
+    }
+    if(tag_op_get(tag) == TAG_OP_AUTO_WRITE_REQUEST || tag_op_get(tag) == TAG_OP_AUTO_WRITE_RESPONSE) {
+        tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_WRITE_COMPLETED, (int8_t)PLCTAG_ERR_ABORT);
+    }
+
     tag->seq_id = 0;
     tag->request_num = 0;
     tag->read_in_flight = 0;
@@ -3369,11 +3595,15 @@ int mb_abort(plc_tag_p p_tag) {
     tag->write_in_flight = 0;
     tag->write_complete = 0;
     tag->status = (int8_t)PLCTAG_STATUS_OK;
-    tag->op = TAG_OP_IDLE;
+    tag_op_set(tag, TAG_OP_IDLE);
     tag->op_changed_time = time_ms();
 
-    tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_ABORTED, (int8_t)PLCTAG_ERR_ABORT);
-    plc_tag_generic_handle_event_callbacks((plc_tag_p)tag);
+    /* with destroy_tag_after_idle_sec set, an idle tag waits on active_tags to expire. */
+    if(atomic_get_int32(&tag->destroy_idle_sec) > 0) {
+        critical_block(&tag->plc->mutex) { idle_tag_unsafe(tag->plc, tag, time_ms()); }
+    }
+
+    /* the generic caller raises ABORTED; raising it here too delivered it twice. */
     plc_tag_generic_wake_tag((plc_tag_p)tag);
 
     wake_plc_thread(tag->plc);
@@ -3386,13 +3616,14 @@ int mb_abort(plc_tag_p p_tag) {
 
 int mb_read_start(plc_tag_p p_tag) {
     modbus_tag_p tag = (modbus_tag_p)p_tag;
-
-    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Starting.");
+    tag_op_type_t op = TAG_OP_IDLE;
 
     if(!tag) {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Null tag pointer!");
+        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Null tag pointer!");
         return PLCTAG_ERR_NULL_PTR;
     }
+
+    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Starting.");
 
     /*
      * This is safe to do because we hold the tag
@@ -3414,13 +3645,15 @@ int mb_read_start(plc_tag_p p_tag) {
      * but not yet sent).
      * Return BUSY for any genuinely in-flight state.
      */
-    if(tag->op == TAG_OP_READ_RESPONSE || tag->op == TAG_OP_WRITE_REQUEST || tag->op == TAG_OP_WRITE_RESPONSE) {
+    op = tag_op_get(tag);
+    if(op == TAG_OP_READ_RESPONSE || op == TAG_OP_AUTO_READ_REQUEST || op == TAG_OP_AUTO_READ_RESPONSE || op == TAG_OP_WRITE_REQUEST
+       || op == TAG_OP_WRITE_RESPONSE || op == TAG_OP_AUTO_WRITE_REQUEST || op == TAG_OP_AUTO_WRITE_RESPONSE) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Operation in progress!");
         return PLCTAG_ERR_BUSY;
     }
 
     {
-        int64_t now = time_ms();
+        int64_t now = 0;
 
         /*
          * tag->op (and friends) must change under tag->plc->mutex, not before it: the PLC
@@ -3432,8 +3665,12 @@ int mb_read_start(plc_tag_p p_tag) {
          * If the tag is already in active_tags (e.g., auto-sync waiting for a
          * future op_time), move it to now (single rotate); otherwise insert fresh.
          */
-        critical_block(tag->plc->mutex) {
-            tag->op = TAG_OP_READ_REQUEST;
+        critical_block(&tag->plc->mutex) {
+            /* the time is read under the lock, so this tag sorts after every tag already sent;
+             * find_response_tag() stops at the first tag that is not waiting for a reply. */
+            now = time_ms();
+
+            tag_op_set(tag, TAG_OP_READ_REQUEST);
             tag->op_changed_time = now;
             tag->request_start_time = now;
             tag->read_complete = 0; /* clear stale completion flag from previous cycle */
@@ -3458,13 +3695,14 @@ int mb_read_start(plc_tag_p p_tag) {
 
 static int mb_tag_status(plc_tag_p p_tag) {
     modbus_tag_p tag = (modbus_tag_p)p_tag;
-
-    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Starting.");
+    tag_op_type_t op = TAG_OP_IDLE;
 
     if(!tag) {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Null tag pointer!");
+        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Null tag pointer!");
         return PLCTAG_ERR_NULL_PTR;
     }
+
+    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Starting.");
 
     if(tag->status != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Status not OK, returning %s.", plc_tag_decode_error(tag->status));
@@ -3478,7 +3716,8 @@ static int mb_tag_status(plc_tag_p p_tag) {
      * re-arm lands op_time only a hair into the future, so a time-based test would
      * collapse to PENDING under exactly the load that makes this matter.
      */
-    if(tag->op != TAG_OP_IDLE && tag->op != TAG_OP_READ_SCHEDULED) {
+    op = tag_op_get(tag);
+    if(op != TAG_OP_IDLE && op != TAG_OP_READ_SCHEDULED && op != TAG_OP_IDLE_EXPIRY) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Operation in progress, returning PLCTAG_STATUS_PENDING.");
         return PLCTAG_STATUS_PENDING;
     }
@@ -3499,13 +3738,14 @@ int mb_tickler(plc_tag_p p_tag) {
 
 static int mb_write_start(plc_tag_p p_tag) {
     modbus_tag_p tag = (modbus_tag_p)p_tag;
-
-    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Starting.");
+    tag_op_type_t op = TAG_OP_IDLE;
 
     if(!tag) {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Null tag pointer!");
+        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Null tag pointer!");
         return PLCTAG_ERR_NULL_PTR;
     }
+
+    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Starting.");
 
     /*
      * This is safe to do because we hold the tag API mutex here.
@@ -3513,17 +3753,21 @@ static int mb_write_start(plc_tag_p p_tag) {
      * skips the tag if it cannot acquire it, so there is no deadlock
      * when we acquire plc->mutex below while already holding api_mutex.
      */
-    if(tag->op != TAG_OP_IDLE) {
+    op = tag_op_get(tag);
+    if(op != TAG_OP_IDLE && op != TAG_OP_IDLE_EXPIRY) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Operation in progress!");
         return PLCTAG_ERR_BUSY;
     }
 
     {
-        int64_t now = time_ms();
+        int64_t now = 0;
 
         /* tag->op must change under tag->plc->mutex -- see the comment in mb_read_start(). */
-        critical_block(tag->plc->mutex) {
-            tag->op = TAG_OP_WRITE_REQUEST;
+        critical_block(&tag->plc->mutex) {
+            /* read under the lock, as in mb_read_start(). */
+            now = time_ms();
+
+            tag_op_set(tag, TAG_OP_WRITE_REQUEST);
             tag->op_changed_time = now;
 
             /*
@@ -3572,12 +3816,12 @@ static int mb_activate(plc_tag_p p_tag) {
 int mb_wake_plc(plc_tag_p p_tag) {
     modbus_tag_p tag = (modbus_tag_p)p_tag;
 
-    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Starting.");
-
     if(!tag) {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Null tag pointer!");
+        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Null tag pointer!");
         return PLCTAG_ERR_NULL_PTR;
     }
+
+    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Starting.");
 
     /* wake the PLC thread. */
     wake_plc_thread(tag->plc);
@@ -3585,6 +3829,30 @@ int mb_wake_plc(plc_tag_p p_tag) {
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Done.");
 
     return PLCTAG_STATUS_PENDING;
+}
+
+
+/*
+ * mb_idle_changed
+ *
+ * destroy_tag_after_idle_sec changed.  An idle tag is re-armed to expire that long from now, or
+ * taken off active_tags when it was cleared.  A busy tag is armed when its operation ends.
+ * Called holding the tag's api_mutex.
+ */
+static int mb_idle_changed(plc_tag_p p_tag) {
+    modbus_tag_p tag = (modbus_tag_p)p_tag;
+    tag_op_type_t op = TAG_OP_IDLE;
+
+    if(!tag || !tag->plc || atomic_get_bool(&tag->plc->flags.terminate)) { return PLCTAG_STATUS_OK; }
+
+    op = tag_op_get(tag);
+    if(op != TAG_OP_IDLE && op != TAG_OP_IDLE_EXPIRY) { return PLCTAG_STATUS_OK; }
+
+    critical_block(&tag->plc->mutex) { idle_tag_unsafe(tag->plc, tag, time_ms()); }
+
+    wake_plc_thread(tag->plc);
+
+    return PLCTAG_STATUS_OK;
 }
 
 
@@ -3621,41 +3889,53 @@ static int mb_tag_data_written(plc_tag_p p_tag) {
     int64_t now = time_ms();
     int64_t write_time = now + (int64_t)tag->auto_sync_write_ms;
 
-    critical_block(tag->plc->mutex) {
-        switch(tag->op) {
+    critical_block(&tag->plc->mutex) {
+        switch(tag_op_get(tag)) {
             case TAG_OP_IDLE:
                 /* Insert as a new WRITE_REQUEST. */
-                tag->op = TAG_OP_WRITE_REQUEST;
+                tag_op_set(tag, TAG_OP_WRITE_REQUEST);
                 tag->op_changed_time = now;
                 insert_tag_sorted(tag->plc, tag, write_time);
                 wake_plc_thread(tag->plc);
                 break;
 
+            case TAG_OP_AUTO_READ_REQUEST:
+                /* the dropped read raised READ_STARTED, so it gets its READ_COMPLETED. */
+                tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_COMPLETED, (int8_t)PLCTAG_ERR_ABORT);
+                /* fall through */
             case TAG_OP_READ_SCHEDULED: /* fall through */
             case TAG_OP_READ_REQUEST: {
                 /* Auto-sync read queued but not yet sent; replace with write. */
                 int idx = vector_find_index(tag->plc->active_tags, tag);
-                tag->op = TAG_OP_WRITE_REQUEST;
+                tag_op_set(tag, TAG_OP_WRITE_REQUEST);
                 tag->op_changed_time = now;
                 move_tag_sorted(tag->plc, tag, idx, write_time);
                 wake_plc_thread(tag->plc);
                 break;
             }
 
+            case TAG_OP_AUTO_READ_RESPONSE: /* fall through */
             case TAG_OP_READ_RESPONSE: {
                 /* Read is in-flight.  Orphan the response by clearing the
                  * transaction ID -- when tickle_all_tags processes the reply
-                 * the re-verify check will fail and the response is discarded. */
-                decrement_request_count(tag->plc);
+                 * the re-verify check will fail and the response is discarded,
+                 * which frees its slot. */
                 tag->pending_transaction_id = 0;
+                slot_orphan_unsafe(tag->plc, tag);
                 int idx = vector_find_index(tag->plc->active_tags, tag);
-                tag->op = TAG_OP_WRITE_REQUEST;
+
+                /* the dropped read raised READ_STARTED, so it gets its READ_COMPLETED. */
+                if(tag_op_get(tag) == TAG_OP_AUTO_READ_RESPONSE) {
+                    tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_COMPLETED, (int8_t)PLCTAG_ERR_ABORT);
+                }
+                tag_op_set(tag, TAG_OP_WRITE_REQUEST);
                 tag->op_changed_time = now;
                 move_tag_sorted(tag->plc, tag, idx, write_time);
                 wake_plc_thread(tag->plc);
                 break;
             }
 
+            case TAG_OP_AUTO_WRITE_REQUEST: /* fall through */
             case TAG_OP_WRITE_REQUEST:
                 /*
                  * Write already queued; the latest data will be captured
@@ -3663,6 +3943,7 @@ static int mb_tag_data_written(plc_tag_p p_tag) {
                  */
                 break;
 
+            case TAG_OP_AUTO_WRITE_RESPONSE: /* fall through */
             case TAG_OP_WRITE_RESPONSE:
                 /*
                  * Write in-flight; tag_is_dirty is set so tag_op_write_response
@@ -3682,103 +3963,301 @@ static int mb_tag_data_written(plc_tag_p p_tag) {
 
 /****** Data Accessor Functions ******/
 
-int mb_get_int_attrib(plc_tag_p raw_tag, const char *attrib_name, int default_value) {
-    int res = default_value;
+/* Attribute accessors for the table below.  An accessor returns a status and never touches
+ * tag->status -- the core records it. */
+
+static int32_t mb_get_elem_size(plc_tag_p raw_tag, int32_t *result) {
     modbus_tag_p tag = (modbus_tag_p)raw_tag;
 
-    pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Starting.");
+    /* the element size is held in bits, but the attribute reports bytes. */
+    *result = (int32_t)((tag->elem_size + 7) / 8);
 
-    tag->status = PLCTAG_STATUS_OK;
-
-    /* match the attribute. */
-    if(str_cmp_i(attrib_name, "elem_size") == 0) {
-        res = (tag->elem_size + 7) / 8; /* return size in bytes! */
-    } else if(str_cmp_i(attrib_name, "elem_count") == 0) {
-        res = tag->elem_count;
-    } else if(str_cmp_i(attrib_name, "connection_status") == 0) {
-        /* read connection status from PLC */
-        if(tag->plc) {
-            res = atomic_get_int32(&tag->plc->connection_status);
-        } else {
-            res = PLCTAG_CONN_STATUS_DOWN; /* no PLC = not connected */
-        }
-    } else if(str_cmp_i(attrib_name, "connection_inactivity_timeout_ms") == 0) {
-        /* read connection inactivity timeout from PLC */
-        if(tag->plc) {
-            res = atomic_get_int32(&tag->plc->connection_inactivity_timeout_ms);
-        } else {
-            res = MODBUS_INACTIVITY_TIMEOUT; /* no PLC = use default */
-        }
-    } else {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Attribute \"%s\" is not supported.", attrib_name);
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-    }
-
-    return res;
+    return PLCTAG_STATUS_OK;
 }
 
 
-int mb_set_int_attrib(plc_tag_p raw_tag, const char *attrib_name, int new_value) {
+static int32_t mb_get_elem_count(plc_tag_p raw_tag, int32_t *result) {
     modbus_tag_p tag = (modbus_tag_p)raw_tag;
-    int rc = PLCTAG_STATUS_OK;
 
-    pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Starting.");
+    *result = (int32_t)tag->elem_count;
 
-    tag->status = PLCTAG_STATUS_OK;
+    return PLCTAG_STATUS_OK;
+}
 
-    if(str_cmp_i(attrib_name, "connection_inactivity_timeout_ms") == 0) {
-        /* Clamp to valid range: 100ms minimum, MODBUS_INACTIVITY_TIMEOUT (30000ms) maximum */
-        int clamped_value = new_value;
-        int out_of_bounds = 0;
 
-        if(clamped_value < 100) {
-            clamped_value = 100;
-            out_of_bounds = 1;
-            pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id,
-                   "connection_inactivity_timeout_ms value %d clamped to minimum 100ms.", new_value);
-        } else if(clamped_value > MODBUS_INACTIVITY_TIMEOUT) {
-            clamped_value = MODBUS_INACTIVITY_TIMEOUT;
-            out_of_bounds = 1;
-            pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id,
-                   "connection_inactivity_timeout_ms value %d clamped to maximum %d ms.", new_value, MODBUS_INACTIVITY_TIMEOUT);
-        }
+static int32_t mb_get_connection_status(plc_tag_p raw_tag, int32_t *result) {
+    modbus_tag_p tag = (modbus_tag_p)raw_tag;
 
-        if(tag->plc) {
-            atomic_set_int32(&tag->plc->connection_inactivity_timeout_ms, clamped_value);
-            if(out_of_bounds) {
-                tag->status = PLCTAG_ERR_OUT_OF_BOUNDS;
-                rc = PLCTAG_ERR_OUT_OF_BOUNDS;
-            } else {
-                tag->status = PLCTAG_STATUS_OK;
-                rc = PLCTAG_STATUS_OK;
-            }
-        } else {
-            pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Cannot set connection_inactivity_timeout_ms: no PLC exists.");
-            tag->status = PLCTAG_ERR_NOT_FOUND;
-            rc = PLCTAG_ERR_NOT_FOUND;
-        }
-    } else {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Attribute \"%s\" is unsupported!", attrib_name);
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-        rc = PLCTAG_ERR_UNSUPPORTED;
-    }
+    /* no PLC means the tag is not connected, which is a state and not an error. */
+    *result = (tag->plc ? atomic_get_int32(&tag->plc->connection_status) : (int32_t)PLCTAG_CONN_STATUS_DOWN);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+static int32_t mb_get_connection_inactivity_timeout_ms(plc_tag_p raw_tag, int32_t *result) {
+    modbus_tag_p tag = (modbus_tag_p)raw_tag;
+
+    /* no PLC means the PLC that will be created uses the default. */
+    *result = (tag->plc ? atomic_get_int32(&tag->plc->connection_inactivity_timeout_ms) : (int32_t)MODBUS_INACTIVITY_TIMEOUT);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+static int32_t mb_get_connection_retry_max_delay_ms(plc_tag_p raw_tag, int32_t *result) {
+    modbus_tag_p tag = (modbus_tag_p)raw_tag;
+
+    /* no PLC means the PLC that will be created uses the default. */
+    *result = (tag->plc ? atomic_get_int32(&tag->plc->connection_retry_max_delay_ms) : (int32_t)RETRY_WAIT_MAX_MS);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/*
+ * Set a connection value, clamped to its range.  Any tag on the connection, data or @connection, can do this at any
+ * time, at create or later; the newest value wins.  Returns PLCTAG_ERR_OUT_OF_BOUNDS, with a warning, when clamped.
+ */
+static int32_t mb_clamp(int32_t tag_id, const char *name, int32_t value, int32_t min_value, int32_t max_value, int32_t *result) {
+    *result = value;
+
+    if(value >= min_value && value <= max_value) { return PLCTAG_STATUS_OK; }
+
+    *result = (value < min_value) ? min_value : max_value;
+
+    pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag_id, "%s %" PRId32 " must be between %" PRId32 " and %" PRId32 ", clamped to %" PRId32 ".",
+           name, value, min_value, max_value, *result);
+
+    return PLCTAG_ERR_OUT_OF_BOUNDS;
+}
+
+
+static int32_t mb_plc_set_inactivity_timeout_ms(modbus_plc_p plc, int32_t tag_id, int32_t value) {
+    int32_t clamped = 0;
+    int32_t rc = mb_clamp(tag_id, "connection_inactivity_timeout_ms", value, 100, MODBUS_INACTIVITY_TIMEOUT, &clamped);
+
+    if(!plc) { return PLCTAG_ERR_NOT_FOUND; }
+
+    /* the handler sees the change against cached_inactivity_timeout_ms and moves the deadline. */
+    atomic_set_int32(&plc->connection_inactivity_timeout_ms, clamped);
 
     return rc;
 }
 
 
+static int32_t mb_plc_set_retry_max_delay_ms(modbus_plc_p plc, int32_t tag_id, int32_t value) {
+    int32_t clamped = 0;
+    int32_t rc = mb_clamp(tag_id, "connection_retry_max_delay_ms", value, CONN_RETRY_MAX_DELAY_MIN_MS,
+                          CONN_RETRY_MAX_DELAY_LIMIT_MS, &clamped);
+
+    if(!plc) { return PLCTAG_ERR_NOT_FOUND; }
+
+    /* the handler reads the cap on every retry, so a wait already scheduled keeps its length. */
+    atomic_set_int32(&plc->connection_retry_max_delay_ms, clamped);
+
+    return rc;
+}
+
+
+static int32_t mb_plc_set_max_requests_in_flight(modbus_plc_p plc, int32_t tag_id, int32_t value) {
+    int32_t clamped = 0;
+    int32_t rc = mb_clamp(tag_id, "max_requests_in_flight", value, 1, MAX_MODBUS_REQUESTS, &clamped);
+
+    if(!plc) { return PLCTAG_ERR_NOT_FOUND; }
+
+    /* staged: the handler applies it between passes.  Wake it so a higher limit is used now. */
+    atomic_set_int32(&plc->max_requests_in_flight_setting, clamped);
+    wake_plc_thread(plc);
+
+    return rc;
+}
+
+
+static int32_t mb_set_connection_inactivity_timeout_ms(plc_tag_p raw_tag, int32_t value) {
+    modbus_tag_p tag = (modbus_tag_p)raw_tag;
+
+    return mb_plc_set_inactivity_timeout_ms(tag->plc, tag->tag_id, value);
+}
+
+
+static int32_t mb_set_connection_retry_max_delay_ms(plc_tag_p raw_tag, int32_t value) {
+    modbus_tag_p tag = (modbus_tag_p)raw_tag;
+
+    return mb_plc_set_retry_max_delay_ms(tag->plc, tag->tag_id, value);
+}
+
+
+static int32_t mb_set_max_requests_in_flight(plc_tag_p raw_tag, int32_t value) {
+    modbus_tag_p tag = (modbus_tag_p)raw_tag;
+
+    return mb_plc_set_max_requests_in_flight(tag->plc, tag->tag_id, value);
+}
+
+
+/* Read-only after creation.  These live on the shared PLC, so they report
+ * PLCTAG_ERR_NOT_FOUND until it exists. */
+static int32_t mb_get_gateway(plc_tag_p raw_tag, uint8_t *buffer, int32_t buffer_length) {
+    modbus_tag_p tag = (modbus_tag_p)raw_tag;
+
+    if(!tag->plc) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return attr_copy_string(tag->plc->server, buffer, buffer_length);
+}
+
+
+static int32_t mb_get_gateway_size(plc_tag_p raw_tag) {
+    modbus_tag_p tag = (modbus_tag_p)raw_tag;
+
+    if(!tag->plc) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return attr_string_size(tag->plc->server);
+}
+
+
+/* Modbus has no CIP path; "path" is the unit id of the server. */
+static int32_t mb_get_path(plc_tag_p raw_tag, int32_t *result) {
+    modbus_tag_p tag = (modbus_tag_p)raw_tag;
+
+    if(!tag->plc) { return PLCTAG_ERR_NOT_FOUND; }
+
+    *result = (int32_t)tag->plc->server_id;
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+static int32_t mb_get_max_requests_in_flight(plc_tag_p raw_tag, int32_t *result) {
+    modbus_tag_p tag = (modbus_tag_p)raw_tag;
+
+    if(!tag->plc) { return PLCTAG_ERR_NOT_FOUND; }
+
+    /* the value set, which the handler may not have applied yet. */
+    *result = atomic_get_int32(&tag->plc->max_requests_in_flight_setting);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+static const attr_def_t mb_attribs[] = {
+    {.name = "elemsize",
+     .type = ATTR_TYPE_INT,
+     .description = "The size in bytes of a single element of this tag.",
+     .get_int = mb_get_elem_size},
+
+    {.name = "elemcount",
+     .type = ATTR_TYPE_INT,
+     .description = "The number of elements this tag holds.",
+     .get_int = mb_get_elem_count},
+
+    {.name = "connectionstatus",
+     .type = ATTR_TYPE_INT,
+     .description = "The state of the connection this tag uses, as a plc_tag_conn_status_t.",
+     .get_int = mb_get_connection_status},
+
+    {.name = "connectioninactivitytimeoutms",
+     .type = ATTR_TYPE_INT,
+     .description = "Disconnect from the PLC after this many milliseconds without traffic.",
+     .get_int = mb_get_connection_inactivity_timeout_ms,
+     .set_int = mb_set_connection_inactivity_timeout_ms},
+
+    {.name = "connectionretrymaxdelayms",
+     .type = ATTR_TYPE_INT,
+     .description = "The longest wait between reconnect attempts, in milliseconds.",
+     .get_int = mb_get_connection_retry_max_delay_ms,
+     .set_int = mb_set_connection_retry_max_delay_ms},
+
+    {.name = "gateway",
+     .type = ATTR_TYPE_STRING,
+     .description = "The host name or address of the Modbus server this tag uses.",
+     .get_bytes = mb_get_gateway,
+     .get_bytes_size = mb_get_gateway_size},
+
+    {.name = "path",
+     .type = ATTR_TYPE_INT,
+     .description = "The unit id of the Modbus server this tag uses.",
+     .get_int = mb_get_path},
+
+    {.name = "maxrequestsinflight",
+     .type = ATTR_TYPE_INT,
+     .description = "How many requests this tag's PLC will have outstanding at once.",
+     .get_int = mb_get_max_requests_in_flight,
+     .set_int = mb_set_max_requests_in_flight},
+
+    {.name = NULL},
+};
+
+static struct tag_vtable_t modbus_vtable = {
+    .abort = mb_abort,
+    .read = mb_read_start,
+    .status = mb_tag_status,
+    .tickler = mb_tickler,
+    .write = mb_write_start,
+    .wake_plc = mb_wake_plc,
+    .activate = mb_activate,
+    .tag_data_written = mb_tag_data_written,
+    .idle_changed = mb_idle_changed,
+
+    /* data accessors */
+    .attribs = mb_attribs,
+};
+
+
 /****** Modbus connection tag (@connection) implementation *******/
 
+/* the ring's slots are read and written under plc->mutex, so a lagging reader never sees half a slot. */
 static void mb_plc_publish_event(modbus_plc_p plc, int32_t event_type, int32_t status) {
-    int32_t cur_idx = atomic_get_int32(&plc->conn_event_ring_write_idx);
+    bool published = false;
+    bool io_event = (event_type < PLCTAG_EVENT_CONN_STATUS_OFFSET);
 
-    if(plc->conn_event_ring[cur_idx].event_type == event_type && plc->conn_event_ring[cur_idx].status == status) { return; }
+    /* nobody to tell about I/O. */
+    if(io_event && atomic_get_int32(&plc->conn_tag_count) == 0) { return; }
 
-    int32_t idx = (cur_idx + 1) & MB_CONN_EVENT_RING_MASK;
-    plc->conn_event_ring[idx].event_type = event_type;
-    plc->conn_event_ring[idx].status = status;
-    atomic_set_int32(&plc->conn_event_ring_write_idx, idx);
-    plc_tag_tickler_wake();
+    critical_block(&plc->mutex) {
+        int32_t cur_idx = atomic_get_int32(&plc->conn_event_ring_write_idx);
+        int32_t idx = (cur_idx + 1) & MB_CONN_EVENT_RING_MASK;
+
+        if(plc->conn_event_ring[cur_idx].event_type == event_type && plc->conn_event_ring[cur_idx].status == status) { break; }
+
+        plc->conn_event_ring[idx].event_type = event_type;
+        plc->conn_event_ring[idx].status = status;
+        atomic_set_int32(&plc->conn_event_ring_write_idx, idx);
+        published = true;
+    }
+
+    if(!published) { return; }
+
+    /* I/O events come from the handler thread with no lock held: tell the connection tags now.  State
+     * changes are rare and can come with plc->mutex held, so the global tickler delivers those. */
+    if(io_event) {
+        mb_plc_deliver_conn_events(plc);
+    } else {
+        plc_tag_tickler_wake();
+    }
+}
+
+
+/* Give each of the PLC's connection tags its new events and run their callbacks.  Handler thread only. */
+static void mb_plc_deliver_conn_events(modbus_plc_p plc) {
+    for(int i = 0;; i++) {
+        modbus_connection_tag_p tag = NULL;
+
+        /* a tag that changes the list meanwhile is caught by the global tickler's next pass. */
+        critical_block(&plc->mutex) {
+            if(i < vector_length(plc->conn_tags)) { tag = rc_inc(vector_get(plc->conn_tags, i)); }
+        }
+
+        if(!tag) { break; }
+
+        /* the handler never blocks on a tag's api_mutex. */
+        if(mutex_try_lock(&tag->api_mutex) == PLCTAG_STATUS_OK) {
+            mb_connection_tag_tickler((plc_tag_p)tag);
+            mutex_unlock(&tag->api_mutex);
+            plc_tag_generic_handle_event_callbacks((plc_tag_p)tag);
+        }
+
+        rc_dec(tag);
+    }
 }
 
 static void mb_plc_set_conn_status(modbus_plc_p plc, int32_t new_status) {
@@ -3787,24 +4266,16 @@ static void mb_plc_set_conn_status(modbus_plc_p plc, int32_t new_status) {
      * and connection_status) to seed a freshly created connection tag, and needs the
      * same mutex to avoid reading one from before this transition and the other from
      * after it -- see the comment there. */
-    critical_block(plc->mutex) {
+    critical_block(&plc->mutex) {
         int32_t old_status = atomic_get_int32(&plc->connection_status);
         atomic_set_int32(&plc->connection_status, new_status);
-        if(old_status != new_status) { mb_plc_publish_event(plc, new_status + PLCTAG_EVENT_CONN_STATUS_OFFSET, PLCTAG_STATUS_OK); }
+        if(old_status != new_status) {
+            conn_stats_status_changed(&plc->stats, old_status, new_status);
+            mb_plc_publish_event(plc, new_status + PLCTAG_EVENT_CONN_STATUS_OFFSET, PLCTAG_STATUS_OK);
+        }
     }
 }
 
-static struct tag_vtable_t mb_connection_tag_vtable = {
-    .abort = mb_connection_tag_abort,
-    .read = NULL,
-    .status = mb_connection_tag_status,
-    .tickler = mb_connection_tag_tickler,
-    .write = NULL,
-    .wake_plc = NULL,
-    .tag_data_written = NULL,
-    .get_int_attrib = mb_connection_get_int_attrib,
-    .set_int_attrib = NULL,
-};
 
 static int mb_connection_tag_abort(plc_tag_p tag) {
     (void)tag;
@@ -3839,51 +4310,141 @@ static int mb_connection_tag_tickler(plc_tag_p raw_tag) {
      * synthesise the creation-time state so the tag is not silently stuck. */
     if(dt->first_tickler_run) {
         dt->first_tickler_run = false;
-        if(dt->last_conn_state != PLCTAG_CONN_STATUS_DOWN && dt->callback) {
-            dt->callback(dt->tag_id, dt->last_conn_state + PLCTAG_EVENT_CONN_STATUS_OFFSET, PLCTAG_STATUS_OK, dt->userdata);
+        if(dt->last_conn_state != PLCTAG_CONN_STATUS_DOWN) {
+            tag_event_push(raw_tag, dt->last_conn_state + PLCTAG_EVENT_CONN_STATUS_OFFSET, PLCTAG_STATUS_OK);
         }
     }
 
-    while(read_idx != write_idx) {
-        read_idx = (read_idx + 1) & MB_CONN_EVENT_RING_MASK;
-        int32_t event_type = dt->plc->conn_event_ring[read_idx].event_type;
-        int32_t status = dt->plc->conn_event_ring[read_idx].status;
+    /* a full event queue leaves the rest for the next pass.  plc->mutex: see mb_plc_publish_event(). */
+    critical_block(&dt->plc->mutex) {
+        while(read_idx != write_idx) {
+            int32_t next_idx = (read_idx + 1) & MB_CONN_EVENT_RING_MASK;
+            int32_t event_type = dt->plc->conn_event_ring[next_idx].event_type;
 
-        if(dt->callback) {
-            switch(event_type) {
-                case TAG_CONN_EVENT_SEND_REQUEST_STARTED:
-                    if(dt->io_events) { dt->callback(dt->tag_id, PLCTAG_EVENT_WRITE_STARTED, status, dt->userdata); }
-                    break;
-                case TAG_CONN_EVENT_SEND_REQUEST_COMPLETED:
-                    if(dt->io_events) { dt->callback(dt->tag_id, PLCTAG_EVENT_WRITE_COMPLETED, status, dt->userdata); }
-                    break;
-                case TAG_CONN_EVENT_RECEIVE_RESPONSE_STARTED:
-                    if(dt->io_events) { dt->callback(dt->tag_id, PLCTAG_EVENT_READ_STARTED, status, dt->userdata); }
-                    break;
-                case TAG_CONN_EVENT_RECEIVE_RESPONSE_COMPLETED:
-                    if(dt->io_events) { dt->callback(dt->tag_id, PLCTAG_EVENT_READ_COMPLETED, status, dt->userdata); }
-                    break;
-                default:
-                    if(event_type >= PLCTAG_EVENT_CONN_STATUS_OFFSET) {
-                        dt->last_conn_state = event_type - PLCTAG_EVENT_CONN_STATUS_OFFSET;
-                        dt->callback(dt->tag_id, event_type, PLCTAG_STATUS_OK, dt->userdata);
-                    } else {
-                        pdebug(DEBUG_MODULE_MB_CONNECTION, DEBUG_WARN, dt->tag_id, "Unknown ring event type %d.",
-                               (int)event_type);
-                    }
-                    break;
-            }
+            if(!tag_push_conn_event(raw_tag, event_type, dt->plc->conn_event_ring[next_idx].status, dt->io_events)) { break; }
+
+            if(event_type >= PLCTAG_EVENT_CONN_STATUS_OFFSET) { dt->last_conn_state = event_type - PLCTAG_EVENT_CONN_STATUS_OFFSET; }
+
+            read_idx = next_idx;
         }
     }
 
-    dt->event_ring_read_idx = write_idx;
+    dt->event_ring_read_idx = read_idx;
     return PLCTAG_STATUS_OK;
 }
 
-static int mb_connection_get_int_attrib(plc_tag_p tag, const char *attrib_name, int default_value) {
+/* A Modbus connection tag carries no PLC data: its runtime attributes are the link state and the PLC's settings. */
+static const attr_def_t mb_connection_tag_attribs[] = {
+    {.name = "connectionstatus",
+     .type = ATTR_TYPE_INT,
+     .description = "The state of the connection this connection tag monitors, as a plc_tag_conn_status_t.",
+     .get_int = mb_connection_get_connection_status},
+
+    {.name = "connectioninactivitytimeoutms",
+     .type = ATTR_TYPE_INT,
+     .description = "Disconnect from the PLC after this many milliseconds without traffic.",
+     .get_int = mb_connection_get_inactivity_timeout_ms,
+     .set_int = mb_connection_set_inactivity_timeout_ms},
+
+    {.name = "connectionretrymaxdelayms",
+     .type = ATTR_TYPE_INT,
+     .description = "The longest wait between reconnect attempts, in milliseconds.",
+     .get_int = mb_connection_get_retry_max_delay_ms,
+     .set_int = mb_connection_set_retry_max_delay_ms},
+
+    {.name = "maxrequestsinflight",
+     .type = ATTR_TYPE_INT,
+     .description = "How many requests the PLC will have outstanding at once.",
+     .get_int = mb_connection_get_max_requests_in_flight,
+     .set_int = mb_connection_set_max_requests_in_flight},
+
+    {.name = "ioevents",
+     .type = ATTR_TYPE_INT,
+     .description = "1 raises read and write events for the connection's IO on this tag, 0 does not.",
+     .get_int = mb_connection_get_io_events,
+     .set_int = mb_connection_set_io_events},
+
+    {.name = NULL},
+};
+
+static struct tag_vtable_t mb_connection_tag_vtable = {
+    .abort = mb_connection_tag_abort,
+    .read = NULL,
+    .status = mb_connection_tag_status,
+    .tickler = mb_connection_tag_tickler,
+    .write = NULL,
+    .wake_plc = NULL,
+    .tag_data_written = NULL,
+    .attribs = mb_connection_tag_attribs,
+};
+
+static int32_t mb_connection_get_connection_status(plc_tag_p tag, int32_t *result) {
     modbus_connection_tag_p dt = (modbus_connection_tag_p)tag;
-    if(str_cmp_i(attrib_name, "connection_status") == 0) { return dt->last_conn_state; }
-    return default_value;
+
+    *result = (int32_t)dt->last_conn_state;
+
+    return PLCTAG_STATUS_OK;
+}
+
+/* no PLC means the PLC that will be created uses the default. */
+static int32_t mb_connection_get_inactivity_timeout_ms(plc_tag_p tag, int32_t *result) {
+    modbus_connection_tag_p dt = (modbus_connection_tag_p)tag;
+
+    *result = (dt->plc ? atomic_get_int32(&dt->plc->connection_inactivity_timeout_ms) : (int32_t)MODBUS_INACTIVITY_TIMEOUT);
+
+    return PLCTAG_STATUS_OK;
+}
+
+static int32_t mb_connection_set_inactivity_timeout_ms(plc_tag_p tag, int32_t value) {
+    modbus_connection_tag_p dt = (modbus_connection_tag_p)tag;
+
+    return mb_plc_set_inactivity_timeout_ms(dt->plc, tag->tag_id, value);
+}
+
+static int32_t mb_connection_get_retry_max_delay_ms(plc_tag_p tag, int32_t *result) {
+    modbus_connection_tag_p dt = (modbus_connection_tag_p)tag;
+
+    *result = (dt->plc ? atomic_get_int32(&dt->plc->connection_retry_max_delay_ms) : (int32_t)RETRY_WAIT_MAX_MS);
+
+    return PLCTAG_STATUS_OK;
+}
+
+static int32_t mb_connection_set_retry_max_delay_ms(plc_tag_p tag, int32_t value) {
+    modbus_connection_tag_p dt = (modbus_connection_tag_p)tag;
+
+    return mb_plc_set_retry_max_delay_ms(dt->plc, tag->tag_id, value);
+}
+
+static int32_t mb_connection_get_max_requests_in_flight(plc_tag_p tag, int32_t *result) {
+    modbus_connection_tag_p dt = (modbus_connection_tag_p)tag;
+
+    *result = (dt->plc ? atomic_get_int32(&dt->plc->max_requests_in_flight_setting) : (int32_t)MB_DEFAULT_REQUESTS_IN_FLIGHT);
+
+    return PLCTAG_STATUS_OK;
+}
+
+static int32_t mb_connection_set_max_requests_in_flight(plc_tag_p tag, int32_t value) {
+    modbus_connection_tag_p dt = (modbus_connection_tag_p)tag;
+
+    return mb_plc_set_max_requests_in_flight(dt->plc, tag->tag_id, value);
+}
+
+static int32_t mb_connection_get_io_events(plc_tag_p tag, int32_t *result) {
+    *result = ((modbus_connection_tag_p)tag)->io_events;
+
+    return PLCTAG_STATUS_OK;
+}
+
+/* the tickler reads it under the tag's api_mutex, which the set holds too. */
+static int32_t mb_connection_set_io_events(plc_tag_p tag, int32_t value) {
+    if(value != 0 && value != 1) {
+        pdebug(DEBUG_MODULE_MB_CONNECTION, DEBUG_WARN, tag->tag_id, "io_events must be 0 or 1, not %d.", value);
+        return PLCTAG_ERR_OUT_OF_BOUNDS;
+    }
+
+    ((modbus_connection_tag_p)tag)->io_events = value;
+
+    return PLCTAG_STATUS_OK;
 }
 
 static void mb_connection_tag_destructor(void *ptr) {
@@ -3891,17 +4452,25 @@ static void mb_connection_tag_destructor(void *ptr) {
 
     if(dt->plc) {
         pdebug(DEBUG_MODULE_MB_CONNECTION, DEBUG_DETAIL, dt->tag_id, "Releasing PLC reference.");
+
+        critical_block(&dt->plc->mutex) {
+            int idx = vector_find_index(dt->plc->conn_tags, dt);
+            if(idx >= 0) {
+                vector_remove(dt->plc->conn_tags, idx);
+                atomic_add_int32(&dt->plc->conn_tag_count, -1);
+            }
+        }
+
+        conn_stats_tag_removed(&dt->plc->stats);
         rc_dec(dt->plc);
         dt->plc = NULL;
     }
 
-    if(dt->ext_mutex) {
+    if(dt->ext_mutex.initialized) {
         mutex_destroy(&dt->ext_mutex);
-        dt->ext_mutex = NULL;
     }
-    if(dt->api_mutex) {
+    if(dt->api_mutex.initialized) {
         mutex_destroy(&dt->api_mutex);
-        dt->api_mutex = NULL;
     }
     if(dt->tag_cond_wait) {
         cond_destroy(&dt->tag_cond_wait);
@@ -3933,7 +4502,6 @@ static plc_tag_p mb_connection_tag_create(attr attribs,
     if(!dt) { return NULL; }
 
     dt->vtable = &mb_connection_tag_vtable;
-    dt->protocol_type = TAG_PROTOCOL_MB_CONNECTION;
     dt->last_conn_state = PLCTAG_CONN_STATUS_DOWN;
     dt->io_events = attr_get_int(attribs, "io_events", 1);
 
@@ -3944,21 +4512,23 @@ static plc_tag_p mb_connection_tag_create(attr attribs,
         return NULL;
     }
 
+    if(attr_get_str(attribs, "data_format", NULL)) {
+        pdebug(DEBUG_MODULE_MB_CONNECTION, DEBUG_WARN, 0, "data_format is only supported on AB/Omron @tags and @udt/N tags!");
+        dt->status = PLCTAG_ERR_UNSUPPORTED;
+        return (plc_tag_p)dt;
+    }
+
     bool plc_is_new = false;
 
     if(src_tag) {
-        switch(src_tag->protocol_type) {
-            case TAG_PROTOCOL_MODBUS: dt->plc = rc_inc(((modbus_tag_p)src_tag)->plc); break;
-
-            case TAG_PROTOCOL_MB_CONNECTION: dt->plc = rc_inc(((modbus_connection_tag_p)src_tag)->plc); break;
-
-            default: dt->plc = NULL; break;
-        }
-
+        dt->plc = rc_inc((modbus_plc_p)src_tag->conn);
         rc = dt->plc ? PLCTAG_STATUS_OK : PLCTAG_ERR_NOT_ALLOWED;
     } else {
         rc = find_or_create_plc(attribs, &dt->plc, &plc_is_new);
     }
+
+    /* counted while the tag holds the PLC; the destructor takes it off. */
+    if(dt->plc) { conn_stats_tag_added(&dt->plc->stats); }
 
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_MB_CONNECTION, DEBUG_WARN, 0, "Unable to find or create PLC, error %s!", plc_tag_decode_error(rc));
@@ -3966,6 +4536,10 @@ static plc_tag_p mb_connection_tag_create(attr attribs,
         tag_raise_event((plc_tag_p)dt, PLCTAG_EVENT_CREATED, (int8_t)rc);
         return (plc_tag_p)dt;
     }
+
+    dt->conn = dt->plc;
+    dt->create_func = mb_tag_create;
+    dt->conn_stats = &dt->plc->stats;
 
     if(plc_is_new) {
         /* We just created this PLC (find_or_create_plc() initializes connection_status to
@@ -3983,12 +4557,18 @@ static plc_tag_p mb_connection_tag_create(attr attribs,
          * src_tag): take both values as one atomic snapshot under plc->mutex (see the comment
          * in mb_plc_set_conn_status()) so we get a real, consistent point-in-time state rather
          * than a read_idx from before a transition paired with a status from after it. */
-        critical_block(dt->plc->mutex) {
+        critical_block(&dt->plc->mutex) {
             dt->event_ring_read_idx = atomic_get_int32(&dt->plc->conn_event_ring_write_idx);
             dt->last_conn_state = atomic_get_int32(&dt->plc->connection_status);
         }
     }
     dt->first_tickler_run = true;
+
+    critical_block(&dt->plc->mutex) {
+        if(vector_insert(dt->plc->conn_tags, vector_length(dt->plc->conn_tags), dt) == PLCTAG_STATUS_OK) {
+            atomic_add_int32(&dt->plc->conn_tag_count, 1);
+        }
+    }
 
     tag_raise_event((plc_tag_p)dt, PLCTAG_EVENT_CREATED, PLCTAG_STATUS_OK);
 
@@ -3999,118 +4579,79 @@ static plc_tag_p mb_connection_tag_create(attr attribs,
 
 /****** Library level functions. *******/
 
-void mb_teardown(void) {
-    int64_t start_time = 0;
-    int64_t timeout_ms = 5000;
-    int active_count = 0;
-    int64_t elapsed = 0;
-
-    pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0, "Starting.");
-
-    if(mb_mutex) {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Signaling all Modbus PLCs to terminate.");
-
-        /* Signal all PLC handler threads to terminate */
-        critical_block(mb_mutex) {
-            modbus_plc_p walker = plcs;
-            while(walker) {
-                pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Signaling PLC to terminate.");
-                atomic_set_bool(&walker->flags.terminate, true);
-                wake_plc_thread(walker);
-                walker = walker->next;
-            }
-        }
-
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Waiting for all Modbus PLCs to be destroyed.");
-
-        /* Wait for all PLCs to be destroyed using condition variable */
-        while(atomic_get_int32(&plc_count) > 0) {
-            pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Waiting for %d PLC(s) to be destroyed.", atomic_get_int32(&plc_count));
-
-            /* Wait for signal with timeout */
-            int wait_rc = cond_wait(plc_cleanup_cond, 5000); /* 5 second timeout */
-            if(wait_rc == PLCTAG_ERR_TIMEOUT) {
-                pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Timeout waiting for PLCs to be destroyed!");
-                break;
-            }
-        }
-
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "All Modbus PLCs destroyed.");
-    }
-
-    /* Wait for all active handler threads to complete.
-     * Use an atomic counter to track active threads.
-     * Wait up to 5 seconds (5000 ms) with 20ms polling intervals.
-     */
-    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Waiting for handler threads to complete.");
-    start_time = time_ms();
-
-    while((active_count = atomic_get_int32(&handler_threads_active)) > 0) {
-        elapsed = time_ms() - start_time;
-
-        if(elapsed >= timeout_ms) {
-            pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Timeout waiting for %d handler threads to complete.", active_count);
-            break;
-        }
-
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Waiting for %d handler threads to complete. Elapsed: %" PRId64 "ms",
-               active_count, elapsed);
-        sleep_ms(20);
-    }
-
-    if(active_count == 0) { pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0, "All handler threads completed."); }
-
-    /* Destroy the condvar under mb_mutex: modbus_plc_destructor() holds mb_mutex for
-     * its decrement-and-signal, so acquiring it here guarantees any signal call that
-     * was in flight has fully completed before we free the condvar out from under it.
-     * mb_mutex itself must therefore outlive this block; it is destroyed afterward. */
-    if(mb_mutex) {
-        critical_block(mb_mutex) {
-            if(plc_cleanup_cond) {
-                pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Destroying cleanup condition variable.");
-                cond_destroy(&plc_cleanup_cond);
-                plc_cleanup_cond = NULL;
-            }
-        }
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Cleanup condition variable destroyed.");
-
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Destroying Modbus mutex.");
-        mutex_destroy(&mb_mutex);
-        mb_mutex = NULL;
-    }
-    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Modbus mutex destroyed.");
-
-    pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0, "Done.");
-}
-
-
 int mb_init(void) {
     int rc = PLCTAG_STATUS_OK;
 
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0, "Starting.");
 
-    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Setting up mutex.");
-    if(!mb_mutex) {
-        rc = mutex_create(&mb_mutex);
+    /* initialized once and never destroyed: a destructor that runs after shutdown still finds it. */
+    if(!mb_mutex.initialized) {
+        rc = mutex_init(&mb_mutex);
         if(rc != PLCTAG_STATUS_OK) {
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Error %s creating mutex!", plc_tag_decode_error(rc));
             return rc;
         }
     }
 
-    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Setting up cleanup condition variable.");
-    if(!plc_cleanup_cond) {
-        rc = cond_create(&plc_cleanup_cond);
-        if(rc != PLCTAG_STATUS_OK) {
-            pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Error %s creating cleanup condition!", plc_tag_decode_error(rc));
-            return rc;
-        }
-    }
+    critical_block(&mb_mutex) { mb_shutting_down = false; }
 
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0, "Done.");
 
     return rc;
 }
+
+/*
+ * Stop and join every handler thread before the refcount module stops its cleanup thread.  A
+ * handler that drops the last tag reference after that would run the PLC destructor on itself.
+ * A PLC already at zero references is skipped; its queued destructor joins the thread.
+ */
+extern void mb_teardown(void) {
+    pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0, "Starting.");
+
+    /* mb_init() never ran: no PLCs. */
+    if(!mb_mutex.initialized) { return; }
+
+    critical_block(&mb_mutex) { mb_shutting_down = true; }
+
+    for(;;) {
+        modbus_plc_p plc = NULL;
+
+        critical_block(&mb_mutex) {
+            for(modbus_plc_p walker = plcs; walker && !plc; walker = walker->next) {
+                if(walker->handler_thread) { plc = rc_inc(walker); }
+            }
+        }
+
+        if(!plc) { break; }
+
+        atomic_set_bool(&plc->flags.terminate, true);
+
+        critical_block(&plc->mutex) {
+            if(plc->sock) { socket_wake(plc->sock); }
+        }
+
+        thread_join(plc->handler_thread);
+        thread_destroy(&plc->handler_thread);
+        plc->handler_thread = NULL;
+
+        rc_dec(plc);
+    }
+
+    pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0, "Done.");
+}
+
+
+/* op is read without a lock by mb_tag_status() and the handler's scans, so every access is atomic. */
+static tag_op_type_t tag_op_get(modbus_tag_p tag) { return (tag_op_type_t)atomic_get_int32(&tag->op); }
+
+static void tag_op_set(modbus_tag_p tag, tag_op_type_t op) { atomic_set_int32(&tag->op, (int32_t)op); }
+
+/* a request is on the wire for this state. */
+static bool op_is_response(tag_op_type_t op) {
+    return op == TAG_OP_READ_RESPONSE || op == TAG_OP_AUTO_READ_RESPONSE || op == TAG_OP_WRITE_RESPONSE
+           || op == TAG_OP_AUTO_WRITE_RESPONSE;
+}
+
 
 static const char *op_to_str(tag_op_type_t op) {
     switch(op) {
@@ -4118,8 +4659,13 @@ static const char *op_to_str(tag_op_type_t op) {
         case TAG_OP_READ_REQUEST: return "READ_REQUEST"; break;
         case TAG_OP_READ_SCHEDULED: return "READ_SCHEDULED"; break;
         case TAG_OP_READ_RESPONSE: return "READ_RESPONSE"; break;
+        case TAG_OP_AUTO_READ_REQUEST: return "AUTO_READ_REQUEST"; break;
+        case TAG_OP_AUTO_READ_RESPONSE: return "AUTO_READ_RESPONSE"; break;
         case TAG_OP_WRITE_REQUEST: return "WRITE_REQUEST"; break;
         case TAG_OP_WRITE_RESPONSE: return "WRITE_RESPONSE"; break;
+        case TAG_OP_AUTO_WRITE_REQUEST: return "AUTO_WRITE_REQUEST"; break;
+        case TAG_OP_AUTO_WRITE_RESPONSE: return "AUTO_WRITE_RESPONSE"; break;
+        case TAG_OP_IDLE_EXPIRY: return "IDLE_EXPIRY"; break;
         default: return "UNKNOWN_OP"; break;
     }
 }

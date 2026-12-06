@@ -62,9 +62,8 @@ struct tag_vtable_t system_tag_vtable = {
     .tag_data_written = NULL,
 
     /* data accessors */
-    .get_int_attrib = NULL,
-    .set_int_attrib = NULL,
-    .get_byte_array_attrib = NULL,
+    /* no attributes of its own; the core table serves them all. */
+    .attribs = NULL,
 };
 
 tag_byte_order_t system_tag_byte_order = {.is_allocated = 0,
@@ -123,7 +122,6 @@ plc_tag_p system_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_
      * in case we need to abort later.
      */
     tag->vtable = &system_tag_vtable;
-    tag->protocol_type = TAG_PROTOCOL_SYSTEM;
 
     /* set up the generic parts. */
     rc = plc_tag_generic_init_tag((plc_tag_p)tag, attribs, tag_callback_func, userdata);
@@ -155,11 +153,34 @@ plc_tag_p system_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_
 
     tag->name[MAX_SYSTEM_TAG_NAME - 1] = '\0';
 
-    /* point data at the backing store. */
+    /*
+     * Point data at the backing store.  The size is the size of the payload the named tag
+     * actually carries, not the size of the backing store, so that plc_tag_get_size() and the
+     * bounds checks in the data accessors both report the truth.  Only version and debug exist,
+     * so any other name fails the create.
+     */
     tag->data = &tag->backing_data[0];
-    tag->size = (int)sizeof(tag->backing_data);
+    tag->data_is_fixed = true;
+
+    if(str_cmp_i(&tag->name[0], "version") == 0) {
+        tag->size = (int)(str_length(VERSION) + 1);
+    } else if(str_cmp_i(&tag->name[0], "debug") == 0) {
+        tag->size = (int)sizeof(int32_t);
+    } else {
+        pdebug(DEBUG_MODULE_SYSTEM, DEBUG_WARN, 0, "Unsupported system tag name \"%s\"!", tag->name);
+        tag->size = 0;
+        tag->status = PLCTAG_ERR_BAD_PARAM;
+    }
+
+    if(attr_get_str(attribs, "data_format", NULL)) {
+        pdebug(DEBUG_MODULE_SYSTEM, DEBUG_WARN, 0, "data_format is only supported on AB/Omron @tags and @udt/N tags!");
+        tag->status = PLCTAG_ERR_UNSUPPORTED;
+    }
 
     pdebug(DEBUG_MODULE_SYSTEM, DEBUG_INFO, tag->tag_id, "Done");
+
+    /* nothing to read from a PLC, so the create ends here. */
+    if(tag->status == PLCTAG_STATUS_OK) { tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_CREATED, PLCTAG_STATUS_OK); }
 
     return (plc_tag_p)tag;
 }
@@ -177,9 +198,9 @@ static void system_tag_destroy(plc_tag_p ptag) {
 
     if(!tag) { return; }
 
-    if(ptag->ext_mutex) { mutex_destroy(&ptag->ext_mutex); }
+    if(ptag->ext_mutex.initialized) { mutex_destroy(&ptag->ext_mutex); }
 
-    if(ptag->api_mutex) { mutex_destroy(&ptag->api_mutex); }
+    if(ptag->api_mutex.initialized) { mutex_destroy(&ptag->api_mutex); }
 
     if(ptag->tag_cond_wait) { cond_destroy(&ptag->tag_cond_wait); }
 
@@ -201,9 +222,9 @@ static int system_tag_read(plc_tag_p ptag) {
     system_tag_p tag = (system_tag_p)ptag;
     int rc = PLCTAG_STATUS_OK;
 
-    pdebug(DEBUG_MODULE_SYSTEM, DEBUG_INFO, tag->tag_id, "Starting.");
-
     if(!tag) { return PLCTAG_ERR_NULL_PTR; }
+
+    pdebug(DEBUG_MODULE_SYSTEM, DEBUG_INFO, tag->tag_id, "Starting.");
 
     if(str_cmp_i(&tag->name[0], "version") == 0) {
         pdebug(DEBUG_MODULE_SYSTEM, DEBUG_DETAIL, tag->tag_id, "Version is %s", VERSION);
@@ -224,7 +245,7 @@ static int system_tag_read(plc_tag_p ptag) {
 
     /* safe here because we are still within the API mutex. */
     tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_STARTED, PLCTAG_STATUS_OK);
-    tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_COMPLETED, PLCTAG_STATUS_OK);
+    tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_COMPLETED, (int8_t)rc);
     plc_tag_generic_handle_event_callbacks((plc_tag_p)tag);
 
     pdebug(DEBUG_MODULE_SYSTEM, DEBUG_INFO, tag->tag_id, "Done.");
@@ -263,7 +284,7 @@ static int system_tag_write(plc_tag_p ptag) {
         rc = PLCTAG_ERR_UNSUPPORTED;
     }
 
-    tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_WRITE_COMPLETED, PLCTAG_STATUS_OK);
+    tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_WRITE_COMPLETED, (int8_t)rc);
     plc_tag_generic_handle_event_callbacks((plc_tag_p)tag);
 
     pdebug(DEBUG_MODULE_SYSTEM, DEBUG_INFO, tag->tag_id, "Done.");

@@ -93,7 +93,8 @@ void stats_print_histogram(FILE *stream, const int *values, int count, int num_b
  *
  * @param summary   Statistics to assess
  * @param stream    Output stream for assessment (can be NULL for no output)
+ * @param gate      Non-zero to fail on unfairness; zero to report only
  *
- * @return 0 if fair (CV < 20% AND min/max > 0.7), -1 if unfair
+ * @return 0 if fair (every value within 1 of the median, 2 in an ASan or TSan build) or not gated, -1 if unfair
  */
-int stats_assess_fairness(const stats_summary_t *summary, FILE *stream);
+int stats_assess_fairness(const stats_summary_t *summary, FILE *stream, int gate);

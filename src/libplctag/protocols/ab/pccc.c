@@ -153,37 +153,6 @@ START_PACK typedef struct {
     uint8_t pccc_command;   /* CMD read, write etc. */
     uint8_t pccc_status;    /* STS 0x00 in request */
     uint16_le pccc_seq_num; /* TNS transaction/sequence id */
-    uint8_t pccc_function;  /* FNC sub-function of command */
-} END_PACK pccc_dhp_rmw_cmd_req;
-
-START_PACK typedef struct {
-    /* DH+ Routing */
-    uint16_le dest_link;
-    uint16_le dest_node;
-    uint16_le src_link;
-    uint16_le src_node;
-
-    /* PCCC Command */
-    uint8_t pccc_command;         /* CMD read, write etc. */
-    uint8_t pccc_status;          /* STS 0x00 in request */
-    uint16_le pccc_seq_num;       /* TNS transaction/sequence id */
-    uint8_t pccc_function;        /* FNC sub-function of command */
-    uint16_le pccc_offset;        /* offset of requested in total request */
-    uint16_le pccc_transfer_size; /* total number of words requested */
-} END_PACK pccc_dhp_write_cmd_req;
-
-
-START_PACK typedef struct {
-    /* DH+ Routing */
-    uint16_le dest_link;
-    uint16_le dest_node;
-    uint16_le src_link;
-    uint16_le src_node;
-
-    /* PCCC Command */
-    uint8_t pccc_command;   /* CMD read, write etc. */
-    uint8_t pccc_status;    /* STS 0x00 in request */
-    uint16_le pccc_seq_num; /* TNS transaction/sequence id */
 } END_PACK pccc_dhp_cmd_resp;
 
 
@@ -196,7 +165,6 @@ static int parse_pccc_subelem(const char **str, pccc_addr_t *address);
 static int parse_pccc_subelem_num(const char **str, pccc_addr_t *address);
 static int parse_pccc_subelem_mnemonic(const char **str, pccc_addr_t *address);
 static int parse_pccc_bit_num(const char **str, pccc_addr_t *address);
-static void encode_data(uint8_t *data, int *index, int val);
 // static int encode_file_type(pccc_file_t file_type);
 
 
@@ -205,11 +173,12 @@ static int pccc_check_write_status(ab_tag_p tag);
 static int plc5_tag_write_bit_start(ab_tag_p tag);
 static int slc_tag_write_bit_start(ab_tag_p tag);
 
-static int pccc_dhp_check_read_status(ab_tag_p tag);
-static int pccc_dhp_check_write_status(ab_tag_p tag);
-static int plc5_dhp_tag_write_bit_start(ab_tag_p tag);
-
-static int slc_dhp_tag_write_bit_start(ab_tag_p tag);
+static uint8_t *pccc_write_prefix(ab_tag_p tag, uint8_t *buf);
+static size_t pccc_prefix_size(ab_tag_p tag);
+static size_t pccc_reply_prefix_size(ab_tag_p tag);
+static bool pccc_can_split(ab_tag_p tag);
+static plctag_error_code_t pccc_encode_fragment_name(ab_tag_p tag, uint8_t *name, int *name_size);
+static plctag_error_code_t pccc_fragment_size(ab_tag_p tag, int32_t space, int32_t *data_size);
 
 /*
  * Public functions
@@ -394,16 +363,16 @@ int plc5_encode_address(uint8_t *data, int *size, int buf_size, pccc_addr_t *add
     level_byte = 0x06; /* level one and two */
 
     /* add in the data file number. */
-    encode_data(data, size, address->file);
+    if(encode_data(data, size, buf_size, address->file) != PLCTAG_STATUS_OK) { return PLCTAG_ERR_TOO_SMALL; }
 
     /* add in the element number */
-    encode_data(data, size, address->element);
+    if(encode_data(data, size, buf_size, address->element) != PLCTAG_STATUS_OK) { return PLCTAG_ERR_TOO_SMALL; }
 
     /* check to see if we need to put in a subelement. */
     if(address->sub_element >= 0) {
         level_byte |= 0x08;
 
-        encode_data(data, size, address->sub_element);
+        if(encode_data(data, size, buf_size, address->sub_element) != PLCTAG_STATUS_OK) { return PLCTAG_ERR_TOO_SMALL; }
     }
 
     /* store the encoded levels. */
@@ -451,16 +420,18 @@ int slc_encode_address(uint8_t *data, int *size, int buf_size, pccc_addr_t *addr
     }
 
     /* encode the file number */
-    encode_data(data, size, address->file);
+    if(encode_data(data, size, buf_size, address->file) != PLCTAG_STATUS_OK) { return PLCTAG_ERR_TOO_SMALL; }
 
     /* encode the data file type. */
-    encode_data(data, size, (int)address->file_type);
+    if(encode_data(data, size, buf_size, (int)address->file_type) != PLCTAG_STATUS_OK) { return PLCTAG_ERR_TOO_SMALL; }
 
     /* add in the element number */
-    encode_data(data, size, address->element);
+    if(encode_data(data, size, buf_size, address->element) != PLCTAG_STATUS_OK) { return PLCTAG_ERR_TOO_SMALL; }
 
     /* add in the sub-element number */
-    encode_data(data, size, (address->sub_element < 0 ? 0 : address->sub_element));
+    if(encode_data(data, size, buf_size, (address->sub_element < 0 ? 0 : address->sub_element)) != PLCTAG_STATUS_OK) {
+        return PLCTAG_ERR_TOO_SMALL;
+    }
 
     pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, 0, "SLC/Micrologix encoded address:");
     pdebug_dump_bytes(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, 0, data, *size);
@@ -471,71 +442,28 @@ int slc_encode_address(uint8_t *data, int *size, int buf_size, pccc_addr_t *addr
 }
 
 
-uint8_t pccc_calculate_bcc(uint8_t *data, int size) {
-    int bcc = 0;
-    int i;
-
-    for(i = 0; i < size; i++) { bcc += data[i]; }
-
-    /* we want the twos-compliment of the lowest 8 bits. */
-    bcc = -bcc;
-
-    /* only the lowest 8 bits */
-    return (uint8_t)(bcc & 0xFF);
-}
-
-
-/* Calculate AB's version of CRC-16.  We use a precalculated
- * table for simplicity.   Note that modern processors execute
- * so many instructions per second, that using a table, even
- * this small, is probably slower.
+/*
+ * The library status for a PCCC error.  Only the extended codes name a cause precisely enough to
+ * report as more than a remote error; a data file the PLC does not have is one of them.
  */
+int pccc_status_to_rc(uint8_t *error_ptr, size_t error_size) {
+    if(error_size < 4 || error_ptr[0] != 0xF0) { return PLCTAG_ERR_REMOTE_ERR; }
 
-uint16_t CRC16Bytes[] = {
-    0x0000, 0xC0C1, 0xC181, 0x0140, 0xC301, 0x03C0, 0x0280, 0xC241, 0xC601, 0x06C0, 0x0780, 0xC741, 0x0500, 0xC5C1, 0xC481,
-    0x0440, 0xCC01, 0x0CC0, 0x0D80, 0xCD41, 0x0F00, 0xCFC1, 0xCE81, 0x0E40, 0x0A00, 0xCAC1, 0xCB81, 0x0B40, 0xC901, 0x09C0,
-    0x0880, 0xC841, 0xD801, 0x18C0, 0x1980, 0xD941, 0x1B00, 0xDBC1, 0xDA81, 0x1A40, 0x1E00, 0xDEC1, 0xDF81, 0x1F40, 0xDD01,
-    0x1DC0, 0x1C80, 0xDC41, 0x1400, 0xD4C1, 0xD581, 0x1540, 0xD701, 0x17C0, 0x1680, 0xD641, 0xD201, 0x12C0, 0x1380, 0xD341,
-    0x1100, 0xD1C1, 0xD081, 0x1040, 0xF001, 0x30C0, 0x3180, 0xF141, 0x3300, 0xF3C1, 0xF281, 0x3240, 0x3600, 0xF6C1, 0xF781,
-    0x3740, 0xF501, 0x35C0, 0x3480, 0xF441, 0x3C00, 0xFCC1, 0xFD81, 0x3D40, 0xFF01, 0x3FC0, 0x3E80, 0xFE41, 0xFA01, 0x3AC0,
-    0x3B80, 0xFB41, 0x3900, 0xF9C1, 0xF881, 0x3840, 0x2800, 0xE8C1, 0xE981, 0x2940, 0xEB01, 0x2BC0, 0x2A80, 0xEA41, 0xEE01,
-    0x2EC0, 0x2F80, 0xEF41, 0x2D00, 0xEDC1, 0xEC81, 0x2C40, 0xE401, 0x24C0, 0x2580, 0xE541, 0x2700, 0xE7C1, 0xE681, 0x2640,
-    0x2200, 0xE2C1, 0xE381, 0x2340, 0xE101, 0x21C0, 0x2080, 0xE041, 0xA001, 0x60C0, 0x6180, 0xA141, 0x6300, 0xA3C1, 0xA281,
-    0x6240, 0x6600, 0xA6C1, 0xA781, 0x6740, 0xA501, 0x65C0, 0x6480, 0xA441, 0x6C00, 0xACC1, 0xAD81, 0x6D40, 0xAF01, 0x6FC0,
-    0x6E80, 0xAE41, 0xAA01, 0x6AC0, 0x6B80, 0xAB41, 0x6900, 0xA9C1, 0xA881, 0x6840, 0x7800, 0xB8C1, 0xB981, 0x7940, 0xBB01,
-    0x7BC0, 0x7A80, 0xBA41, 0xBE01, 0x7EC0, 0x7F80, 0xBF41, 0x7D00, 0xBDC1, 0xBC81, 0x7C40, 0xB401, 0x74C0, 0x7580, 0xB541,
-    0x7700, 0xB7C1, 0xB681, 0x7640, 0x7200, 0xB2C1, 0xB381, 0x7340, 0xB101, 0x71C0, 0x7080, 0xB041, 0x5000, 0x90C1, 0x9181,
-    0x5140, 0x9301, 0x53C0, 0x5280, 0x9241, 0x9601, 0x56C0, 0x5780, 0x9741, 0x5500, 0x95C1, 0x9481, 0x5440, 0x9C01, 0x5CC0,
-    0x5D80, 0x9D41, 0x5F00, 0x9FC1, 0x9E81, 0x5E40, 0x5A00, 0x9AC1, 0x9B81, 0x5B40, 0x9901, 0x59C0, 0x5880, 0x9841, 0x8801,
-    0x48C0, 0x4980, 0x8941, 0x4B00, 0x8BC1, 0x8A81, 0x4A40, 0x4E00, 0x8EC1, 0x8F81, 0x4F40, 0x8D01, 0x4DC0, 0x4C80, 0x8C41,
-    0x4400, 0x84C1, 0x8581, 0x4540, 0x8701, 0x47C0, 0x4680, 0x8641, 0x8201, 0x42C0, 0x4380, 0x8341, 0x4100, 0x81C1, 0x8081,
-    0x4040};
+    switch(error_ptr[3]) {
+        case 0x04: /* symbol not found */
+        case 0x06: /* address doesn't point to something usable, such as a file that does not exist */
+            return PLCTAG_ERR_NOT_FOUND;
 
+        case 0x07: /* file is wrong size */
+        case 0x0A: /* transaction size plus word address is too large */
+            return PLCTAG_ERR_OUT_OF_BOUNDS;
 
-uint16_t pccc_calculate_crc16(uint8_t *data, int size) {
-    uint16_t running_crc = 0;
-    int i;
+        case 0x0B: /* access denied */
+        case 0x0F: /* no upload or download privilege */
+            return PLCTAG_ERR_NOT_ALLOWED;
 
-    /* for each byte in the data... */
-    for(i = 0; i < size; i++) {
-        /* calculate the running byte.  This is a lot like
-         * a CBC.  You keep the running value as you go along
-         * and the table is precalculated to have all the right
-         * 256 values.
-         */
-
-        /* mask the CRC and XOR with the data byte */
-        uint8_t running_byte = (uint8_t)(running_crc & 0x00FF) ^ data[i];
-
-        /* calculate the next CRC value by shifting and XORing with
-         * the value we get from a table lookup using the running
-         * byte as an index.  This chains the data forward as we
-         * calculate the CRC.
-         */
-        running_crc = (running_crc >> 8) ^ CRC16Bytes[running_byte];
+        default: return PLCTAG_ERR_REMOTE_ERR;
     }
-
-    return running_crc;
 }
 
 
@@ -652,8 +580,7 @@ uint8_t *pccc_decode_dt_byte(uint8_t *data, int data_size, int *pccc_res_type, i
      * type value.  We stop after 4 bytes.  Hopefully
      * that works.
      *
-     * The extension bytes are little-endian, the same order
-     * pccc_encode_dt_byte() writes them and the same order encode_data()
+     * The extension bytes are little-endian, the same order encode_data()
      * uses for the equivalent escape in a logical address.
      */
 
@@ -697,64 +624,6 @@ uint8_t *pccc_decode_dt_byte(uint8_t *data, int data_size, int *pccc_res_type, i
     data++;
 
     return data;
-}
-
-
-int pccc_encode_dt_byte(uint8_t *data, int buf_size, uint32_t data_type, uint32_t data_size) {
-    uint8_t *dt_byte = data;
-    uint8_t d_byte;
-    uint8_t t_byte;
-    int size_bytes;
-
-    /* increment past the dt_byte */
-    data++;
-    buf_size--;
-
-    /* if data type fits in 3 bits then
-     * just use the dt_byte.
-     */
-
-    if(data_type <= 0x07) {
-        t_byte = (uint8_t)data_type;
-        data_type = 0;
-    } else {
-        size_bytes = 0;
-
-        while((data_type & 0xFF) && data_size) {
-            *data = data_type & 0xFF;
-            data_type >>= 8;
-            size_bytes++;
-            buf_size--;
-            data++;
-        }
-
-        t_byte = (uint8_t)(0x08 | size_bytes);
-    }
-
-    if(data_size <= 0x07) {
-        d_byte = (uint8_t)data_size;
-        data_size = 0;
-    } else {
-        size_bytes = 0;
-
-        while((data_size & 0xFF) && data_size) {
-            *data = data_size & 0xFF;
-            data_size >>= 8;
-            size_bytes++;
-            buf_size--;
-            data++;
-        }
-
-        d_byte = (uint8_t)(0x08 | size_bytes);
-    }
-
-    *dt_byte = (uint8_t)((t_byte << 4) | d_byte);
-
-    /* did we succeed? */
-    if(buf_size == 0 || data_type != 0 || data_size != 0) { return 0; }
-
-
-    return (int)(data - dt_byte);
 }
 
 
@@ -1106,8 +975,7 @@ int parse_pccc_subelem_num(const char **str, pccc_addr_t *address) {
     return PLCTAG_STATUS_OK;
 }
 
-// NOLINTNEXTLINE
-struct {
+static const struct {
     pccc_file_t file_type;
     const char *field_name;
     int element_size_bytes;
@@ -1256,29 +1124,7 @@ int parse_pccc_subelem_mnemonic(const char **str, pccc_addr_t *address) {
         return PLCTAG_STATUS_OK;
     }
 
-    /*
-     * We do have a character.  It must be . or / to be valid.
-     * The . character is valid before a mnemonic for a field in a structured type.
-     * The / character is valid before a bit number.
-     *
-     * If we see a bit number, then punt out of this routine.
-     */
-
-    if((**str) == '/') {
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, 0, "No subelement in this logical address.");
-        address->sub_element = -1;
-        return PLCTAG_STATUS_OK;
-    }
-
-    /* make sure the next character is either / or . and nothing else. */
-    if((**str) != '.') {
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, 0, "Bad subelement field in logical address.");
-        return PLCTAG_ERR_BAD_PARAM;
-    }
-
-    /* step past the . character */
-    (*str)++;
-
+    /* parse_pccc_subelem() has already stepped past the '.'; *str is at the mnemonic (#688). */
     /* search for a match. */
     for(size_t i = 0; i < (sizeof(sub_element_lookup) / sizeof(sub_element_lookup[0])); i++) {
         if(sub_element_lookup[i].file_type == address->file_type
@@ -1367,7 +1213,21 @@ int parse_pccc_bit_num(const char **str, pccc_addr_t *address) {
 }
 
 
-void encode_data(uint8_t *data, int *index, int val) {
+/*
+ * Append one PCCC logical-address datum at *index: one byte for values that fit, or a 0xFF
+ * escape plus a little-endian 16-bit value for the rest.  buf_size is the capacity of data[]
+ * so the write is bounded here rather than relying on the caller's up-front size check to have
+ * accounted for every datum -- the same shape of bug as the ab_server stack write (Risk 7).
+ */
+int encode_data(uint8_t *data, int *index, int buf_size, int val) {
+    int needed = (val <= 254) ? 1 : 3;
+
+    if(*index < 0 || needed > buf_size - *index) {
+        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, 0, "Encoded PCCC address needs %d more bytes than the %d byte buffer holds!",
+               needed, buf_size);
+        return PLCTAG_ERR_TOO_SMALL;
+    }
+
     if(val <= 254) {
         data[*index] = (uint8_t)val;
         *index = *index + 1;
@@ -1377,6 +1237,8 @@ void encode_data(uint8_t *data, int *index, int val) {
         data[*index + 2] = (uint8_t)((val >> 8) & 0xff);
         *index = *index + 3;
     }
+
+    return PLCTAG_STATUS_OK;
 }
 
 
@@ -1402,19 +1264,22 @@ void encode_data(uint8_t *data, int *index, int val) {
  * DH+ responses arrive behind a connected CPF header, everything else behind an
  * unconnected one.
  */
-int pccc_check_response_header(ab_tag_p tag, bool is_dhp) {
+int pccc_check_response_header(ab_tag_p tag, uint8_t **pccc_reply) {
     int min_size = 0;
     pccc_cmd_resp *pccc_cmd = NULL;
+    bool is_dhp = false;
 
     if(!tag || !tag->req) {
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, (tag ? tag->tag_id : 0), "Called without a request in flight!");
         return PLCTAG_ERR_NULL_PTR;
     }
 
+    is_dhp = (tag->session->is_dhp != 0);
+
     if(is_dhp) {
-        min_size = (int)(sizeof(eip_cpf_co_header) + sizeof(pccc_dhp_cmd_resp));
+        min_size = (int)sizeof(pccc_dhp_cmd_resp);
     } else {
-        min_size = (int)(sizeof(eip_cpf_uc_header) + sizeof(cip_pccc_resp) + sizeof(pccc_cmd_resp));
+        min_size = (int)((int)(pccc_reply_prefix_size(tag) + sizeof(pccc_cmd_resp)));
     }
 
     if(tag->req->request_size < min_size) {
@@ -1425,7 +1290,7 @@ int pccc_check_response_header(ab_tag_p tag, bool is_dhp) {
     }
 
     if(is_dhp) {
-        pccc_dhp_cmd_resp *dhp_resp = (pccc_dhp_cmd_resp *)((eip_cpf_co_header *)(tag->req->data) + 1);
+        pccc_dhp_cmd_resp *dhp_resp = (pccc_dhp_cmd_resp *)(tag->req->data);
 
         /* we sent this to dhp_dest from node zero, so the answer has to come back the other way. */
         if(!tag->session) {
@@ -1444,7 +1309,7 @@ int pccc_check_response_header(ab_tag_p tag, bool is_dhp) {
         /* the DH+ command response has no CIP PCCC header, so the TNS is all that is left. */
         pccc_cmd = (pccc_cmd_resp *)(&dhp_resp->pccc_command);
     } else {
-        cip_pccc_resp *cip_pccc = (cip_pccc_resp *)((eip_cpf_uc_header *)(tag->req->data) + 1);
+        cip_pccc_resp *cip_pccc = (cip_pccc_resp *)(tag->req->data);
 
         /*
          * The reply code is the PCCC-layer echo of the service we asked for.  Everything after
@@ -1469,6 +1334,14 @@ int pccc_check_response_header(ab_tag_p tag, bool is_dhp) {
             return PLCTAG_ERR_BAD_DATA;
         }
 
+        if(cip_pccc->general_status != AB_EIP_OK) {
+            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "PCCC command failed, response code: (%d) %s",
+                   cip_pccc->general_status,
+                   decode_cip_error_short(&cip_pccc->general_status,
+                                          cip_error_data_size(&cip_pccc->general_status, tag->req->data + tag->req->request_size)));
+            return PLCTAG_ERR_REMOTE_ERR;
+        }
+
         pccc_cmd = (pccc_cmd_resp *)(cip_pccc + 1);
     }
 
@@ -1477,6 +1350,101 @@ int pccc_check_response_header(ab_tag_p tag, bool is_dhp) {
                (unsigned int)le2h16(pccc_cmd->pccc_seq_num), (unsigned int)tag->req_pccc_seq_num);
         return PLCTAG_ERR_BAD_DATA;
     }
+
+    if(pccc_reply) { *pccc_reply = (uint8_t *)pccc_cmd; }
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/*
+ * Write what goes in front of the PCCC command: Execute PCCC (0x4B) with our requester ID
+ * through CIP, or the DH+ routing words through a DH+ bridge.  Returns where the command starts.
+ */
+uint8_t *pccc_write_prefix(ab_tag_p tag, uint8_t *buf) {
+    if(tag->session->is_dhp) {
+        pccc_dhp_routing_header *dhp = (pccc_dhp_routing_header *)buf;
+
+        dhp->dest_link = h2le16(0);
+        dhp->dest_node = h2le16(tag->session->dhp_dest);
+        dhp->src_link = h2le16(0);
+        dhp->src_node = h2le16(0);
+
+        return (uint8_t *)(dhp + 1);
+    } else {
+        cip_pccc_req *cip_pccc = (cip_pccc_req *)buf;
+
+        cip_pccc->service_code = AB_EIP_CMD_PCCC_EXECUTE;
+        cip_pccc->req_path_size = 2;
+        cip_pccc->req_path[0] = 0x20;
+        cip_pccc->req_path[1] = 0x67;
+        cip_pccc->req_path[2] = 0x24;
+        cip_pccc->req_path[3] = 0x01;
+        cip_pccc->request_id_size = 7;
+        cip_pccc->vendor_id = h2le16(AB_EIP_VENDOR_ID);
+        cip_pccc->vendor_serial_number = h2le32(AB_EIP_VENDOR_SN);
+
+        return (uint8_t *)(cip_pccc + 1);
+    }
+}
+
+
+size_t pccc_prefix_size(ab_tag_p tag) {
+    return tag->session->is_dhp ? sizeof(pccc_dhp_routing_header) : sizeof(cip_pccc_req);
+}
+
+
+size_t pccc_reply_prefix_size(ab_tag_p tag) {
+    return tag->session->is_dhp ? sizeof(pccc_dhp_routing_header) : sizeof(cip_pccc_resp);
+}
+
+
+/*
+ * PCCC has no fragmented services, so a tag too large for one request is moved in several,
+ * each addressed at the element where the one before it stopped.  That needs whole elements
+ * of a known size: a data file is one dimension of fixed-size elements.  A bit or a
+ * sub-element is not an element boundary, so such a tag must fit in one request.
+ */
+static bool pccc_can_split(ab_tag_p tag) { return !tag->is_bit && tag->pccc_addr.sub_element < 0 && tag->elem_size > 0; }
+
+
+/* the address of the first element the next request moves: the tag's own, past what is done. */
+static plctag_error_code_t pccc_encode_fragment_name(ab_tag_p tag, uint8_t *name, int *name_size) {
+    pccc_addr_t addr = tag->pccc_addr;
+
+    if(pccc_can_split(tag)) { addr.element += tag->offset / tag->elem_size; }
+
+    if(tag->plc_type == AB_PLC_PLC5) { return (plctag_error_code_t)plc5_encode_address(name, name_size, MAX_TAG_NAME, &addr); }
+
+    return (plctag_error_code_t)slc_encode_address(name, name_size, MAX_TAG_NAME, &addr);
+}
+
+
+/*
+ * How many data bytes the next request moves, given space bytes of room for data: the rest of
+ * the tag if it fits, otherwise as many whole elements as fit.  The SLC transfer size and the
+ * PLC/5 size byte are one byte, so never more than 255.
+ */
+static plctag_error_code_t pccc_fragment_size(ab_tag_p tag, int32_t space, int32_t *data_size) {
+    int32_t remaining = (int32_t)(tag->size - tag->offset);
+
+    if(space > UINT8_MAX) { space = UINT8_MAX; }
+
+    if(remaining <= space) {
+        *data_size = remaining;
+        return PLCTAG_STATUS_OK;
+    }
+
+    if(!pccc_can_split(tag) || space < tag->elem_size) {
+        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
+               "Tag data (%d bytes left) does not fit in a request (%d bytes) and cannot be split!", (int)remaining, (int)space);
+        return PLCTAG_ERR_TOO_LARGE;
+    }
+
+    *data_size = space - (space % tag->elem_size);
+
+    pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "Moving %d of the %d bytes left in this request.", (int)*data_size,
+           (int)remaining);
 
     return PLCTAG_STATUS_OK;
 }
@@ -1487,7 +1455,8 @@ int pccc_check_response_header(ab_tag_p tag, bool is_dhp) {
  *
  * get the tag status.
  */
-int pccc_tag_status(ab_tag_p tag) {
+int pccc_tag_status(plc_tag_p tag_arg) {
+    ab_tag_p tag = (ab_tag_p)tag_arg;
     if(!tag->session) {
         /* this is not OK.  This is fatal! */
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, 0, "returning PLCTAG_ERR_CREATE (no session)");
@@ -1509,7 +1478,8 @@ int pccc_tag_status(ab_tag_p tag) {
 }
 
 
-int pccc_tag_tickler(ab_tag_p tag) {
+int pccc_tag_tickler(plc_tag_p tag_arg) {
+    ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
     pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_SPEW, 0, "Starting.");
@@ -1530,7 +1500,7 @@ int pccc_tag_tickler(ab_tag_p tag) {
             /* first read done */
             if(tag->first_read) {
                 tag->first_read = 0;
-                tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_CREATED, PLCTAG_STATUS_OK);
+                tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_CREATED, (int8_t)rc);
             }
 
             pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, 0, "Read complete with status %s.", plc_tag_decode_error(tag->status));
@@ -1570,13 +1540,17 @@ int pccc_tag_tickler(ab_tag_p tag) {
  * Start a PCCC tag read (PLC5).
  */
 
-int pccc_tag_read_start(ab_tag_p tag) {
+int pccc_tag_read_start(plc_tag_p tag_arg) {
+    ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
-    uint16_t conn_seq_id = (uint16_t)(session_get_new_seq_id(tag->session));
+    uint16_t conn_seq_id = session_get_new_seq_id(tag->session);
     ab_request_p req = NULL;
     uint8_t *data = NULL;
     uint8_t *embed_start = NULL;
     int cip_payload_space = session_get_available_cip_payload_space(tag->session);
+    uint8_t name[MAX_TAG_NAME] = {0};
+    int name_size = 0;
+    int32_t data_size = 0;
 
     /* remember the TNS so pccc_check_response_header() can match the reply to this request. */
     tag->req_pccc_seq_num = conn_seq_id;
@@ -1595,7 +1569,7 @@ int pccc_tag_read_start(ab_tag_p tag) {
         tag->read_in_progress = 1;
 
         /* calculate response overhead and available payload space */
-        int response_overhead = sizeof(cip_pccc_resp) + sizeof(pccc_cmd_resp);
+        int response_overhead = (int)(pccc_reply_prefix_size(tag) + sizeof(pccc_cmd_resp));
         int response_payload_space = cip_payload_space - response_overhead;
 
         if(response_payload_space < 0) {
@@ -1607,25 +1581,23 @@ int pccc_tag_read_start(ab_tag_p tag) {
             break;
         }
 
-        if(response_payload_space < tag->size) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                   "Tag size (%d bytes) exceeds available response data space (%d bytes). PCCC does not support fragmentation.",
-                   tag->size, response_payload_space);
+        /* the part of the tag this request reads, starting at tag->offset. */
+        if((rc = pccc_encode_fragment_name(tag, name, &name_size)) != PLCTAG_STATUS_OK
+           || (rc = pccc_fragment_size(tag, response_payload_space, &data_size)) != PLCTAG_STATUS_OK) {
             tag->read_in_progress = 0;
-            rc = PLCTAG_ERR_TOO_LARGE;
             break;
         }
 
         /* calculate request overhead */
         int request_overhead =
-            (int)sizeof(cip_pccc_req)
+            (int)pccc_prefix_size(tag)
             + (tag->plc_type == AB_PLC_PLC5 ? (int)sizeof(plc5_pccc_read_cmd_req) : (int)sizeof(slc_pccc_read_cmd_req))
-            + tag->encoded_name_size + 1;
+            + name_size + 1;
 
         pdebug(
             DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id,
             "PLC5 request overhead: CIP/PCCC header size %zu, PCCC read command header size %zu, encoded_name=%d, data_size=1, total=%d bytes",
-            sizeof(cip_pccc_req), sizeof(plc5_pccc_read_cmd_req), tag->encoded_name_size, request_overhead);
+            pccc_prefix_size(tag), sizeof(plc5_pccc_read_cmd_req), name_size, request_overhead);
 
         int request_payload_space = cip_payload_space - request_overhead;
 
@@ -1639,7 +1611,7 @@ int pccc_tag_read_start(ab_tag_p tag) {
         }
 
         /* create the request */
-        rc = session_create_request(tag->session, tag->tag_id, &req);
+        rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
         if(rc != PLCTAG_STATUS_OK) {
             pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request.  rc=%d", rc);
             break;
@@ -1658,24 +1630,11 @@ int pccc_tag_read_start(ab_tag_p tag) {
         }
 
         /* point the struct pointers to the buffer */
-        eip_cpf_uc_header *cip_req = (eip_cpf_uc_header *)(req->data);
-        cip_pccc_req *cip_pccc = (cip_pccc_req *)(cip_req + 1);
-        embed_start = (uint8_t *)(&cip_pccc->service_code);
-
-        /* fill in CIP/PCCC header fields */
-        cip_pccc->service_code = AB_EIP_CMD_PCCC_EXECUTE;
-        cip_pccc->req_path_size = 2;
-        cip_pccc->req_path[0] = 0x20;
-        cip_pccc->req_path[1] = 0x67;
-        cip_pccc->req_path[2] = 0x24;
-        cip_pccc->req_path[3] = 0x01;
-
-        cip_pccc->request_id_size = 7;
-        cip_pccc->vendor_id = h2le16(AB_EIP_VENDOR_ID);
-        cip_pccc->vendor_serial_number = h2le32(AB_EIP_VENDOR_SN);
+        uint8_t *cmd_start = pccc_write_prefix(tag, req->data);
+        embed_start = req->data;
 
         if(tag->plc_type == AB_PLC_PLC5) {
-            plc5_pccc_read_cmd_req *pccc_cmd = (plc5_pccc_read_cmd_req *)(cip_pccc + 1);
+            plc5_pccc_read_cmd_req *pccc_cmd = (plc5_pccc_read_cmd_req *)cmd_start;
 
             /* fill in PCCC command fields */
             pccc_cmd->pccc_command = AB_EIP_PCCC_TYPED_CMD;
@@ -1683,31 +1642,31 @@ int pccc_tag_read_start(ab_tag_p tag) {
             pccc_cmd->pccc_seq_num = h2le16(conn_seq_id);
             pccc_cmd->pccc_function = AB_EIP_PLC5_RANGE_READ_FUNC;
             pccc_cmd->pccc_offset = h2le16(0);
-            pccc_cmd->pccc_transfer_size = h2le16((uint16_t)(tag->size / 2)); /* size in words */
+            pccc_cmd->pccc_transfer_size = h2le16((uint16_t)(data_size / 2)); /* size in words */
 
             /* point data pointer just past the fixed data fields */
             data = (uint8_t *)(pccc_cmd + 1);
         } else {
-            slc_pccc_read_cmd_req *pccc_cmd = (slc_pccc_read_cmd_req *)(cip_pccc + 1);
+            slc_pccc_read_cmd_req *pccc_cmd = (slc_pccc_read_cmd_req *)cmd_start;
 
             /* fill in PCCC command fields */
             pccc_cmd->pccc_command = AB_EIP_PCCC_TYPED_CMD;
             pccc_cmd->pccc_status = 0;
             pccc_cmd->pccc_seq_num = h2le16(conn_seq_id);
             pccc_cmd->pccc_function = AB_EIP_SLC_RANGE_READ_FUNC;
-            pccc_cmd->pccc_transfer_size = (uint8_t)tag->size; /* size in bytes */
+            pccc_cmd->pccc_transfer_size = (uint8_t)data_size; /* size in bytes */
 
             /* point data pointer just past the fixed data fields */
             data = (uint8_t *)(pccc_cmd + 1);
         }
 
         /* copy encoded tag name into the request */
-        mem_copy(data, tag->encoded_name, tag->encoded_name_size);
-        data += tag->encoded_name_size;
+        mem_copy(data, name, name_size);
+        data += name_size;
 
         if(tag->plc_type == AB_PLC_PLC5) {
             /* add data size byte */
-            *data = (uint8_t)(tag->size);
+            *data = (uint8_t)data_size;
             data++;
         }
 
@@ -1720,21 +1679,12 @@ int pccc_tag_read_start(ab_tag_p tag) {
         ptrdiff_t cip_request_size = (ptrdiff_t)(data - embed_start);
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "PCCC request CIP data length: %td bytes.", cip_request_size);
 
-        /* fill in Common Packet Format fields */
-        cip_req->cpf_item_count = h2le16(2);
-        cip_req->cpf_nai_item_type = h2le16(AB_EIP_ITEM_NAI);
-        cip_req->cpf_nai_item_length = h2le16(0);
-        cip_req->cpf_udi_item_type = h2le16(AB_EIP_ITEM_UDI);
-        cip_req->cpf_udi_item_length = h2le16((uint16_t)cip_request_size);
 
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "PCCC request CPF UDI item length: %u bytes.",
-               le2h16(cip_req->cpf_udi_item_length));
 
-        cip_req->router_timeout = h2le16(1);
-        cip_req->encap_command = h2le16(AB_EIP_UNCONNECTED_SEND);
 
         /* set request size */
-        req->request_size = (int)calculated_request_size;
+        req->request_size = (int)cip_request_size;
+        req->connected = (tag->session->is_dhp != 0); /* DH+ goes over the bridge's connection. */
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "PCCC request size set to %d bytes.", req->request_size);
 
         /* debug: dump request data */
@@ -1753,7 +1703,7 @@ int pccc_tag_read_start(ab_tag_p tag) {
 
     /* set tag->req if successful, else clean up */
     if(rc == PLCTAG_STATUS_OK) {
-        critical_block(tag->api_mutex) {
+        critical_block(&tag->api_mutex) {
             if(tag->req) {
                 pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Request already set! This should not happen!");
                 rc = PLCTAG_ERR_BAD_DATA;
@@ -1780,15 +1730,17 @@ int pccc_tag_read_start(ab_tag_p tag) {
 /*
  * check_read_status
  *
- * NOTE that we can have only one outstanding request because PCCC
- * does not support fragments.
+ * One request is in flight at a time.  A tag too large for one is read in several, each
+ * started here when the one before it is in.
  */
 int pccc_check_read_status(ab_tag_p tag) {
     int rc = PLCTAG_STATUS_OK;
+    pccc_cmd_resp *pccc_cmd = NULL;
+    ptrdiff_t remaining = (ptrdiff_t)(tag->size - tag->offset);
 
     pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_SPEW, tag->tag_id, "Starting");
 
-    rc = pccc_check_response_header(tag, false);
+    rc = pccc_check_response_header(tag, (uint8_t **)&pccc_cmd);
     if(rc != PLCTAG_STATUS_OK) {
         ab_tag_abort_request(tag);
         tag->read_in_progress = 0;
@@ -1796,56 +1748,57 @@ int pccc_check_read_status(ab_tag_p tag) {
         return rc;
     }
 
-    /* get the header pointers */
-    eip_cpf_uc_header *eip_cpf = (eip_cpf_uc_header *)(tag->req->data);
-    cip_pccc_resp *cip_pccc = (cip_pccc_resp *)(eip_cpf + 1);
-    pccc_cmd_resp *pccc_cmd = (pccc_cmd_resp *)(cip_pccc + 1);
-
     uint8_t *data = (uint8_t *)(pccc_cmd + 1);
     uint8_t *data_end = tag->req->data + tag->req->request_size;
 
     /* fake exceptions */
     do {
-        if(cip_pccc->general_status != AB_EIP_OK) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "PCCC command failed, response code: (%d) %s",
-                   cip_pccc->general_status,
-                   decode_cip_error_long((uint8_t *)&(cip_pccc->general_status),
-                                         cip_error_data_size((uint8_t *)&(cip_pccc->general_status), data_end)));
-            rc = PLCTAG_ERR_REMOTE_ERR;
-            break;
-        }
-
         if(pccc_cmd->pccc_status != AB_EIP_OK) {
             pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "PCCC command failed, response code: %d - %s",
                    pccc_cmd->pccc_status,
                    pccc_decode_error(&pccc_cmd->pccc_status, cip_error_data_size(&pccc_cmd->pccc_status, data_end)));
-            rc = PLCTAG_ERR_REMOTE_ERR;
+            rc = pccc_status_to_rc(&pccc_cmd->pccc_status, cip_error_data_size(&pccc_cmd->pccc_status, data_end));
             break;
         }
 
-        /* did we get the right amount of data? */
-        if((data_end - data) != (ptrdiff_t)tag->size) {
-            if((data_end - data) > (ptrdiff_t)tag->size) {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                       "Too much data received!  Expected %d bytes but got %d bytes!", tag->size, (int)(data_end - data));
-                rc = PLCTAG_ERR_TOO_LARGE;
-            } else {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                       "Too little data received!  Expected %d bytes but got %d bytes!", tag->size, (int)(data_end - data));
-                rc = PLCTAG_ERR_TOO_SMALL;
-            }
+        /*
+         * did we get the right amount of data?  Less than the rest is fine only in whole
+         * elements of a tag that can be split: the next request starts where this one stopped.
+         */
+        if((data_end - data) > remaining) {
+            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Too much data received!  Expected %d bytes but got %d bytes!",
+                   (int)remaining, (int)(data_end - data));
+            rc = PLCTAG_ERR_TOO_LARGE;
+            break;
+        }
+
+        if((data_end - data) < remaining
+           && ((data_end - data) <= 0 || !pccc_can_split(tag) || ((data_end - data) % tag->elem_size) != 0)) {
+            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
+                   "Too little data received!  Expected %d bytes but got %d bytes!", (int)remaining, (int)(data_end - data));
+            rc = PLCTAG_ERR_TOO_SMALL;
             break;
         }
 
         /* copy data into the tag. */
-        mem_copy(tag->data, data, (int)(data_end - data));
+        mem_copy(tag->data + tag->offset, data, (int)(data_end - data));
+        tag->offset += (int)(data_end - data);
 
         rc = PLCTAG_STATUS_OK;
     } while(0);
 
-    ab_tag_abort_request(tag);
+    ab_tag_abort_request_only(tag);
+
+    /* more of the tag to read: start the next request. */
+    if(rc == PLCTAG_STATUS_OK && tag->offset < tag->size) {
+        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "Read %d of %d bytes, reading the next part.", tag->offset,
+               tag->size);
+        rc = pccc_tag_read_start((plc_tag_p)tag);
+        if(rc == PLCTAG_STATUS_PENDING) { return rc; }
+    }
 
     /* Read is complete whether it succeeded or failed */
+    tag->offset = 0;
     tag->read_in_progress = 0;
     tag->read_complete = 1;
 
@@ -1855,13 +1808,17 @@ int pccc_check_read_status(ab_tag_p tag) {
 }
 
 
-int pccc_tag_write_start(ab_tag_p tag) {
+int pccc_tag_write_start(plc_tag_p tag_arg) {
+    ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
     ab_request_p req = NULL;
-    uint16_t conn_seq_id = (uint16_t)(session_get_new_seq_id(tag->session));
+    uint16_t conn_seq_id = session_get_new_seq_id(tag->session);
     uint8_t *data = NULL;
     uint8_t *embed_start = NULL;
-    size_t overhead, data_per_packet;
+    size_t overhead;
+    uint8_t name[MAX_TAG_NAME] = {0};
+    int name_size = 0;
+    int32_t data_size = 0;
 
     /* remember the TNS so pccc_check_response_header() can match the reply to this request. */
     tag->req_pccc_seq_num = conn_seq_id;
@@ -1887,10 +1844,16 @@ int pccc_tag_write_start(ab_tag_p tag) {
 
         tag->write_in_progress = 1;
 
+        /* the address of the first element this request writes, starting at tag->offset. */
+        if((rc = pccc_encode_fragment_name(tag, name, &name_size)) != PLCTAG_STATUS_OK) {
+            tag->write_in_progress = 0;
+            break;
+        }
+
         /* How much overhead? */
-        overhead = sizeof(cip_pccc_req)
+        overhead = pccc_prefix_size(tag)
                    + (tag->plc_type == AB_PLC_PLC5 ? sizeof(plc5_pccc_write_cmd_req) : sizeof(slc_pccc_write_cmd_req))
-                   + (size_t)(unsigned int)tag->encoded_name_size + 1;
+                   + (size_t)(unsigned int)name_size + 1;
 
         int session_payload_space = session_get_available_cip_payload_space(tag->session);
 
@@ -1905,8 +1868,8 @@ int pccc_tag_write_start(ab_tag_p tag) {
         /*
          * The payload space comes from the connection size the PLC negotiated in the
          * ForwardOpen response, so it can be smaller than our overhead.  Compare before
-         * subtracting: data_per_packet is unsigned, so an underflow here would wrap to a
-         * huge value that passes every check below.
+         * subtracting: overhead is unsigned, so an underflow here would wrap to a huge
+         * value that passes every check below.
          */
         if((size_t)session_payload_space <= overhead) {
             pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
@@ -1917,19 +1880,15 @@ int pccc_tag_write_start(ab_tag_p tag) {
             break;
         }
 
-        data_per_packet = (size_t)session_payload_space - overhead;
-
-        if(data_per_packet < (size_t)tag->size) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                   "Tag size is %d, write overhead is %zu, and write data per packet is %zu.", tag->size, overhead,
-                   data_per_packet);
+        /* the part of the tag this request writes. */
+        if((rc = pccc_fragment_size(tag, (int32_t)((size_t)session_payload_space - overhead), &data_size))
+           != PLCTAG_STATUS_OK) {
             tag->write_in_progress = 0;
-            rc = PLCTAG_ERR_TOO_LARGE;
             break;
         }
 
         /* get a request buffer */
-        rc = session_create_request(tag->session, tag->tag_id, &req);
+        rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
         if(rc != PLCTAG_STATUS_OK) {
             pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request.  rc=%d", rc);
             tag->write_in_progress = 0;
@@ -1937,56 +1896,43 @@ int pccc_tag_write_start(ab_tag_p tag) {
         }
 
         /* point the struct pointers to the buffer */
-        eip_cpf_uc_header *cip_req = (eip_cpf_uc_header *)(req->data);
-        cip_pccc_req *cip_pccc = (cip_pccc_req *)(cip_req + 1);
-        embed_start = (uint8_t *)(&cip_pccc->service_code);
-
-        /* fill in CIP/PCCC header fields */
-        cip_pccc->service_code = AB_EIP_CMD_PCCC_EXECUTE;
-        cip_pccc->req_path_size = 2;
-        cip_pccc->req_path[0] = 0x20;
-        cip_pccc->req_path[1] = 0x67;
-        cip_pccc->req_path[2] = 0x24;
-        cip_pccc->req_path[3] = 0x01;
-
-        cip_pccc->request_id_size =
-            (uint8_t)(sizeof(cip_pccc->request_id_size) + sizeof(cip_pccc->vendor_id) + sizeof(cip_pccc->vendor_serial_number));
-        cip_pccc->vendor_id = h2le16(AB_EIP_VENDOR_ID);
-        cip_pccc->vendor_serial_number = h2le32(AB_EIP_VENDOR_SN);
+        uint8_t *cmd_start = pccc_write_prefix(tag, req->data);
+        embed_start = req->data;
 
         /* fill in PCCC command fields */
         if(tag->plc_type == AB_PLC_PLC5) {
-            plc5_pccc_write_cmd_req *pccc_cmd = (plc5_pccc_write_cmd_req *)(cip_pccc + 1);
+            plc5_pccc_write_cmd_req *pccc_cmd = (plc5_pccc_write_cmd_req *)cmd_start;
 
             pccc_cmd->pccc_command = AB_EIP_PCCC_TYPED_CMD;
             pccc_cmd->pccc_status = 0;
             pccc_cmd->pccc_seq_num = h2le16(conn_seq_id);
             pccc_cmd->pccc_function = AB_EIP_PLC5_RANGE_WRITE_FUNC;
             pccc_cmd->pccc_offset = h2le16(0);
-            pccc_cmd->pccc_transfer_size = h2le16((uint16_t)(tag->size / 2));  // size is in bytes, PCCC transfer size is in words
+            pccc_cmd->pccc_transfer_size = h2le16((uint16_t)(data_size / 2));  // size is in bytes, PCCC transfer size is in words
 
             /* point data pointer just past the fixed data fields */
             data = (uint8_t *)(pccc_cmd + 1);
         } else {
-            slc_pccc_write_cmd_req *pccc_cmd = (slc_pccc_write_cmd_req *)(cip_pccc + 1);
+            slc_pccc_write_cmd_req *pccc_cmd = (slc_pccc_write_cmd_req *)cmd_start;
 
             pccc_cmd->pccc_command = AB_EIP_PCCC_TYPED_CMD;
             pccc_cmd->pccc_status = 0;
             pccc_cmd->pccc_seq_num = h2le16(conn_seq_id);
             pccc_cmd->pccc_function = AB_EIP_SLC_RANGE_WRITE_FUNC;
-            pccc_cmd->pccc_transfer_size = (uint8_t)tag->size; /* size in bytes */
+            pccc_cmd->pccc_transfer_size = (uint8_t)data_size; /* size in bytes */
 
             /* point data pointer just past the fixed data fields */
             data = (uint8_t *)(pccc_cmd + 1);
         }
 
         /* copy encoded tag name into the request */
-        mem_copy(data, tag->encoded_name, tag->encoded_name_size);
-        data += tag->encoded_name_size;
+        mem_copy(data, name, name_size);
+        data += name_size;
 
         /* now copy the data to write */
-        mem_copy(data, tag->data, tag->size);
-        data += tag->size;
+        mem_copy(data, tag->data + tag->offset, data_size);
+        data += data_size;
+        tag->offset += data_size;
 
         /* debug: request full data length */
         ptrdiff_t calculated_request_size = (ptrdiff_t)(data - req->data);
@@ -2002,21 +1948,12 @@ int pccc_tag_write_start(ab_tag_p tag) {
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "PCCC write request CIP data length: %td bytes.",
                cip_request_size);
 
-        /* fill in Common Packet Format fields */
-        cip_req->cpf_item_count = h2le16(2);
-        cip_req->cpf_nai_item_type = h2le16(AB_EIP_ITEM_NAI);
-        cip_req->cpf_nai_item_length = h2le16(0);
-        cip_req->cpf_udi_item_type = h2le16(AB_EIP_ITEM_UDI);
-        cip_req->cpf_udi_item_length = h2le16((uint16_t)cip_request_size);
 
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "PCCC write request CPF UDI item length: %u bytes.",
-               le2h16(cip_req->cpf_udi_item_length));
 
-        cip_req->router_timeout = h2le16(1);
-        cip_req->encap_command = h2le16(AB_EIP_UNCONNECTED_SEND);
 
         /* set request size */
-        req->request_size = (int)calculated_request_size;
+        req->request_size = (int)cip_request_size;
+        req->connected = (tag->session->is_dhp != 0); /* DH+ goes over the bridge's connection. */
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "PCCC write request size set to %d bytes.", req->request_size);
 
         /* add request to session */
@@ -2031,7 +1968,7 @@ int pccc_tag_write_start(ab_tag_p tag) {
 
     /* set tag->req if successful, else clean up */
     if(rc == PLCTAG_STATUS_OK) {
-        critical_block(tag->api_mutex) {
+        critical_block(&tag->api_mutex) {
             if(tag->req) {
                 pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Request already set! This should not happen!");
                 rc = PLCTAG_ERR_BAD_DATA;
@@ -2058,7 +1995,7 @@ int pccc_tag_write_start(ab_tag_p tag) {
 int plc5_tag_write_bit_start(ab_tag_p tag) {
     int rc = PLCTAG_STATUS_OK;
     ab_request_p req = NULL;
-    uint16_t conn_seq_id = (uint16_t)(session_get_new_seq_id(tag->session));
+    uint16_t conn_seq_id = session_get_new_seq_id(tag->session);
     uint8_t *data = NULL;
     uint8_t *embed_start = NULL;
     size_t overhead, data_per_packet;
@@ -2080,7 +2017,7 @@ int plc5_tag_write_bit_start(ab_tag_p tag) {
         tag->write_in_progress = 1;
 
         /* How much overhead? */
-        overhead = sizeof(cip_pccc_req) + sizeof(plc5_pccc_write_cmd_req) + (size_t)(unsigned int)tag->encoded_name_size + 1;
+        overhead = pccc_prefix_size(tag) + sizeof(plc5_pccc_write_cmd_req) + (size_t)(unsigned int)tag->encoded_name_size + 1;
 
         int session_payload_space = session_get_available_cip_payload_space(tag->session);
 
@@ -2119,7 +2056,7 @@ int plc5_tag_write_bit_start(ab_tag_p tag) {
         }
 
         /* get a request buffer */
-        rc = session_create_request(tag->session, tag->tag_id, &req);
+        rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
         if(rc != PLCTAG_STATUS_OK) {
             pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request.  rc=%d", rc);
             tag->write_in_progress = 0;
@@ -2127,23 +2064,9 @@ int plc5_tag_write_bit_start(ab_tag_p tag) {
         }
 
         /* point the struct pointers to the buffer */
-        eip_cpf_uc_header *cip_req = (eip_cpf_uc_header *)(req->data);
-        cip_pccc_req *cip_pccc = (cip_pccc_req *)(cip_req + 1);
-        pccc_rmw_cmd_req *pccc_cmd = (pccc_rmw_cmd_req *)(cip_pccc + 1);
-        embed_start = (uint8_t *)(&cip_pccc->service_code);
-
-        /* fill in CIP/PCCC header fields */
-        cip_pccc->service_code = AB_EIP_CMD_PCCC_EXECUTE;
-        cip_pccc->req_path_size = 2;
-        cip_pccc->req_path[0] = 0x20;
-        cip_pccc->req_path[1] = 0x67;
-        cip_pccc->req_path[2] = 0x24;
-        cip_pccc->req_path[3] = 0x01;
-
-        cip_pccc->request_id_size =
-            (uint8_t)(sizeof(cip_pccc->request_id_size) + sizeof(cip_pccc->vendor_id) + sizeof(cip_pccc->vendor_serial_number));
-        cip_pccc->vendor_id = h2le16(AB_EIP_VENDOR_ID);
-        cip_pccc->vendor_serial_number = h2le32(AB_EIP_VENDOR_SN);
+        uint8_t *cmd_start = pccc_write_prefix(tag, req->data);
+        embed_start = req->data;
+        pccc_rmw_cmd_req *pccc_cmd = (pccc_rmw_cmd_req *)cmd_start;
 
         /* fill in PCCC command fields */
         pccc_cmd->pccc_command = AB_EIP_PCCC_TYPED_CMD;
@@ -2203,21 +2126,12 @@ int plc5_tag_write_bit_start(ab_tag_p tag) {
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "PCCC write request CIP data length: %td bytes.",
                cip_request_size);
 
-        /* fill in Common Packet Format fields */
-        cip_req->cpf_item_count = h2le16(2);
-        cip_req->cpf_nai_item_type = h2le16(AB_EIP_ITEM_NAI);
-        cip_req->cpf_nai_item_length = h2le16(0);
-        cip_req->cpf_udi_item_type = h2le16(AB_EIP_ITEM_UDI);
-        cip_req->cpf_udi_item_length = h2le16((uint16_t)cip_request_size);
 
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "PCCC write request CPF UDI item length: %u bytes.",
-               le2h16(cip_req->cpf_udi_item_length));
 
-        cip_req->router_timeout = h2le16(1);
-        cip_req->encap_command = h2le16(AB_EIP_UNCONNECTED_SEND);
 
         /* set request size */
-        req->request_size = (int)calculated_request_size;
+        req->request_size = (int)cip_request_size;
+        req->connected = (tag->session->is_dhp != 0); /* DH+ goes over the bridge's connection. */
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "PCCC write request size set to %d bytes.", req->request_size);
 
         /* add request to session */
@@ -2232,7 +2146,7 @@ int plc5_tag_write_bit_start(ab_tag_p tag) {
 
     /* set tag->req if successful, else clean up */
     if(rc == PLCTAG_STATUS_OK) {
-        critical_block(tag->api_mutex) {
+        critical_block(&tag->api_mutex) {
             if(tag->req) {
                 pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Request already set! This should not happen!");
                 rc = PLCTAG_ERR_BAD_DATA;
@@ -2260,7 +2174,7 @@ int plc5_tag_write_bit_start(ab_tag_p tag) {
 int slc_tag_write_bit_start(ab_tag_p tag) {
     int rc = PLCTAG_STATUS_OK;
     ab_request_p req = NULL;
-    uint16_t conn_seq_id = (uint16_t)(session_get_new_seq_id(tag->session));
+    uint16_t conn_seq_id = session_get_new_seq_id(tag->session);
     uint8_t *data = NULL;
     uint8_t *embed_start = NULL;
     size_t overhead, data_per_packet;
@@ -2290,7 +2204,7 @@ int slc_tag_write_bit_start(ab_tag_p tag) {
         tag->write_in_progress = 1;
 
         /* How much overhead? */
-        overhead = sizeof(cip_pccc_req) + sizeof(slc_pccc_write_cmd_req) + (size_t)(unsigned int)tag->encoded_name_size + 1;
+        overhead = pccc_prefix_size(tag) + sizeof(slc_pccc_write_cmd_req) + (size_t)(unsigned int)tag->encoded_name_size + 1;
 
         int session_payload_space = session_get_available_cip_payload_space(tag->session);
 
@@ -2329,7 +2243,7 @@ int slc_tag_write_bit_start(ab_tag_p tag) {
         }
 
         /* get a request buffer */
-        rc = session_create_request(tag->session, tag->tag_id, &req);
+        rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
         if(rc != PLCTAG_STATUS_OK) {
             pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request.  rc=%d", rc);
             tag->write_in_progress = 0;
@@ -2337,23 +2251,9 @@ int slc_tag_write_bit_start(ab_tag_p tag) {
         }
 
         /* point the struct pointers to the buffer */
-        eip_cpf_uc_header *cip_req = (eip_cpf_uc_header *)(req->data);
-        cip_pccc_req *cip_pccc = (cip_pccc_req *)(cip_req + 1);
-        pccc_rmw_cmd_req *pccc_cmd = (pccc_rmw_cmd_req *)(cip_pccc + 1);
-        embed_start = (uint8_t *)(&cip_pccc->service_code);
-
-        /* fill in CIP/PCCC header fields */
-        cip_pccc->service_code = AB_EIP_CMD_PCCC_EXECUTE;
-        cip_pccc->req_path_size = 2;
-        cip_pccc->req_path[0] = 0x20;
-        cip_pccc->req_path[1] = 0x67;
-        cip_pccc->req_path[2] = 0x24;
-        cip_pccc->req_path[3] = 0x01;
-
-        cip_pccc->request_id_size =
-            (uint8_t)(sizeof(cip_pccc->request_id_size) + sizeof(cip_pccc->vendor_id) + sizeof(cip_pccc->vendor_serial_number));
-        cip_pccc->vendor_id = h2le16(AB_EIP_VENDOR_ID);
-        cip_pccc->vendor_serial_number = h2le32(AB_EIP_VENDOR_SN);
+        uint8_t *cmd_start = pccc_write_prefix(tag, req->data);
+        embed_start = req->data;
+        pccc_rmw_cmd_req *pccc_cmd = (pccc_rmw_cmd_req *)cmd_start;
 
         /* fill in PCCC command fields */
         pccc_cmd->pccc_command = AB_EIP_PCCC_TYPED_CMD;
@@ -2406,21 +2306,12 @@ int slc_tag_write_bit_start(ab_tag_p tag) {
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "PCCC write request CIP data length: %td bytes.",
                cip_request_size);
 
-        /* fill in Common Packet Format fields */
-        cip_req->cpf_item_count = h2le16(2);
-        cip_req->cpf_nai_item_type = h2le16(AB_EIP_ITEM_NAI);
-        cip_req->cpf_nai_item_length = h2le16(0);
-        cip_req->cpf_udi_item_type = h2le16(AB_EIP_ITEM_UDI);
-        cip_req->cpf_udi_item_length = h2le16((uint16_t)cip_request_size);
 
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "PCCC write request CPF UDI item length: %u bytes.",
-               le2h16(cip_req->cpf_udi_item_length));
 
-        cip_req->router_timeout = h2le16(1);
-        cip_req->encap_command = h2le16(AB_EIP_UNCONNECTED_SEND);
 
         /* set request size */
-        req->request_size = (int)calculated_request_size;
+        req->request_size = (int)cip_request_size;
+        req->connected = (tag->session->is_dhp != 0); /* DH+ goes over the bridge's connection. */
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "PCCC write request size set to %d bytes.", req->request_size);
 
         /* add request to session */
@@ -2435,7 +2326,7 @@ int slc_tag_write_bit_start(ab_tag_p tag) {
 
     /* set tag->req if successful, else clean up */
     if(rc == PLCTAG_STATUS_OK) {
-        critical_block(tag->api_mutex) {
+        critical_block(&tag->api_mutex) {
             if(tag->req) {
                 pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Request already set! This should not happen!");
                 rc = PLCTAG_ERR_BAD_DATA;
@@ -2463,1045 +2354,53 @@ int slc_tag_write_bit_start(ab_tag_p tag) {
 /*
  * check_write_status
  *
- * Fragments are not supported.
+ * A tag too large for one request is written in several, each started here when the one
+ * before it is done.
  */
 int pccc_check_write_status(ab_tag_p tag) {
-    pccc_resp *pccc = NULL;
+    pccc_cmd_resp *pccc = NULL;
     int rc = PLCTAG_STATUS_OK;
 
     pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_SPEW, tag->tag_id, "Starting.");
 
-    rc = pccc_check_response_header(tag, false);
+    rc = pccc_check_response_header(tag, (uint8_t **)&pccc);
     if(rc != PLCTAG_STATUS_OK) {
         ab_tag_abort_request(tag);
         tag->write_in_progress = 0;
         return rc;
     }
 
-    /* the request reference is valid. */
-
-    pccc = (pccc_resp *)(tag->req->data);
-
     uint8_t *data_end = tag->req->data + tag->req->request_size;
 
     /* fake exception */
     do {
-        if(pccc->general_status != AB_EIP_OK) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "PCCC command failed, response code: %d", pccc->general_status);
-            rc = PLCTAG_ERR_REMOTE_ERR;
-            break;
-        }
-
         if(pccc->pccc_status != AB_EIP_OK) {
             pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "PCCC command failed, response code: %d - %s",
                    pccc->pccc_status, pccc_decode_error(&pccc->pccc_status, cip_error_data_size(&pccc->pccc_status, data_end)));
-            rc = PLCTAG_ERR_REMOTE_ERR;
+            rc = pccc_status_to_rc(&pccc->pccc_status, cip_error_data_size(&pccc->pccc_status, data_end));
             break;
         }
 
         rc = PLCTAG_STATUS_OK;
     } while(0);
 
-    ab_tag_abort_request(tag);
+    ab_tag_abort_request_only(tag);
+
+    /* more of the tag to write: start the next request.  A bit write is always one request. */
+    if(rc == PLCTAG_STATUS_OK && !tag->is_bit && tag->offset < tag->size) {
+        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "Wrote %d of %d bytes, writing the next part.", tag->offset,
+               tag->size);
+        rc = pccc_tag_write_start((plc_tag_p)tag);
+        if(rc == PLCTAG_STATUS_PENDING) { return rc; }
+    }
 
     /* Write is complete whether it succeeded or failed */
+    tag->offset = 0;
     tag->write_in_progress = 0;
     tag->write_complete = 1;
 
     pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_SPEW, tag->tag_id, "Done with status %s.", plc_tag_decode_error(rc));
 
     /* Success! */
-    return rc;
-}
-
-
-//==================================================================
-// DH+ PCCC-specific functions
-//==================================================================
-
-
-/*
- * tag_status
- *
- * PCCC/DH+-specific status.  This functions as a "tickler" routine
- * to check on the completion of async requests.
- */
-int pccc_dhp_tag_status(ab_tag_p tag) {
-    if(!tag->session) {
-        /* this is not OK.  This is fatal! */
-        return PLCTAG_ERR_CREATE;
-    }
-
-    if(tag->read_in_progress) { return PLCTAG_STATUS_PENDING; }
-
-    if(tag->write_in_progress) { return PLCTAG_STATUS_PENDING; }
-
-    return tag->status;
-}
-
-
-int pccc_dhp_tag_tickler(ab_tag_p tag) {
-    int rc = PLCTAG_STATUS_OK;
-
-    pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_SPEW, tag->tag_id, "Starting.");
-
-    rc = check_request_status(tag);
-    if(rc != PLCTAG_STATUS_OK) { return rc; }
-
-    if(tag->read_in_progress) {
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_SPEW, tag->tag_id, "Read in progress.");
-        rc = pccc_dhp_check_read_status(tag);
-        tag->status = (int8_t)rc;
-
-        /* check to see if the read finished. */
-        if(!tag->read_in_progress) {
-            /* read done so create done. */
-            if(tag->first_read) {
-                tag->first_read = 0;
-                tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_CREATED, (int8_t)rc);
-            }
-
-            tag->read_complete = 1;
-        }
-
-        return rc;
-    }
-
-    if(tag->write_in_progress) {
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_SPEW, tag->tag_id, "Write in progress.");
-        rc = pccc_dhp_check_write_status(tag);
-        tag->status = (int8_t)rc;
-
-        /* check to see if the write finished. */
-        if(!tag->write_in_progress) { tag->write_complete = 1; }
-
-        return rc;
-    }
-
-    pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_SPEW, tag->tag_id, "Done.");
-
-    return tag->status;
-}
-
-
-/*
- * tag_read_start
- *
- * Start a PCCC tag read (PLC5).
- */
-
-int pccc_dhp_tag_read_start(ab_tag_p tag) {
-    int rc = PLCTAG_STATUS_OK;
-    uint16_t conn_seq_id = (uint16_t)(session_get_new_seq_id(tag->session));
-    ab_request_p req = NULL;
-    uint8_t *data = NULL;
-    uint8_t *embed_start = NULL;
-    int cip_payload_space = session_get_available_cip_payload_space(tag->session);
-
-    /* remember the TNS so pccc_check_response_header() can match the reply to this request. */
-    tag->req_pccc_seq_num = conn_seq_id;
-
-    pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Starting");
-
-    /* pseudo-exception block for error handling */
-    do {
-        /* check for busy */
-        if(tag->read_in_progress || tag->write_in_progress) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Read or write operation already in flight!");
-            rc = PLCTAG_ERR_BUSY;
-            break;
-        }
-
-        tag->read_in_progress = 1;
-
-        /* calculate response overhead and available payload space */
-        int response_overhead = sizeof(pccc_dhp_cmd_resp);
-        int response_payload_space = cip_payload_space - response_overhead;
-
-        if(response_payload_space < 0) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                   "PLC5 read response overhead (%d bytes) exceeds session payload space (%d bytes).", response_overhead,
-                   cip_payload_space);
-            tag->read_in_progress = 0;
-            rc = PLCTAG_ERR_TOO_LARGE;
-            break;
-        }
-
-        if(response_payload_space < tag->size) {
-            pdebug(
-                DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                "Tag size (%d bytes) exceeds available response data space (%d bytes). DH+ PCCC does not support fragmentation.",
-                tag->size, response_payload_space);
-            tag->read_in_progress = 0;
-            rc = PLCTAG_ERR_TOO_LARGE;
-            break;
-        }
-
-        /* calculate request overhead */
-        int request_overhead =
-            (int)sizeof(pccc_dhp_routing_header)
-            + (int)(tag->plc_type == AB_PLC_PLC5 ? sizeof(plc5_pccc_read_cmd_req) : sizeof(slc_pccc_read_cmd_req))
-            + tag->encoded_name_size + 1;
-
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id,
-               "PLC5 request overhead: PCCC read command header size %zu, encoded_name=%d, data_size=1, total=%d bytes",
-               (tag->plc_type == AB_PLC_PLC5 ? sizeof(plc5_pccc_read_cmd_req) : sizeof(slc_pccc_read_cmd_req)),
-               tag->encoded_name_size, request_overhead);
-
-        int request_payload_space = cip_payload_space - request_overhead;
-
-        if(request_payload_space < 0) {
-            pdebug(
-                DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id,
-                "PLC5 read request overhead (%d bytes) exceeds session payload space (%d bytes). Tag name too long or PCCC packet limit exceeded.",
-                request_overhead, cip_payload_space);
-            rc = PLCTAG_ERR_TOO_LARGE;
-            break;
-        }
-
-        /* create the request */
-        rc = session_create_request(tag->session, tag->tag_id, &req);
-        if(rc != PLCTAG_STATUS_OK) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request.  rc=%d", rc);
-            break;
-        }
-
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Request created. Request capacity: %d bytes",
-               req->request_capacity);
-
-        if(request_overhead > req->request_capacity) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id,
-                   "DH+ PCCC request overhead (%d bytes) exceeds request capacity (%d bytes).", request_overhead,
-                   req->request_capacity);
-            rc_dec(req);
-            rc = PLCTAG_ERR_TOO_LARGE;
-            break;
-        }
-
-        /* point the struct pointers to the buffer */
-        eip_cpf_co_header *cip_req = (eip_cpf_co_header *)(req->data);
-        pccc_dhp_routing_header *dhp_routing = (pccc_dhp_routing_header *)(cip_req + 1);
-        embed_start = (uint8_t *)(cip_req + 1);
-
-        /* fill in DH+ fields */
-        dhp_routing->dest_link = h2le16(0);
-        dhp_routing->dest_node = h2le16(tag->session->dhp_dest);
-        dhp_routing->src_link = h2le16(0);
-        dhp_routing->src_node = h2le16(0);
-
-        if(tag->plc_type == AB_PLC_PLC5) {
-            plc5_pccc_read_cmd_req *pccc_cmd = (plc5_pccc_read_cmd_req *)(dhp_routing + 1);
-
-            pccc_cmd->pccc_command = AB_EIP_PCCC_TYPED_CMD;
-            pccc_cmd->pccc_status = 0;
-            pccc_cmd->pccc_seq_num = h2le16(conn_seq_id);
-            pccc_cmd->pccc_function = AB_EIP_PLC5_RANGE_READ_FUNC;
-            pccc_cmd->pccc_offset = h2le16(0);
-            pccc_cmd->pccc_transfer_size = h2le16((uint16_t)(tag->size / 2));
-
-            /* point data pointer just past the fixed data fields */
-            data = (uint8_t *)(pccc_cmd + 1);
-        } else {
-            slc_pccc_read_cmd_req *pccc_cmd = (slc_pccc_read_cmd_req *)(dhp_routing + 1);
-
-            pccc_cmd->pccc_command = AB_EIP_PCCC_TYPED_CMD;
-            pccc_cmd->pccc_status = 0;
-            pccc_cmd->pccc_seq_num = h2le16(conn_seq_id);
-            pccc_cmd->pccc_function = AB_EIP_SLC_RANGE_READ_FUNC;
-            pccc_cmd->pccc_transfer_size = (uint8_t)tag->size;
-
-            /* point data pointer just past the fixed data fields */
-            data = (uint8_t *)(pccc_cmd + 1);
-        }
-
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC request PCCC data 1:");
-        pdebug_dump_bytes(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, req->data, (int)(data - req->data));
-
-        /* copy encoded tag name into the request */
-        mem_copy(data, tag->encoded_name, tag->encoded_name_size);
-        data += tag->encoded_name_size;
-
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC request PCCC data 2:");
-        pdebug_dump_bytes(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, req->data, (int)(data - req->data));
-
-        if(tag->plc_type == AB_PLC_PLC5) {
-            /* add data size byte */
-            *data = (uint8_t)(tag->size);
-            data++;
-        }
-
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC request PCCC data 3:");
-        pdebug_dump_bytes(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, req->data, (int)(data - req->data));
-
-        /* debug: request full data length */
-        ptrdiff_t calculated_request_size = (ptrdiff_t)(data - req->data);
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC request full data length: %td bytes.",
-               calculated_request_size);
-
-        /* debug: CIP data length */
-        ptrdiff_t cip_request_size = (ptrdiff_t)(data - embed_start);
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC request CIP data length: %td bytes.", cip_request_size);
-
-        /* fill in Common Packet Format fields */
-        cip_req->cpf_item_count = h2le16(2);
-        cip_req->cpf_cai_item_type = h2le16(AB_EIP_ITEM_CAI);
-        cip_req->cpf_cai_item_length = h2le16(4);
-        cip_req->cpf_targ_conn_id = h2le32(tag->session->targ_connection_id);
-        cip_req->cpf_cdi_item_type = h2le16(AB_EIP_ITEM_CDI);
-        cip_req->cpf_conn_seq_num = h2le16(conn_seq_id);
-        cip_req->cpf_cdi_item_length = h2le16((uint16_t)((size_t)cip_request_size + sizeof(cip_req->cpf_conn_seq_num)));
-
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC request CPF CDI item length: %u bytes.",
-               le2h16(cip_req->cpf_cdi_item_length));
-
-        cip_req->router_timeout = h2le16(1);
-        cip_req->encap_command = h2le16(AB_EIP_CONNECTED_SEND);
-
-        /* set request size */
-        req->request_size = (int)calculated_request_size;
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC request size set to %d bytes.", req->request_size);
-
-        /* debug: dump request data */
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC request data:");
-        pdebug_dump_bytes(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, req->data, (int)calculated_request_size);
-
-        /* add request to session */
-        rc = session_add_request(tag->session, req);
-        if(rc != PLCTAG_STATUS_OK) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to add request to session! rc=%d", rc);
-            break;
-        }
-
-        rc = PLCTAG_STATUS_OK;
-    } while(0);
-
-    /* set tag->req if successful, else clean up */
-    if(rc == PLCTAG_STATUS_OK) {
-        critical_block(tag->api_mutex) {
-            if(tag->req) {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Request already set! This should not happen!");
-                rc = PLCTAG_ERR_BAD_DATA;
-            } else {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Setting request for tag %d", tag->tag_id);
-                tag->req = req;
-                rc = PLCTAG_STATUS_PENDING;
-            }
-        }
-    } else {
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Failed to generate new read request rc=%s",
-               plc_tag_decode_error(rc));
-        tag->read_in_progress = 0;
-        req = rc_dec(req);
-        ab_tag_abort_request(tag);
-        return rc;
-    }
-
-    pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Done.");
-    return rc;
-}
-
-
-/*
- * check_read_status
- *
- * NOTE that we can have only one outstanding request because PCCC
- * does not support fragments.
- */
-int pccc_dhp_check_read_status(ab_tag_p tag) {
-    int rc = PLCTAG_STATUS_OK;
-
-    pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_SPEW, tag->tag_id, "Starting");
-
-    rc = pccc_check_response_header(tag, true);
-    if(rc != PLCTAG_STATUS_OK) {
-        ab_tag_abort_request(tag);
-        tag->read_in_progress = 0;
-        tag->read_complete = 1;
-        return rc;
-    }
-
-    /* get the header pointers */
-    eip_cpf_co_header *eip_cpf = (eip_cpf_co_header *)(tag->req->data);
-    pccc_dhp_cmd_resp *pccc_cmd = (pccc_dhp_cmd_resp *)(eip_cpf + 1);
-
-    uint8_t *data = (uint8_t *)(pccc_cmd + 1);
-    uint8_t *data_end = tag->req->data + tag->req->request_size;
-
-    /* fake exceptions */
-    do {
-        if(pccc_cmd->pccc_status != AB_EIP_OK) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "PCCC command failed, response code: %d - %s",
-                   pccc_cmd->pccc_status,
-                   pccc_decode_error(&pccc_cmd->pccc_status, cip_error_data_size(&pccc_cmd->pccc_status, data_end)));
-            rc = PLCTAG_ERR_REMOTE_ERR;
-            break;
-        }
-
-        /* did we get the right amount of data? */
-        if((data_end - data) != (ptrdiff_t)tag->size) {
-            if((data_end - data) > (ptrdiff_t)tag->size) {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                       "Too much data received!  Expected %d bytes but got %d bytes!", tag->size, (int)(data_end - data));
-                rc = PLCTAG_ERR_TOO_LARGE;
-            } else {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                       "Too little data received!  Expected %d bytes but got %d bytes!", tag->size, (int)(data_end - data));
-                rc = PLCTAG_ERR_TOO_SMALL;
-            }
-            break;
-        }
-
-        /* copy data into the tag. */
-        mem_copy(tag->data, data, (int)(data_end - data));
-
-        tag->read_in_progress = 0;
-        tag->read_complete = 1;
-
-        rc = PLCTAG_STATUS_OK;
-    } while(0);
-
-    ab_tag_abort_request(tag);
-
-    pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_SPEW, tag->tag_id, "Done with status %s.", plc_tag_decode_error(rc));
-
-    return rc;
-}
-
-
-int pccc_dhp_tag_write_start(ab_tag_p tag) {
-    int rc = PLCTAG_STATUS_OK;
-    ab_request_p req = NULL;
-    uint16_t conn_seq_id = (uint16_t)(session_get_new_seq_id(tag->session));
-    uint8_t *data = NULL;
-    uint8_t *embed_start = NULL;
-    size_t overhead, data_per_packet;
-
-    /* remember the TNS so pccc_check_response_header() can match the reply to this request. */
-    tag->req_pccc_seq_num = conn_seq_id;
-
-    pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Starting.");
-
-    if(tag->is_bit) {
-        if(tag->plc_type == AB_PLC_PLC5) {
-            return plc5_dhp_tag_write_bit_start(tag);
-        } else {
-            return slc_dhp_tag_write_bit_start(tag);
-        }
-    }
-
-    do {
-        /* check for busy */
-        if(tag->read_in_progress || tag->write_in_progress) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Read (%d) or write (%d) operation already in flight!",
-                   tag->read_in_progress, tag->write_in_progress);
-            rc = PLCTAG_ERR_BUSY;
-            break;
-        }
-
-        tag->write_in_progress = 1;
-
-        /* How much overhead? */
-        overhead = sizeof(pccc_dhp_routing_header)
-                   + (tag->plc_type == AB_PLC_PLC5 ? sizeof(plc5_pccc_write_cmd_req) : sizeof(slc_pccc_write_cmd_req))
-                   + (size_t)tag->encoded_name_size;
-
-        int session_payload_space = session_get_available_cip_payload_space(tag->session);
-
-        if(session_payload_space <= 0) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                   "Unable to get valid payload space from session. Available payload: %d bytes", session_payload_space);
-            tag->write_in_progress = 0;
-            rc = PLCTAG_ERR_TOO_LARGE;
-            break;
-        }
-
-        /*
-         * The payload space comes from the connection size the PLC negotiated in the
-         * ForwardOpen response, so it can be smaller than our overhead.  Compare before
-         * subtracting: data_per_packet is unsigned, so an underflow here would wrap to a
-         * huge value that passes every check below.
-         */
-        if((size_t)session_payload_space <= overhead) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                   "Unable to send request.  Packet overhead, %zu bytes, is too large for available payload, %d bytes!", overhead,
-                   session_payload_space);
-            tag->write_in_progress = 0;
-            rc = PLCTAG_ERR_TOO_LARGE;
-            break;
-        }
-
-        data_per_packet = (size_t)session_payload_space - overhead;
-
-        if(data_per_packet < (size_t)tag->size) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                   "Tag size is %d, write overhead is %zu, and write data per packet is %zu.", tag->size, overhead,
-                   data_per_packet);
-            tag->write_in_progress = 0;
-            rc = PLCTAG_ERR_TOO_LARGE;
-            break;
-        }
-
-        /* get a request buffer */
-        rc = session_create_request(tag->session, tag->tag_id, &req);
-        if(rc != PLCTAG_STATUS_OK) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request.  rc=%d", rc);
-            tag->write_in_progress = 0;
-            break;
-        }
-
-        /* point the struct pointers to the buffer */
-        eip_cpf_co_header *cip_req = (eip_cpf_co_header *)(req->data);
-        pccc_dhp_routing_header *dhp_routing = (pccc_dhp_routing_header *)(cip_req + 1);
-        embed_start = (uint8_t *)(cip_req + 1);
-
-        /* fill in DH+ fields */
-        dhp_routing->dest_link = h2le16(0);
-        dhp_routing->dest_node = h2le16(tag->session->dhp_dest);
-        dhp_routing->src_link = h2le16(0);
-        dhp_routing->src_node = h2le16(0);
-
-        if(tag->plc_type == AB_PLC_PLC5) {
-            plc5_pccc_write_cmd_req *pccc_cmd = (plc5_pccc_write_cmd_req *)(dhp_routing + 1);
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "Using PLC5 PCCC write command request structure.");
-
-            /* fill in PCCC command fields */
-            pccc_cmd->pccc_command = AB_EIP_PCCC_TYPED_CMD;
-            pccc_cmd->pccc_status = 0;
-            pccc_cmd->pccc_seq_num = h2le16(conn_seq_id);
-            pccc_cmd->pccc_function = AB_EIP_PLC5_RANGE_WRITE_FUNC;
-            pccc_cmd->pccc_offset = h2le16(0);
-            pccc_cmd->pccc_transfer_size = h2le16((uint16_t)(tag->size / 2));
-
-            /* point data pointer just past the fixed data fields */
-            data = (uint8_t *)(pccc_cmd + 1);
-        } else {
-            slc_pccc_write_cmd_req *pccc_cmd = (slc_pccc_write_cmd_req *)(dhp_routing + 1);
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "Using SLC PCCC write command request structure.");
-
-            /* fill in PCCC command fields */
-            pccc_cmd->pccc_command = AB_EIP_PCCC_TYPED_CMD;
-            pccc_cmd->pccc_status = 0;
-            pccc_cmd->pccc_seq_num = h2le16(conn_seq_id);
-            pccc_cmd->pccc_function = AB_EIP_SLC_RANGE_WRITE_FUNC;
-            pccc_cmd->pccc_transfer_size = (uint8_t)tag->size;
-
-            /* point data pointer just past the fixed data fields */
-            data = (uint8_t *)(pccc_cmd + 1);
-        }
-
-        /* copy encoded tag name into the request */
-        mem_copy(data, tag->encoded_name, tag->encoded_name_size);
-        data += tag->encoded_name_size;
-
-        /* now copy the data to write */
-        mem_copy(data, tag->data, tag->size);
-        data += tag->size;
-
-        /* debug: request full data length */
-        ptrdiff_t calculated_request_size = (ptrdiff_t)(data - req->data);
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC write request full data length: %td bytes.",
-               calculated_request_size);
-
-        /* debug: dump request data */
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC write request data:");
-        pdebug_dump_bytes(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, req->data, (int)calculated_request_size);
-
-        /* debug: CIP data length */
-        ptrdiff_t cip_request_size = (ptrdiff_t)(data - embed_start);
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC write request CIP data length: %td bytes.",
-               cip_request_size);
-
-        /* fill in Common Packet Format fields */
-        cip_req->cpf_item_count = h2le16(2);
-        cip_req->cpf_cai_item_type = h2le16(AB_EIP_ITEM_CAI);
-        cip_req->cpf_cai_item_length = h2le16(4);
-        cip_req->cpf_targ_conn_id = h2le32(tag->session->targ_connection_id);
-        cip_req->cpf_cdi_item_type = h2le16(AB_EIP_ITEM_CDI);
-        cip_req->cpf_conn_seq_num = h2le16(conn_seq_id);
-        cip_req->cpf_cdi_item_length = h2le16((uint16_t)((size_t)cip_request_size + sizeof(cip_req->cpf_conn_seq_num)));
-
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC request CPF CDI item length: %u bytes.",
-               le2h16(cip_req->cpf_cdi_item_length));
-
-        cip_req->router_timeout = h2le16(1);
-        cip_req->encap_command = h2le16(AB_EIP_CONNECTED_SEND);
-
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC write request CPF UDI item length: %u bytes.",
-               le2h16(cip_req->cpf_cdi_item_length));
-
-        /* set request size */
-        req->request_size = (int)calculated_request_size;
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC write request size set to %d bytes.",
-               req->request_size);
-
-        /* add request to session */
-        rc = session_add_request(tag->session, req);
-        if(rc != PLCTAG_STATUS_OK) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to add write request to session! rc=%d", rc);
-            break;
-        }
-
-        rc = PLCTAG_STATUS_OK;
-    } while(0);
-
-    /* set tag->req if successful, else clean up */
-    if(rc == PLCTAG_STATUS_OK) {
-        critical_block(tag->api_mutex) {
-            if(tag->req) {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Request already set! This should not happen!");
-                rc = PLCTAG_ERR_BAD_DATA;
-            } else {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Setting write request for tag %d", tag->tag_id);
-                tag->req = req;
-                rc = PLCTAG_STATUS_PENDING;
-            }
-        }
-    } else {
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Failed to generate new write request rc=%s",
-               plc_tag_decode_error(rc));
-        req = rc_dec(req);
-        tag->write_in_progress = 0;
-        tag->write_complete = 1;
-        ab_tag_abort_request(tag);
-        return rc;
-    }
-
-    pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Done.");
-    return rc;
-}
-
-int plc5_dhp_tag_write_bit_start(ab_tag_p tag) {
-    int rc = PLCTAG_STATUS_OK;
-    ab_request_p req = NULL;
-    uint16_t conn_seq_id = (uint16_t)(session_get_new_seq_id(tag->session));
-    uint8_t *data = NULL;
-    uint8_t *embed_start = NULL;
-    size_t overhead = 0;
-    int data_per_packet = 0;
-
-    /* remember the TNS so pccc_check_response_header() can match the reply to this request. */
-    tag->req_pccc_seq_num = conn_seq_id;
-
-    pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Starting.");
-
-    do {
-        /* check for busy */
-        if(tag->read_in_progress || tag->write_in_progress) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Read (%d) or write (%d) operation already in flight!",
-                   tag->read_in_progress, tag->write_in_progress);
-            rc = PLCTAG_ERR_BUSY;
-            break;
-        }
-
-        tag->write_in_progress = 1;
-
-        /* How much overhead? */
-        overhead = sizeof(eip_cpf_co_header) + sizeof(pccc_dhp_rmw_cmd_req) + (size_t)tag->encoded_name_size
-                   + (size_t)(tag->elem_size * 2); /* AND/OR masks */
-
-        int session_payload_space = session_get_available_cip_payload_space(tag->session);
-
-        if(session_payload_space <= 0) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                   "Unable to get valid payload space from session. Available payload: %d bytes", session_payload_space);
-            tag->write_in_progress = 0;
-            rc = PLCTAG_ERR_TOO_LARGE;
-            break;
-        }
-
-        data_per_packet = session_payload_space - (int)overhead;
-
-        if(data_per_packet < 0) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                   "Unable to send request.  Packet overhead, %zu bytes, is too large for available payload, %d bytes!", overhead,
-                   session_payload_space);
-            tag->write_in_progress = 0;
-            rc = PLCTAG_ERR_TOO_LARGE;
-            break;
-        }
-
-        /* check if we can fit the AND/OR masks in the packet */
-        if(data_per_packet < (int)(tag->elem_size * 2)) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                   "Tag elem_size is %d, write overhead is %zu, and write data per packet is %zu.", tag->elem_size, overhead,
-                   data_per_packet);
-            tag->write_in_progress = 0;
-            rc = PLCTAG_ERR_TOO_LARGE;
-            break;
-        }
-
-        /* get a request buffer */
-        rc = session_create_request(tag->session, tag->tag_id, &req);
-        if(rc != PLCTAG_STATUS_OK) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request.  rc=%d", rc);
-            tag->write_in_progress = 0;
-            break;
-        }
-
-        /* stack the struct pointers as in tag_read_start */
-        eip_cpf_co_header *cip_req = (eip_cpf_co_header *)(req->data);
-        pccc_dhp_rmw_cmd_req *pccc_cmd = (pccc_dhp_rmw_cmd_req *)(cip_req + 1);
-        embed_start = (uint8_t *)(cip_req + 1);
-
-        /* point data pointer just past the fixed data fields */
-        data = (uint8_t *)(pccc_cmd + 1);
-
-        /* copy encoded tag name into the request */
-        mem_copy(data, tag->encoded_name, tag->encoded_name_size);
-        data += tag->encoded_name_size;
-
-        /* AND/reset mask */
-        for(int i = 0; i < tag->elem_size; i++) {
-            if((tag->bit / 8) == i) {
-                uint8_t mask = (uint8_t)(1 << (tag->bit % 8));
-                if(tag->data[i] & mask) {
-                    *data = (uint8_t)0xFF;
-                } else {
-                    *data = (uint8_t)~mask;
-                }
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "adding reset mask byte %d: %x", i, *data);
-                data++;
-            } else {
-                *data = (uint8_t)0xFF;
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "adding reset mask byte %d: %x", i, *data);
-                data++;
-            }
-        }
-        /* OR/set mask */
-        for(int i = 0; i < tag->elem_size; i++) {
-            if((tag->bit / 8) == i) {
-                *data = tag->data[i] & (uint8_t)(1 << (tag->bit % 8));
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "adding set mask byte %d: %x", i, *data);
-                data++;
-            } else {
-                *data = (uint8_t)0x00;
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "adding set mask byte %d: %x", i, *data);
-                data++;
-            }
-        }
-
-        /* debug: request full data length */
-        ptrdiff_t calculated_request_size = (ptrdiff_t)(data - req->data);
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC bit write request full data length: %td bytes.",
-               calculated_request_size);
-
-        /* debug: dump request data */
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC bit write request data:");
-        pdebug_dump_bytes(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, req->data, (int)calculated_request_size);
-
-        /* debug: CIP data length */
-        ptrdiff_t cip_request_size = (ptrdiff_t)(data - embed_start);
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC bit write request CIP data length: %td bytes.",
-               cip_request_size);
-
-        /* fill in DH+ fields */
-        pccc_cmd->dest_link = h2le16(0);
-        pccc_cmd->dest_node = h2le16(tag->session->dhp_dest);
-        pccc_cmd->src_link = h2le16(0);
-        pccc_cmd->src_node = h2le16(0);
-
-        /* fill in PCCC command fields */
-        pccc_cmd->pccc_command = AB_EIP_PCCC_TYPED_CMD;
-        pccc_cmd->pccc_status = 0;
-        pccc_cmd->pccc_seq_num = h2le16(conn_seq_id);
-        pccc_cmd->pccc_function = AB_EIP_PLC5_RMW_FUNC;
-
-        /* fill in Common Packet Format fields */
-        cip_req->cpf_item_count = h2le16(2);
-        cip_req->cpf_cai_item_type = h2le16(AB_EIP_ITEM_CAI);
-        cip_req->cpf_cai_item_length = h2le16(4);
-        cip_req->cpf_targ_conn_id = h2le32(tag->session->targ_connection_id);
-        cip_req->cpf_cdi_item_type = h2le16(AB_EIP_ITEM_CDI);
-        cip_req->cpf_conn_seq_num = h2le16(conn_seq_id);
-        cip_req->cpf_cdi_item_length = h2le16((uint16_t)((size_t)cip_request_size + sizeof(cip_req->cpf_conn_seq_num)));
-
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC bit write request CPF CDI item length: %u bytes.",
-               le2h16(cip_req->cpf_cdi_item_length));
-
-        cip_req->router_timeout = h2le16(1);
-        cip_req->encap_command = h2le16(AB_EIP_CONNECTED_SEND);
-
-        /* set request size */
-        req->request_size = (int)calculated_request_size;
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC bit write request size set to %d bytes.",
-               req->request_size);
-
-        /* add request to session */
-        rc = session_add_request(tag->session, req);
-        if(rc != PLCTAG_STATUS_OK) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to add bit write request to session! rc=%d", rc);
-            break;
-        }
-
-        rc = PLCTAG_STATUS_OK;
-    } while(0);
-
-    /* set tag->req if successful, else clean up */
-    if(rc == PLCTAG_STATUS_OK) {
-        critical_block(tag->api_mutex) {
-            if(tag->req) {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Request already set! This should not happen!");
-                rc = PLCTAG_ERR_BAD_DATA;
-            } else {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Setting bit write request for tag %d", tag->tag_id);
-                tag->req = req;
-                rc = PLCTAG_STATUS_PENDING;
-            }
-        }
-    } else {
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Failed to generate new bit write request rc=%s",
-               plc_tag_decode_error(rc));
-        req = rc_dec(req);
-        tag->write_in_progress = 0;
-        tag->write_complete = 1;
-        ab_tag_abort_request(tag);
-        return rc;
-    }
-
-    pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Done.");
-
-    return rc;
-}
-
-int slc_dhp_tag_write_bit_start(ab_tag_p tag) {
-    int rc = PLCTAG_STATUS_OK;
-    ab_request_p req = NULL;
-    uint16_t conn_seq_id = (uint16_t)(session_get_new_seq_id(tag->session));
-    uint8_t *data = NULL;
-    uint8_t *embed_start = NULL;
-    size_t overhead = 0;
-    int data_per_packet = 0;
-
-    /* remember the TNS so pccc_check_response_header() can match the reply to this request. */
-    tag->req_pccc_seq_num = conn_seq_id;
-
-    pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Starting.");
-
-    do {
-        /* check for busy */
-        if(tag->read_in_progress || tag->write_in_progress) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Read (%d) or write (%d) operation already in flight!",
-                   tag->read_in_progress, tag->write_in_progress);
-            rc = PLCTAG_ERR_BUSY;
-            break;
-        }
-
-        /* the mask is only 16 bits. */
-        if(tag->size != 2 || tag->elem_size != 2) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unsupported tag size or element size: %d, %d", tag->size,
-                   tag->elem_size);
-            rc = PLCTAG_ERR_UNSUPPORTED;
-            break;
-        }
-
-        tag->write_in_progress = 1;
-
-        /* How much overhead? */
-        overhead = sizeof(eip_cpf_co_header) + sizeof(pccc_dhp_routing_header) + sizeof(slc_pccc_write_cmd_req)
-                   + (size_t)tag->encoded_name_size + (size_t)(tag->elem_size) + 2; /* the mask */
-
-        int session_payload_space = session_get_available_cip_payload_space(tag->session);
-
-        if(session_payload_space <= 0) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                   "Unable to get valid payload space from session. Available payload: %d bytes", session_payload_space);
-            tag->write_in_progress = 0;
-            rc = PLCTAG_ERR_TOO_LARGE;
-            break;
-        }
-
-        data_per_packet = session_payload_space - (int)overhead;
-
-        if(data_per_packet < 0) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                   "Unable to send request.  Packet overhead, %zu bytes, is too large for available payload, %d bytes!", overhead,
-                   session_payload_space);
-            tag->write_in_progress = 0;
-            rc = PLCTAG_ERR_TOO_LARGE;
-            break;
-        }
-
-        /* check if we can fit the AND/OR masks in the packet */
-        if(data_per_packet < (int)(tag->elem_size * 2)) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
-                   "Tag elem_size is %d, write overhead is %zu, and write data per packet is %zu.", tag->elem_size, overhead,
-                   data_per_packet);
-            tag->write_in_progress = 0;
-            rc = PLCTAG_ERR_TOO_LARGE;
-            break;
-        }
-
-        /* get a request buffer */
-        rc = session_create_request(tag->session, tag->tag_id, &req);
-        if(rc != PLCTAG_STATUS_OK) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request.  rc=%d", rc);
-            tag->write_in_progress = 0;
-            break;
-        }
-
-        /* stack the struct pointers as in tag_read_start */
-        eip_cpf_co_header *cip_req = (eip_cpf_co_header *)(req->data);
-        pccc_dhp_rmw_cmd_req *pccc_cmd = (pccc_dhp_rmw_cmd_req *)(cip_req + 1);
-        embed_start = (uint8_t *)(cip_req + 1);
-
-        /* point data pointer just past the fixed data fields */
-        data = (uint8_t *)(pccc_cmd + 1);
-
-        /* Add the transfer size. */
-        *data = (uint8_t)(tag->size & 0xFF);
-        data++;
-
-        /* copy encoded tag name into the request */
-        mem_copy(data, tag->encoded_name, tag->encoded_name_size);
-        data += tag->encoded_name_size;
-
-        /* The mask has bits set where the data will change the data file. */
-        for(int i = 0; i < tag->elem_size; i++) {
-            if((tag->bit / 8) == i) {
-                *data = (uint8_t)(1 << (tag->bit % 8));
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "adding mask byte %d: %x", i, *data);
-                data++;
-            } else {
-                *data = (uint8_t)0x00;
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "adding mask byte %d: %x", i, *data);
-                data++;
-            }
-        }
-
-        /* the set mask */
-        for(int i = 0; i < tag->elem_size; i++) {
-            *data = tag->data[i];
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "adding set byte %d: %x", i, *data);
-            data++;
-        }
-
-        /* debug: request full data length */
-        ptrdiff_t calculated_request_size = (ptrdiff_t)(data - req->data);
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ SLC bit write request full data length: %td bytes.",
-               calculated_request_size);
-
-        /* debug: dump request data */
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ SLC bit write request data:");
-        pdebug_dump_bytes(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, req->data, (int)calculated_request_size);
-
-        /* debug: CIP data length */
-        ptrdiff_t cip_request_size = (ptrdiff_t)(data - embed_start);
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ SLC bit write request CIP data length: %td bytes.",
-               cip_request_size);
-
-        /* fill in DH+ fields */
-        pccc_cmd->dest_link = h2le16(0);
-        pccc_cmd->dest_node = h2le16(tag->session->dhp_dest);
-        pccc_cmd->src_link = h2le16(0);
-        pccc_cmd->src_node = h2le16(0);
-
-        /* fill in PCCC command fields */
-        pccc_cmd->pccc_command = AB_EIP_PCCC_TYPED_CMD;
-        pccc_cmd->pccc_status = 0;
-        pccc_cmd->pccc_seq_num = h2le16(conn_seq_id);
-        pccc_cmd->pccc_function = AB_EIP_SLC_RANGE_WRITE_MASK_FUNC;
-
-        /* fill in Common Packet Format fields */
-        cip_req->cpf_item_count = h2le16(2);
-        cip_req->cpf_cai_item_type = h2le16(AB_EIP_ITEM_CAI);
-        cip_req->cpf_cai_item_length = h2le16(4);
-        cip_req->cpf_targ_conn_id = h2le32(tag->session->targ_connection_id);
-        cip_req->cpf_cdi_item_type = h2le16(AB_EIP_ITEM_CDI);
-        cip_req->cpf_conn_seq_num = h2le16(conn_seq_id);
-        cip_req->cpf_cdi_item_length = h2le16((uint16_t)((size_t)cip_request_size + sizeof(cip_req->cpf_conn_seq_num)));
-
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC bit write request CPF CDI item length: %u bytes.",
-               le2h16(cip_req->cpf_cdi_item_length));
-
-        cip_req->router_timeout = h2le16(1);
-        cip_req->encap_command = h2le16(AB_EIP_CONNECTED_SEND);
-
-        /* set request size */
-        req->request_size = (int)calculated_request_size;
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "DH+ PCCC bit write request size set to %d bytes.",
-               req->request_size);
-
-        /* add request to session */
-        rc = session_add_request(tag->session, req);
-        if(rc != PLCTAG_STATUS_OK) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to add bit write request to session! rc=%d", rc);
-            break;
-        }
-
-        rc = PLCTAG_STATUS_OK;
-    } while(0);
-
-    /* set tag->req if successful, else clean up */
-    if(rc == PLCTAG_STATUS_OK) {
-        critical_block(tag->api_mutex) {
-            if(tag->req) {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Request already set! This should not happen!");
-                rc = PLCTAG_ERR_BAD_DATA;
-            } else {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Setting bit write request for tag %d", tag->tag_id);
-                tag->req = req;
-                rc = PLCTAG_STATUS_PENDING;
-            }
-        }
-    } else {
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Failed to generate new bit write request rc=%s",
-               plc_tag_decode_error(rc));
-        req = rc_dec(req);
-        tag->write_in_progress = 0;
-        tag->write_complete = 1;
-        ab_tag_abort_request(tag);
-        return rc;
-    }
-
-    pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Done.");
-    return rc;
-}
-
-
-/*
- * check_write_status
- *
- * Fragments are not supported.
- */
-int pccc_dhp_check_write_status(ab_tag_p tag) {
-    int rc = PLCTAG_STATUS_OK;
-
-    pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_SPEW, tag->tag_id, "Starting.");
-
-    rc = pccc_check_response_header(tag, true);
-    if(rc != PLCTAG_STATUS_OK) {
-        ab_tag_abort_request(tag);
-        tag->write_in_progress = 0;
-        return rc;
-    }
-
-    /* the request reference is valid. */
-
-    /* get the header pointers */
-    eip_cpf_co_header *eip_cpf = (eip_cpf_co_header *)(tag->req->data);
-    pccc_dhp_cmd_resp *pccc_cmd = (pccc_dhp_cmd_resp *)(eip_cpf + 1);
-
-    uint8_t *data_end = tag->req->data + tag->req->request_size;
-
-    /* fake exceptions */
-    do {
-        if(pccc_cmd->pccc_status != AB_EIP_OK) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "PCCC command failed, response code: %d - %s",
-                   pccc_cmd->pccc_status,
-                   pccc_decode_error(&pccc_cmd->pccc_status, cip_error_data_size(&pccc_cmd->pccc_status, data_end)));
-            rc = PLCTAG_ERR_REMOTE_ERR;
-            break;
-        }
-
-        tag->write_in_progress = 0;
-        tag->write_complete = 1;
-
-        rc = PLCTAG_STATUS_OK;
-    } while(0);
-
-    ab_tag_abort_request(tag);
-
-    pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_SPEW, tag->tag_id, "Done with status %s.", plc_tag_decode_error(rc));
-
     return rc;
 }

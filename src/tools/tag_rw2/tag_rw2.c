@@ -58,7 +58,8 @@ typedef enum {
     TYPE_STRING,
     TYPE_META,
     TYPE_RAW,
-    TYPE_IDENTITY
+    TYPE_IDENTITY,
+    TYPE_TEXT
 } element_type_t;
 
 struct run_args {
@@ -82,6 +83,21 @@ struct run_args {
         char **string;
         void *dummy;
     } write_vals;
+
+    /*
+     * --check=N asserts the value read back after the write.  Without it a bit write is
+     * only checked for a non-error return, which is not enough: a masked write can be
+     * accepted and still change the wrong bit.  -1 means no check was asked for.
+     */
+    int check_val;
+
+    /*
+     * --check with no value asserts that every value read back after the write matches what
+     * --write asked for, for any type.  Without it a write is only checked for a non-error
+     * return, so a device that accepted the write and stored something else, or stored it at
+     * the wrong offset, still passes.
+     */
+    bool check_written;
 };
 
 #define REQUIRED_VERSION 2, 2, 1
@@ -93,8 +109,10 @@ static void parse_args(int argc, char **argv, struct run_args *args);
 static void parse_type(char *type_str, struct run_args *args);
 static void parse_write_vals(char *write_vals, struct run_args *args);
 static void dump_values(struct run_args *args);
+static void dump_text(struct run_args *args);
 static void cleanup(struct run_args *args);
 static void update_values(struct run_args *args);
+static int verify_values(struct run_args *args);
 
 
 int main(int argc, char **argv) {
@@ -105,6 +123,9 @@ int main(int argc, char **argv) {
     // NOLINTNEXTLINE
     memset(&args, 0, sizeof(args));
 
+    /* zero is a legal value to check for, so "no check" cannot be zero. */
+    args.check_val = -1;
+
     /* make sure we have the required library version */
     if(plc_tag_check_lib_version(REQUIRED_VERSION) != PLCTAG_STATUS_OK) {
         printf("Library version %d.%d.%d requested, but linked library version is not compatible!\n", REQUIRED_VERSION);
@@ -112,7 +133,7 @@ int main(int argc, char **argv) {
     }
 
     /* output the version we are using. */
-    printf("Library version %d.%d.%d.\n", plc_tag_get_int_attribute(0, "version_major", 0),
+    fprintf(stderr, "Library version %d.%d.%d.\n", plc_tag_get_int_attribute(0, "version_major", 0),
            plc_tag_get_int_attribute(0, "version_minor", 0), plc_tag_get_int_attribute(0, "version_patch", 0));
 
     /* parse the argument list. */
@@ -184,6 +205,37 @@ int main(int argc, char **argv) {
             /* dump out the tag values. */
             dump_values(&args);
         }
+
+        if(args.check_val >= 0) {
+            int actual = 0;
+
+            if(args.element_type != TYPE_BIT) {
+                printf("ERROR: --check=<bit> is only supported for --type=bit!  Use --check with no value.\n");
+                rc = 1;
+                break;
+            }
+
+            actual = plc_tag_get_bit(args.tag, 0);
+
+            if(actual != args.check_val) {
+                printf("ERROR: expected bit value %d but read back %d!\n", args.check_val, actual);
+                rc = 1;
+                break;
+            }
+
+            printf("Checked: bit value is %d as expected.\n", args.check_val);
+        }
+
+        if(args.check_written) {
+            if(args.write_val_count <= 0) {
+                printf("ERROR: --check needs --write to have something to compare against!\n");
+                rc = 1;
+                break;
+            }
+
+            rc = verify_values(&args);
+            if(rc != PLCTAG_STATUS_OK) { break; }
+        }
     } while(0);
 
     cleanup(&args);
@@ -195,11 +247,12 @@ int main(int argc, char **argv) {
 void usage(void) {
     printf(
         "Usage:\n "
-        "tag_rw2 --type=<type> --tag=<tag string> [--write=<vals>] [--timeout=<timeout>] [--debug=<debug>] \n"
+        "tag_rw2 --type=<type> --tag=<tag string> [--write=<vals>] [--check[=<bit>]] [--timeout=<timeout>] "
+        "[--debug=<debug>] \n"
         "\n"
         "  <type>    - type is one of 'bit', 'uint8', 'sint8', 'uint16', 'sint16', \n "
         "              'uint32', 'sint32', 'real32', 'real64', 'string', 'metadata', \n"
-        "              'raw', or 'identity'.  The type is the type of the data to be \n"
+        "              'raw', 'identity', or 'text'.  The type is the type of the data to be \n"
         "              read/written to the named tag.  The types starting with 'u' are \n"
         "              unsigned and with 's' are signed.  For floating point, use \n"
         "              'real32' or 'real64'.  The 'metadata' type returns information \n"
@@ -207,13 +260,22 @@ void usage(void) {
         "              and the number of elements that were requested, not the actual size \n"
         "              of the tag in the device!  The 'identity' type is used with CIP \n"
         "              identity tags (@identity) on generic CIP devices to display device \n"
-        "              information.\n"
+        "              information.  The 'text' type prints the tag's data as plain text: \n"
+        "              the JSON from a tag with data_format=json, such as @tags, or the \n"
+        "              strings of a string tag, one per line.  It is read only.\n"
         "\n"
         "  <tag string> - The path to the device containing the named data.  This value may need to\n"
         "              be quoted.   Use double quotes on Windows and single quotes on Unix-like systems.\n"
         "\n"
         "  <vals>    - The value(s) to write.  Must be formatted appropriately\n"
         "              for the data type.  Multiple values are comma separated. Optional.\n"
+        "\n"
+        "  --check   - With no value, assert that every value read back after the write matches\n"
+        "              what --write asked for, and exit non-zero if any does not.  Works for\n"
+        "              every type but 'raw' and 'identity'.  Requires --write.  Optional.\n"
+        "\n"
+        "  <bit>     - Assert that the bit reads back as this value, 0 or 1, and exit non-zero if\n"
+        "              it does not.  Only valid with --type=bit.  Optional.\n"
         "\n"
         "  <timeout> - Set the timeout to this number of milliseconds.  Default is 5000.  Optional.\n"
         "\n"
@@ -245,7 +307,7 @@ void parse_args(int argc, char **argv, struct run_args *args) {
     for(i = 1; i < argc; i++) {
 
         /* DEBUG */
-        printf("Processing argument %d \"%s\".\n", i, argv[i]);
+        fprintf(stderr, "Processing argument %d \"%s\".\n", i, argv[i]);
 
         if(strncmp(argv[i], "--type=", 7) == 0) {
             /* type argument. */
@@ -295,6 +357,20 @@ void parse_args(int argc, char **argv, struct run_args *args) {
             }
 
             has_timeout = true;
+        } else if(strcmp(argv[i], "--check") == 0) {
+            args->check_written = true;
+
+            printf("Will check that the values read back match the values written.\n");
+        } else if(strncmp(argv[i], "--check=", 8) == 0) {
+            args->check_val = atoi(&(argv[i][8]));
+
+            if(args->check_val < 0 || args->check_val > 1) {
+                printf("ERROR: --check requires a bit value of 0 or 1!\n");
+                cleanup(args);
+                usage();
+            }
+
+            printf("Will check that the bit reads back as %d.\n", args->check_val);
         } else if(strncmp(argv[i], "--write=", 8) == 0) {
             if(has_write_vals) {
                 printf("ERROR: Only one write value(s) argument may be present!\n");
@@ -378,6 +454,8 @@ void parse_type(char *type_str, struct run_args *args) {
         args->element_type = TYPE_RAW;
     } else if(compat_strcasecmp(type_str, "identity") == 0) {
         args->element_type = TYPE_IDENTITY;
+    } else if(compat_strcasecmp(type_str, "text") == 0) {
+        args->element_type = TYPE_TEXT;
     } else {
         printf("ERROR: Unknown type %s!\n", type_str);
         cleanup(args);
@@ -485,7 +563,6 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
                     // FIXME
                     printf("Got hex %x\n", args->write_vals.u8[elem_index]);
                 }
-
             }
 
             break;
@@ -506,7 +583,6 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
                     cleanup(args);
                     usage();
                 }
-
             }
 
             break;
@@ -527,7 +603,6 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
                     cleanup(args);
                     usage();
                 }
-
             }
 
             break;
@@ -548,7 +623,6 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
                     cleanup(args);
                     usage();
                 }
-
             }
 
             break;
@@ -569,7 +643,6 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
                     cleanup(args);
                     usage();
                 }
-
             }
 
             break;
@@ -590,7 +663,6 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
                     cleanup(args);
                     usage();
                 }
-
             }
 
             break;
@@ -611,7 +683,6 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
                     cleanup(args);
                     usage();
                 }
-
             }
 
             break;
@@ -632,7 +703,6 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
                     cleanup(args);
                     usage();
                 }
-
             }
 
             break;
@@ -653,7 +723,6 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
                     cleanup(args);
                     usage();
                 }
-
             }
 
             break;
@@ -674,7 +743,6 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
                     cleanup(args);
                     usage();
                 }
-
             }
 
             break;
@@ -695,13 +763,19 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
                     cleanup(args);
                     usage();
                 }
-
             }
 
             break;
 
         case TYPE_META:
             printf("ERROR: Cannot write tag metadata!\n");
+            cleanup(args);
+            exit(1);
+
+            break;
+
+        case TYPE_TEXT:
+            printf("ERROR: Cannot write as text!  Use --type=string to write strings.\n");
             cleanup(args);
             exit(1);
 
@@ -747,6 +821,8 @@ void dump_values(struct run_args *args) {
         } else {
             printf("bit %d = %d\n", bit_num, rc);
         }
+    } else if(args->element_type == TYPE_TEXT) {
+        dump_text(args);
     } else {
         int len = plc_tag_get_size(tag);
 
@@ -852,19 +928,40 @@ void dump_values(struct run_args *args) {
                 case TYPE_META: {
                     int element_size = plc_tag_get_int_attribute(tag, "elem_size", 0);
                     int element_count = plc_tag_get_int_attribute(tag, "elem_count", 0);
-                    uint8_t tag_type_data[32];
-                    int type_data_size = plc_tag_get_byte_array_attribute(tag, "raw_tag_type_bytes", &tag_type_data[0],
-                                                                          (int)(unsigned int)sizeof(tag_type_data));
+                    uint8_t *tag_type_data = NULL;
+                    int copied = 0;
+
+                    /* ask how large the value is, allocate that, then fetch it. */
+                    int type_data_size = plc_tag_get_attribute_size(tag, "raw_tag_type_bytes");
 
                     if(type_data_size < 0) {
-                        printf("ERROR: error %s getting tag type information!\n", plc_tag_decode_error(type_data_size));
+                        printf("ERROR: error %s getting the size of the tag type information!\n",
+                               plc_tag_decode_error(type_data_size));
+                        cleanup(args);
+                        exit(1);
+                    }
+
+                    tag_type_data = malloc((size_t)(unsigned int)type_data_size);
+                    if(!tag_type_data) {
+                        printf("ERROR: unable to allocate %d bytes for the tag type information!\n", type_data_size);
+                        cleanup(args);
+                        exit(1);
+                    }
+
+                    copied = plc_tag_get_byte_array_attribute(tag, "raw_tag_type_bytes", tag_type_data, type_data_size);
+
+                    if(copied < 0) {
+                        printf("ERROR: error %s getting tag type information!\n", plc_tag_decode_error(copied));
+                        free(tag_type_data);
                         cleanup(args);
                         exit(1);
                     }
 
                     printf("Tag raw type data: ");
-                    for(int i = 0; i < type_data_size; i++) { printf(" 0x%02x", tag_type_data[i]); }
+                    for(int i = 0; i < copied; i++) { printf(" 0x%02x", tag_type_data[i]); }
                     printf("\nTag element size: %d\nTag element count: %d\n", element_size, element_count);
+
+                    free(tag_type_data);
                 }
 
                     /* skip the whole tag. */
@@ -971,6 +1068,77 @@ void dump_values(struct run_args *args) {
 
             item_index++;
         }
+    }
+}
+
+
+/*
+ * The tag's data as plain text, with nothing around it.  A tag read with data_format=json is
+ * JSON text with no terminating zero, and goes out as it is.  Any other tag is read as strings,
+ * one per line.
+ */
+void dump_text(struct run_args *args) {
+    int32_t tag = args->tag;
+    int32_t len = plc_tag_get_size(tag);
+    int32_t offset = 0;
+    uint8_t data_format[8] = {0};
+    char *text = NULL;
+
+    if(len < 0) {
+        printf("ERROR: error %s getting the tag size!\n", plc_tag_decode_error(len));
+        cleanup(args);
+        exit(1);
+    }
+
+    /* a tag without data_format, like any non-AB tag, fails here and is read as strings. */
+    plc_tag_get_byte_array_attribute(tag, "data_format", data_format, (int)sizeof(data_format) - 1);
+
+    if(compat_strcasecmp((const char *)data_format, "json") == 0) {
+        text = calloc((size_t)len + 1, sizeof(char));
+        if(!text) {
+            printf("ERROR: Unable to allocate %d bytes for the tag text!\n", len);
+            cleanup(args);
+            exit(1);
+        }
+
+        plc_tag_get_raw_bytes(tag, 0, (uint8_t *)text, len);
+        printf("%s\n", text);
+        free(text);
+
+        return;
+    }
+
+    while(offset < len) {
+        int32_t str_len = plc_tag_get_string_length(tag, offset);
+        int32_t total_len = plc_tag_get_string_total_length(tag, offset);
+        int32_t rc = PLCTAG_STATUS_OK;
+
+        if(str_len < 0 || total_len <= 0) {
+            printf("ERROR: error %s getting the string at offset %d!\n", plc_tag_decode_error(str_len < 0 ? str_len : total_len),
+                   offset);
+            cleanup(args);
+            exit(1);
+        }
+
+        text = calloc((size_t)str_len + 1, sizeof(char));
+        if(!text) {
+            printf("ERROR: Unable to allocate %d bytes for the string at offset %d!\n", str_len + 1, offset);
+            cleanup(args);
+            exit(1);
+        }
+
+        rc = plc_tag_get_string(tag, offset, text, str_len);
+        if(rc != PLCTAG_STATUS_OK) {
+            printf("ERROR: error %s getting the string at offset %d!\n", plc_tag_decode_error(rc), offset);
+            free(text);
+            cleanup(args);
+            exit(1);
+        }
+
+        printf("%s\n", text);
+        free(text);
+
+        offset += total_len;
     }
 }
 
@@ -1168,4 +1336,218 @@ void update_values(struct run_args *args) {
             item_index++;
         }
     }
+}
+
+
+/*
+ * Assert that everything --write asked for came back on the following read.
+ *
+ * Mirrors update_values()'s walk exactly, so a value written at one offset is compared at
+ * the same offset.  Any difference is reported rather than returned on the first mismatch:
+ * knowing that elements 3 through 9 are all wrong says something different about the defect
+ * than knowing element 3 is.
+ *
+ * Floating point is compared for equality deliberately.  The same accessor wrote the value
+ * and reads it back, so a correct round trip is bit-exact and any rounding is corruption.
+ */
+int verify_values(struct run_args *args) {
+    int item_index = 0;
+    int offset = 0;
+    int len = 0;
+    int mismatches = 0;
+    int32_t tag = args->tag;
+
+    if(args->element_type == TYPE_RAW || args->element_type == TYPE_IDENTITY) {
+        printf("ERROR: --check is not supported for --type=raw or --type=identity!\n");
+        return 1;
+    }
+
+    if(args->element_type == TYPE_BIT) {
+        int wanted = (int)(unsigned int)args->write_vals.u8[0];
+        int actual = plc_tag_get_bit(tag, 0);
+
+        if(actual != wanted) {
+            printf("ERROR: wrote bit value %d but read back %d!\n", wanted, actual);
+            return 1;
+        }
+
+        printf("Checked: bit value is %d as written.\n", wanted);
+
+        return PLCTAG_STATUS_OK;
+    }
+
+    len = plc_tag_get_size(tag);
+
+    while(offset < len && item_index < args->write_val_count) {
+        switch(args->element_type) {
+            case TYPE_I8: {
+                int8_t actual = plc_tag_get_int8(tag, offset);
+
+                if(actual != args->write_vals.i8[item_index]) {
+                    printf("ERROR: element %d: wrote %" PRId8 " but read back %" PRId8 "!\n", item_index,
+                           args->write_vals.i8[item_index], actual);
+                    mismatches++;
+                }
+
+                offset += 1;
+            } break;
+
+            case TYPE_U8: {
+                uint8_t actual = plc_tag_get_uint8(tag, offset);
+
+                if(actual != args->write_vals.u8[item_index]) {
+                    printf("ERROR: element %d: wrote %" PRIu8 " but read back %" PRIu8 "!\n", item_index,
+                           args->write_vals.u8[item_index], actual);
+                    mismatches++;
+                }
+
+                offset += 1;
+            } break;
+
+            case TYPE_I16: {
+                int16_t actual = plc_tag_get_int16(tag, offset);
+
+                if(actual != args->write_vals.i16[item_index]) {
+                    printf("ERROR: element %d: wrote %" PRId16 " but read back %" PRId16 "!\n", item_index,
+                           args->write_vals.i16[item_index], actual);
+                    mismatches++;
+                }
+
+                offset += 2;
+            } break;
+
+            case TYPE_U16: {
+                uint16_t actual = plc_tag_get_uint16(tag, offset);
+
+                if(actual != args->write_vals.u16[item_index]) {
+                    printf("ERROR: element %d: wrote %" PRIu16 " but read back %" PRIu16 "!\n", item_index,
+                           args->write_vals.u16[item_index], actual);
+                    mismatches++;
+                }
+
+                offset += 2;
+            } break;
+
+            case TYPE_I32: {
+                int32_t actual = plc_tag_get_int32(tag, offset);
+
+                if(actual != args->write_vals.i32[item_index]) {
+                    printf("ERROR: element %d: wrote %" PRId32 " but read back %" PRId32 "!\n", item_index,
+                           args->write_vals.i32[item_index], actual);
+                    mismatches++;
+                }
+
+                offset += 4;
+            } break;
+
+            case TYPE_U32: {
+                uint32_t actual = plc_tag_get_uint32(tag, offset);
+
+                if(actual != args->write_vals.u32[item_index]) {
+                    printf("ERROR: element %d: wrote %" PRIu32 " but read back %" PRIu32 "!\n", item_index,
+                           args->write_vals.u32[item_index], actual);
+                    mismatches++;
+                }
+
+                offset += 4;
+            } break;
+
+            case TYPE_I64: {
+                int64_t actual = plc_tag_get_int64(tag, offset);
+
+                if(actual != args->write_vals.i64[item_index]) {
+                    printf("ERROR: element %d: wrote %" PRId64 " but read back %" PRId64 "!\n", item_index,
+                           args->write_vals.i64[item_index], actual);
+                    mismatches++;
+                }
+
+                offset += 8;
+            } break;
+
+            case TYPE_U64: {
+                uint64_t actual = plc_tag_get_uint64(tag, offset);
+
+                if(actual != args->write_vals.u64[item_index]) {
+                    printf("ERROR: element %d: wrote %" PRIu64 " but read back %" PRIu64 "!\n", item_index,
+                           args->write_vals.u64[item_index], actual);
+                    mismatches++;
+                }
+
+                offset += 8;
+            } break;
+
+            case TYPE_F32: {
+                float actual = plc_tag_get_float32(tag, offset);
+
+                if(actual != args->write_vals.f32[item_index]) {
+                    printf("ERROR: element %d: wrote %f but read back %f!\n", item_index,
+                           (double)args->write_vals.f32[item_index], (double)actual);
+                    mismatches++;
+                }
+
+                offset += 4;
+            } break;
+
+            case TYPE_F64: {
+                double actual = plc_tag_get_float64(tag, offset);
+
+                if(actual != args->write_vals.f64[item_index]) {
+                    printf("ERROR: element %d: wrote %f but read back %f!\n", item_index, args->write_vals.f64[item_index],
+                           actual);
+                    mismatches++;
+                }
+
+                offset += 8;
+            } break;
+
+            case TYPE_STRING: {
+                int str_len = plc_tag_get_string_length(tag, offset);
+                char *actual = calloc((size_t)(unsigned int)(str_len + 1), sizeof(char));
+
+                if(!actual) {
+                    printf("ERROR: Unable to allocate temporary buffer to check string!\n");
+                    return 1;
+                }
+
+                if(str_len > 0 && plc_tag_get_string(tag, offset, actual, str_len) != PLCTAG_STATUS_OK) {
+                    printf("ERROR: element %d: unable to read back the string!\n", item_index);
+                    mismatches++;
+                } else if(strcmp(actual, args->write_vals.string[item_index]) != 0) {
+                    /*
+                     * update_values() truncates an over-long write to the tag's capacity and
+                     * shortens its own copy to match, so this compares against what was
+                     * actually sent rather than against the command line.
+                     */
+                    printf("ERROR: element %d: wrote \"%s\" but read back \"%s\"!\n", item_index,
+                           args->write_vals.string[item_index], actual);
+                    mismatches++;
+                }
+
+                free(actual);
+
+                offset += plc_tag_get_string_total_length(tag, offset);
+            } break;
+
+            default:
+                printf("ERROR: --check does not know how to compare this type!\n");
+                return 1;
+        }
+
+        item_index++;
+    }
+
+    if(item_index < args->write_val_count) {
+        printf("ERROR: only %d of %d written values fit in the tag, so the rest were never checked!\n", item_index,
+               args->write_val_count);
+        return 1;
+    }
+
+    if(mismatches > 0) {
+        printf("ERROR: %d of %d values did not read back as written!\n", mismatches, args->write_val_count);
+        return 1;
+    }
+
+    printf("Checked: all %d values read back as written.\n", args->write_val_count);
+
+    return PLCTAG_STATUS_OK;
 }

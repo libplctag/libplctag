@@ -34,6 +34,7 @@
 #include <ctype.h>
 #include <float.h>
 #include <inttypes.h>
+#include <libplctag/lib/conn_stats.h>
 #include <libplctag/lib/libplctag.h>
 #include <libplctag/lib/tag.h>
 #include <libplctag/protocols/ab/ab.h>
@@ -42,42 +43,29 @@
 #include <libplctag/protocols/ab/defs.h>
 #include <libplctag/protocols/ab/connection_tag.h>
 #include <libplctag/protocols/ab/eip_cip.h>
-#include <libplctag/protocols/ab/eip_cip_special.h>
 #include <libplctag/protocols/ab/eip_lgx_pccc.h>
-#include <libplctag/protocols/ab/eip_plc5_dhp.h>
 #include <libplctag/protocols/ab/eip_plc5_pccc.h>
-#include <libplctag/protocols/ab/eip_slc_dhp.h>
 #include <libplctag/protocols/ab/eip_slc_pccc.h>
+#include <libplctag/protocols/ab/omron_listing.h>
 #include <libplctag/protocols/ab/pccc.h>
 #include <libplctag/protocols/ab/session.h>
+#include <libplctag/protocols/ab/special_identity.h>
+#include <libplctag/protocols/ab/special_raw.h>
+#include <libplctag/protocols/ab/special_tags.h>
+#include <libplctag/protocols/ab/special_udt.h>
 #include <libplctag/protocols/ab/tag.h>
-#include <libplctag/protocols/omron/omron.h>
 #include <limits.h>
 #include <platform.h>
 #include <utils/attr.h>
 #include <utils/debug.h>
 #include <utils/vector.h>
 
-/* Minimal view of AB device-tag layout needed for source-session sharing. */
-typedef struct ab_connection_tag_view_s {
-    TAG_BASE_STRUCT;
-    ab_session_p session;
-} ab_connection_tag_view_t;
-
 /*
  * Externally visible global variables
  */
 
-// volatile ab_session_p sessions = NULL;
-// volatile mutex_p global_session_mut = NULL;
-//
-// volatile vector_p read_group_tags = NULL;
 
 
-/* request/response handling thread */
-volatile thread_p io_handler_thread = NULL;
-
-volatile int ab_protocol_terminating = 0;
 
 
 /*
@@ -88,12 +76,18 @@ volatile int ab_protocol_terminating = 0;
  */
 
 
-#define DEFAULT_NUM_RETRIES (5)
-#define DEFAULT_RETRY_INTERVAL (300)
-
-
 /* forward declarations*/
-static int get_tag_data_type(ab_tag_p tag, attr attribs);
+static int cip_tag_data_type(ab_tag_p tag, attr attribs);
+static int pccc_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src);
+static int cip_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src);
+static int generic_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src);
+static int finish_tag_create(ab_tag_p tag, attr attribs, bool sized);
+static int set_data_format(ab_tag_p tag, attr attribs);
+static int finish_identified_tag(ab_tag_p tag, attr attribs, plc_type_t plc_type);
+static int deferred_abort(plc_tag_p tag);
+static int deferred_busy(plc_tag_p tag);
+static int deferred_status(plc_tag_p tag);
+static int deferred_tickler(plc_tag_p tag);
 
 static void ab_tag_destroy(ab_tag_p tag);
 static int default_abort(plc_tag_p tag);
@@ -102,6 +96,18 @@ static int default_status(plc_tag_p tag);
 static int default_tickler(plc_tag_p tag);
 static int default_write(plc_tag_p tag);
 
+
+/* a tag waiting for identify to name the PLC type; the tickler finishes it. */
+static struct tag_vtable_t deferred_vtable = {
+    .abort = deferred_abort,
+    .read = deferred_busy,
+    .status = deferred_status,
+    .tickler = deferred_tickler,
+    .write = deferred_busy,
+    .wake_plc = NULL,
+    .tag_data_written = NULL,
+    .attribs = ab_attribs,
+};
 
 /* vtables for different kinds of tags */
 struct tag_vtable_t default_vtable = {
@@ -114,9 +120,7 @@ struct tag_vtable_t default_vtable = {
     .tag_data_written = NULL,
 
     /* attribute accessors */
-    .get_int_attrib = ab_get_int_attrib,
-    .set_int_attrib = ab_set_int_attrib,
-    .get_byte_array_attrib = ab_get_byte_array_attrib,
+    .attribs = ab_attribs,
 };
 
 
@@ -130,8 +134,6 @@ int ab_init(void) {
 
     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, 0, "Initializing AB protocol library.");
 
-    ab_protocol_terminating = 0;
-
     if((rc = session_startup()) != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_ERROR, 0, "Unable to initialize session library!");
         return rc;
@@ -142,44 +144,149 @@ int ab_init(void) {
     return rc;
 }
 
-/*
- * called when the whole program is going to terminate.
- */
-void ab_teardown(void) {
-    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, 0, "Releasing global AB protocol resources.");
+static const char *const plc5_aliases[] = {"plc5", "plc", NULL};
+static const char *const slc_aliases[] = {"slc500", "slc", NULL};
+static const char *const mlgx_aliases[] = {"micrologix", "mlgx", NULL};
+static const char *const lgx_pccc_aliases[] = {"logix-pccc", "lgxpccc", "logixpccc", "lgxplc5", "logixplc5", "lgx-pccc",
+                                               "lgx-plc5", "logix-plc5", NULL};
+static const char *const micro800_aliases[] = {"micro800", "micrologix800", "mlgx800", NULL};
+static const char *const lgx_aliases[] = {"ControlLogix", "compactlogix", "clgx", "lgx", "contrologix", "logix", NULL};
+static const char *const omron_aliases[] = {"omron-njnx", "omron-nj", "omron-nx", "njnx", "nx1p2", NULL};
+static const char *const generic_aliases[] = {"generic", "cip", NULL};
 
-    if(io_handler_thread) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, 0, "Terminating IO thread.");
-        /* signal the IO thread to quit first. */
-        ab_protocol_terminating = 1;
+/* The first alias is how the plc attribute reads back. */
+static const cip_plc_type_t plc_types[] = {
+    {.id = AB_PLC_PLC5, .name = "PLC/5", .aliases = plc5_aliases, .max_msg_size = MAX_CIP_PCCC_MSG_SIZE,
+     .fo_conn_size = MAX_CIP_PCCC_MSG_SIZE, .tag_create = pccc_plc_tag_create},
+    {.id = AB_PLC_SLC, .name = "SLC 500", .aliases = slc_aliases, .max_msg_size = MAX_CIP_PCCC_MSG_SIZE,
+     .fo_conn_size = MAX_CIP_PCCC_MSG_SIZE, .tag_create = pccc_plc_tag_create},
+    {.id = AB_PLC_MLGX, .name = "MicroLogix", .aliases = mlgx_aliases, .max_msg_size = MAX_CIP_PCCC_MSG_SIZE,
+     .fo_conn_size = MAX_CIP_PCCC_MSG_SIZE, .tag_create = pccc_plc_tag_create},
+    {.id = AB_PLC_LGX_PCCC, .name = "Logix PCCC", .aliases = lgx_pccc_aliases, .max_msg_size = MAX_CIP_PCCC_MSG_SIZE,
+     .fo_conn_size = MAX_CIP_PCCC_MSG_SIZE, .tag_create = pccc_plc_tag_create},
+    {.id = AB_PLC_MICRO800, .name = "Micro800", .aliases = micro800_aliases, .max_msg_size = MAX_CIP_MICRO800_MSG_SIZE_EX,
+     .fo_conn_size = MAX_CIP_MICRO800_MSG_SIZE, .connected = 1, .fragmented = true, .tag_create = cip_plc_tag_create},
+    {.id = AB_PLC_LGX, .name = "Logix", .aliases = lgx_aliases, .max_msg_size = MAX_CIP_LGX_MSG_SIZE_EX,
+     .fo_conn_size = MAX_CIP_LGX_MSG_SIZE, .fo_ex_conn_size = MAX_CIP_LGX_MSG_SIZE_EX, .connected = -1,
+     .allow_packing = true, .needs_path = true, .fragmented = true,
+     .tag_create = cip_plc_tag_create},
+    /* Omron packs only requests whose reply size is known; see ab_request_t's reply_size. */
+    {.id = AB_PLC_OMRON_NJNX, .name = "Omron NJ/NX", .aliases = omron_aliases, .max_msg_size = MAX_CIP_OMRON_MSG_SIZE_EX,
+     .fo_conn_size = MAX_CIP_OMRON_MSG_SIZE, .fo_ex_conn_size = MAX_CIP_OMRON_MSG_SIZE_EX, .connected = -1, .allow_packing = true,
+     .needs_path = true, .tag_create = cip_plc_tag_create},
+    {.id = AB_PLC_GENERIC, .name = "generic CIP", .aliases = generic_aliases, .max_msg_size = MAX_CIP_LGX_MSG_SIZE_EX,
+     .fo_conn_size = MAX_CIP_LGX_MSG_SIZE, .fo_ex_conn_size = MAX_CIP_LGX_MSG_SIZE_EX, .fragmented = true,
+     .tag_create = generic_plc_tag_create},
+};
 
-        /* wait for the thread to die */
-        thread_join(io_handler_thread);
-        thread_destroy((thread_p *)&io_handler_thread);
-    } else {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, 0, "IO thread already stopped.");
+
+/* The PLC type the tag string names with plc= or cpu=, or NULL. */
+const cip_plc_type_t *ab_plc_type_find(attr attribs) {
+    const char *cpu_type = attr_get_str(attribs, "plc", attr_get_str(attribs, "cpu", NULL));
+
+    if(!cpu_type) { return NULL; }
+
+    for(size_t i = 0; i < sizeof(plc_types) / sizeof(plc_types[0]); i++) {
+        for(const char *const *alias = plc_types[i].aliases; *alias; alias++) {
+            if(str_cmp_i(cpu_type, *alias) == 0) { return &plc_types[i]; }
+        }
     }
 
-    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, 0, "Freeing session information.");
+    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Unsupported device type: %s", cpu_type);
 
-    session_teardown();
+    return NULL;
+}
 
-    ab_protocol_terminating = 0;
 
-    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, 0, "Done.");
+const cip_plc_type_t *ab_plc_type_get(plc_type_t id) {
+    for(size_t i = 0; i < sizeof(plc_types) / sizeof(plc_types[0]); i++) {
+        if(plc_types[i].id == id) { return &plc_types[i]; }
+    }
+
+    return NULL;
+}
+
+
+plc_type_t get_plc_type(attr attribs) {
+    const cip_plc_type_t *plc = ab_plc_type_find(attribs);
+
+    return plc ? plc->id : AB_PLC_NONE;
+}
+
+
+#define CIP_VENDOR_ROCKWELL ((uint16_t)1)
+#define CIP_VENDOR_OMRON ((uint16_t)47)
+
+/*
+ * Identity product-name prefixes, first match wins.  AB_PLC_NONE refuses the device: a chassis
+ * module or network adapter is not a CPU, and reaching one means the path stops short.  Anything
+ * that matches nothing is generic CIP.  Catalog prefixes, not names seen in replies: correct a
+ * row when a real reply disagrees.
+ */
+static const struct {
+    uint16_t vendor_id;
+    const char *prefix;
+    plc_type_t plc_type;
+} identity_map[] = {
+    {CIP_VENDOR_ROCKWELL, "1756-L", AB_PLC_LGX},
+    {CIP_VENDOR_ROCKWELL, "1756-", AB_PLC_NONE},
+    {CIP_VENDOR_ROCKWELL, "1768-L", AB_PLC_LGX},
+    {CIP_VENDOR_ROCKWELL, "1768-", AB_PLC_NONE},
+    {CIP_VENDOR_ROCKWELL, "1769-L", AB_PLC_LGX},
+    {CIP_VENDOR_ROCKWELL, "5069-L", AB_PLC_LGX},
+    {CIP_VENDOR_ROCKWELL, "2080-", AB_PLC_MICRO800},
+    {CIP_VENDOR_ROCKWELL, "PLC-5", AB_PLC_PLC5},
+    {CIP_VENDOR_ROCKWELL, "1747-L", AB_PLC_SLC},
+    {CIP_VENDOR_ROCKWELL, "1761-NET-ENI", AB_PLC_NONE},
+    {CIP_VENDOR_ROCKWELL, "1761-", AB_PLC_MLGX},
+    {CIP_VENDOR_ROCKWELL, "1762-", AB_PLC_MLGX},
+    {CIP_VENDOR_ROCKWELL, "1763-", AB_PLC_MLGX},
+    {CIP_VENDOR_ROCKWELL, "1764-", AB_PLC_MLGX},
+    {CIP_VENDOR_ROCKWELL, "1766-", AB_PLC_MLGX},
+    {CIP_VENDOR_OMRON, "NX-", AB_PLC_NONE},
+    {CIP_VENDOR_OMRON, "NX", AB_PLC_OMRON_NJNX},
+    {CIP_VENDOR_OMRON, "NJ", AB_PLC_OMRON_NJNX},
+};
+
+
+int ab_plc_type_from_identity(uint16_t vendor_id, const char *product_name, bool has_path, plc_type_t *plc_type) {
+    plc_type_t found = AB_PLC_GENERIC;
+
+    for(size_t i = 0; i < sizeof(identity_map) / sizeof(identity_map[0]); i++) {
+        const char *prefix = identity_map[i].prefix;
+
+        if(identity_map[i].vendor_id == vendor_id && str_cmp_i_n(product_name, prefix, str_length(prefix)) == 0) {
+            found = identity_map[i].plc_type;
+            break;
+        }
+    }
+
+    if(found == AB_PLC_NONE) {
+        if(has_path) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "The path reaches a %s, not a CPU!", product_name);
+        } else {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "The gateway is a %s.  A path to the CPU is required!", product_name);
+        }
+
+        return PLCTAG_ERR_BAD_PARAM;
+    }
+
+    *plc_type = found;
+
+    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, 0, "Vendor %u \"%s\" is a %s.", (unsigned int)vendor_id, product_name,
+           ab_plc_type_get(found)->name);
+
+    return PLCTAG_STATUS_OK;
 }
 
 
 plc_tag_p ab_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_id, int event, int status, void *userdata),
                         void *userdata, plc_tag_p src_tag) {
     ab_tag_p tag = AB_TAG_NULL;
-    const char *path = NULL;
+    const cip_plc_type_t *plc = NULL;
     int rc = PLCTAG_STATUS_OK;
 
     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, 0, "Starting.");
-
-    /* short circuit for split Omron*/
-    if(get_plc_type(attribs) == AB_PLC_OMRON_NJNX) { return omron_tag_create(attribs, tag_callback_func, userdata, src_tag); }
 
     /* short circuit for device tag */
     if(str_cmp(attr_get_str(attribs, "name", ""), "@connection") == 0) {
@@ -197,7 +304,7 @@ plc_tag_p ab_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_id, 
         return (plc_tag_p)NULL;
     }
 
-    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "tag=%p", tag);
+    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "tag=%p", (void *)tag);
 
     /*
      * we got far enough to allocate memory, set the default vtable up
@@ -205,7 +312,7 @@ plc_tag_p ab_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_id, 
      */
 
     tag->vtable = &default_vtable;
-    tag->protocol_type = TAG_PROTOCOL_AB;
+    tag->can_auto_destroy = 1;
 
     /* set up the generic parts. */
     rc = plc_tag_generic_init_tag((plc_tag_p)tag, attribs, tag_callback_func, userdata);
@@ -224,24 +331,13 @@ plc_tag_p ab_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_id, 
      */
 
     if(src_tag) {
-        switch(src_tag->protocol_type) {
-            case TAG_PROTOCOL_AB:
-            case TAG_PROTOCOL_OMRON: {
-                ab_tag_p src = (ab_tag_p)src_tag;
-                tag->plc_type = src->plc_type;
-                break;
-            }
-
-            case TAG_PROTOCOL_AB_CONNECTION: {
-                ab_connection_tag_view_t *src_device = (ab_connection_tag_view_t *)src_tag;
-                tag->plc_type = src_device->session ? src_device->session->plc_type : AB_PLC_NONE;
-                break;
-            }
-
-            default: tag->plc_type = AB_PLC_NONE; break;
-        }
+        /* a clone takes the PLC type its connection has. */
+        tag->plc_type = ((cip_conn_p)src_tag->conn)->plc_type;
     } else {
-        if(check_cpu(tag, attribs) != PLCTAG_STATUS_OK) {
+        tag->plc_type = get_plc_type(attribs);
+
+        /* an unknown plc= is an error; no plc= at all means identify picks it. */
+        if(tag->plc_type == AB_PLC_NONE && attr_get_str(attribs, "plc", attr_get_str(attribs, "cpu", NULL))) {
             pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "CPU type not valid or missing.");
             /* tag->status = PLCTAG_ERR_BAD_DEVICE; */
             pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
@@ -250,64 +346,27 @@ plc_tag_p ab_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_id, 
         }
     }
 
-    /* set up any required settings based on the cpu type. */
-    switch(tag->plc_type) {
-        case AB_PLC_PLC5:
-            tag->use_connected_msg = 0;
-            tag->allow_packing = 0;
-            break;
+    plc = ab_plc_type_get(tag->plc_type);
 
-        case AB_PLC_SLC:
-            tag->use_connected_msg = 0;
-            tag->allow_packing = 0;
-            break;
-
-        case AB_PLC_MLGX:
-            tag->use_connected_msg = 0;
-            tag->allow_packing = 0;
-            break;
-
-        case AB_PLC_LGX_PCCC:
-            tag->use_connected_msg = 0;
-            tag->allow_packing = 0;
-            break;
-
-        case AB_PLC_LGX:
-            /* default to requiring a connection and allowing packing. */
-            tag->use_connected_msg = attr_get_int(attribs, "use_connected_msg", 1);
-            tag->allow_packing = attr_get_int(attribs, "allow_packing", 1);
-            break;
-
-        case AB_PLC_MICRO800:
-            /* we must use connected messaging here. */
-            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Micro800 needs connected messaging.");
-            tag->use_connected_msg = 1;
-
-            /* Micro800 cannot pack requests. */
-            tag->allow_packing = 0;
-            break;
-
-        case AB_PLC_GENERIC:
-            /* Generic PLC type uses unconnected messaging for stateless operations */
-            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Generic CIP device setup.");
-            tag->use_connected_msg = 0;
-
-            /* Generic type does not support packing */
-            tag->allow_packing = 0;
-            break;
-
-        default:
-            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Unknown PLC type!");
-            tag->status = PLCTAG_ERR_BAD_CONFIG;
-            return (plc_tag_p)tag;
-            break;
+    if(plc && !plc->tag_create) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Unsupported PLC type!");
+        tag->status = PLCTAG_ERR_BAD_CONFIG;
+        return (plc_tag_p)tag;
     }
 
-    /* make sure that the connection requirement is forced. */
-    attr_set_int(attribs, "use_connected_msg", tag->use_connected_msg);
+    if(plc) {
+        tag->use_connected_msg = (plc->connected < 0) ? attr_get_int(attribs, "use_connected_msg", 1) : plc->connected;
+        tag->allow_packing = plc->allow_packing ? attr_get_int(attribs, "allow_packing", 1) : 0;
+    } else if(str_str_cmp_i(attr_get_str(attribs, "path", ""), ":")) {
+        /* Identity cannot see past a DH+ bridge, so a DH+ path needs plc=. */
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "A DH+ path needs the plc attribute!");
+        tag->status = PLCTAG_ERR_BAD_PARAM;
+        return (plc_tag_p)tag;
+    }
 
-    /* get the connection path.  We need this to make a decision about the PLC. */
-    path = attr_get_str(attribs, "path", NULL);
+    /* make sure that the connection requirement is forced.  Without a PLC type it is not known yet. */
+    if(plc) { attr_set_int(attribs, "use_connected_msg", tag->use_connected_msg); }
+
 
     /*
      * Find or create a session.
@@ -315,197 +374,210 @@ plc_tag_p ab_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_id, 
      * All tags need sessions.  They are the TCP connection to the gateway PLC.
      */
     if(src_tag) {
-        switch(src_tag->protocol_type) {
-            case TAG_PROTOCOL_AB:
-            case TAG_PROTOCOL_OMRON: {
-                ab_tag_p src = (ab_tag_p)src_tag;
-                tag->session = rc_inc(src->session);
-                break;
-            }
-
-            case TAG_PROTOCOL_AB_CONNECTION: {
-                ab_connection_tag_view_t *src_device = (ab_connection_tag_view_t *)src_tag;
-                tag->session = rc_inc(src_device->session);
-                break;
-            }
-
-            default: tag->session = NULL; break;
-        }
+        tag->session = rc_inc((cip_conn_p)src_tag->conn);
 
         if(!tag->session) {
             pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Unable to acquire source session reference.");
             tag->status = PLCTAG_ERR_NOT_FOUND;
             return (plc_tag_p)tag;
         }
+
+        /* counted while the tag holds the session; the destructor takes it off. */
+        conn_stats_tag_added(&tag->session->stats);
+
+        /* a clone shares the connection, so it cannot ask for the other kind of messaging. */
+        if(plc && session_connected_conflicts(tag->session, tag->use_connected_msg)) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "use_connected_msg=%d conflicts with the source's connection!",
+                   tag->use_connected_msg);
+            tag->status = PLCTAG_ERR_BAD_PARAM;
+            return (plc_tag_p)tag;
+        }
     } else {
-        if(session_find_or_create(&tag->session, attribs, NULL) != PLCTAG_STATUS_OK) {
+        int32_t session_rc = session_find_or_create(&tag->session, attribs, NULL);
+
+        /* counted while the tag holds the session; the destructor takes it off. */
+        if(tag->session) { conn_stats_tag_added(&tag->session->stats); }
+
+        if(session_rc != PLCTAG_STATUS_OK) {
             pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, 0, "Unable to create session!");
-            tag->status = PLCTAG_ERR_BAD_GATEWAY;
+            tag->status = (int8_t)session_rc;
             return (plc_tag_p)tag;
         }
     }
 
-    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "using session=%p", tag->session);
+    tag->conn = tag->session;
+    tag->create_func = ab_tag_create;
 
-    /* get the tag data type, or try. */
-    rc = get_tag_data_type(tag, attribs);
-    if(rc != PLCTAG_STATUS_OK) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Error %s getting tag element data type or handling special tag!",
-               plc_tag_decode_error(rc));
-        tag->status = (int8_t)rc;
+    /* generic CIP shares any connection, so it messages the way that connection does. */
+    if(plc && plc->id == AB_PLC_GENERIC) { tag->use_connected_msg = session_is_connected(tag->session) ? 1 : 0; }
+
+    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "using session=%p", (void *)tag->session);
+
+    if(!plc) {
+        int32_t refused_rc = PLCTAG_STATUS_OK;
+        plc_type_t plc_type = session_plc_type(tag->session, &refused_rc);
+
+        if(plc_type != AB_PLC_NONE) {
+            rc = finish_identified_tag(tag, attribs, plc_type);
+        } else if(refused_rc != PLCTAG_STATUS_OK) {
+            rc = refused_rc;
+        } else {
+            /* wait for identify.  A byte order for overrides to start from until the PLC type sets one. */
+            tag->deferred_attribs = attr_copy(attribs);
+            tag->vtable = &deferred_vtable;
+            tag->byte_order = &logix_tag_byte_order;
+            tag->status = PLCTAG_STATUS_PENDING;
+            rc = tag->deferred_attribs ? PLCTAG_STATUS_OK : PLCTAG_ERR_NO_MEM;
+        }
+
+        if(rc != PLCTAG_STATUS_OK) { tag->status = (int8_t)rc; }
+
         return (plc_tag_p)tag;
     }
 
-    /* set up PLC-specific information. */
+    /* the PLC type finishes the tag. */
+    rc = plc->tag_create(tag, attribs, src_tag != NULL);
+    if(rc != PLCTAG_STATUS_OK) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Error %s creating tag!", plc_tag_decode_error(rc));
+        tag->status = (int8_t)rc;
+    }
+
+    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, 0, "Done.");
+
+    return (plc_tag_p)tag;
+}
+
+
+/* PLC/5, SLC, MicroLogix and PCCC-mapped Logix: data files, sized by the address. */
+int pccc_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src) {
+    bool is_dhp = (tag->session->is_dhp != 0);
+    const char *name = attr_get_str(attribs, "name", "");
+    pccc_addr_t file_addr = {0};
+    int rc = PLCTAG_STATUS_OK;
+
+    (void)from_src;
+
+    /* @identity: a CIP request, unconnected, sized by its reply. */
+    if(str_cmp_i(name, "@identity") == 0) {
+        /* a DH+ node has no Identity object; the bridge would answer in its place. */
+        if(is_dhp) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "@identity is not supported through a DH+ bridge!");
+            return PLCTAG_ERR_UNSUPPORTED;
+        }
+
+        if((rc = setup_identity_tag(tag)) != PLCTAG_STATUS_OK) { return rc; }
+
+        tag->use_connected_msg = 0;
+        tag->allow_packing = 0;
+        return finish_tag_create(tag, attribs, false);
+    }
+
+    if((rc = parse_pccc_logical_address(name, &file_addr)) != PLCTAG_STATUS_OK) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Unable to parse data file %s!", name);
+        return rc;
+    }
+
+    tag->elem_size = file_addr.element_size_bytes;
+    tag->file_type = file_addr.file_type;
+
+    if(!is_dhp && str_length(attr_get_str(attribs, "path", NULL)) && tag->plc_type != AB_PLC_LGX_PCCC) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "The path routes the PCCC request through a CIP bridge.");
+    }
+
     switch(tag->plc_type) {
         case AB_PLC_PLC5:
-            if(!tag->session->is_dhp) {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Setting up PLC/5 tag.");
-
-                if(str_length(path)) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0,
-                           "A path is not supported for this PLC type if it is not for a DH+ bridge.");
-                }
-
-                tag->use_connected_msg = 0;
-                tag->vtable = &plc5_vtable;
-            } else {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Setting up PLC/5 via DH+ bridge tag.");
-                tag->use_connected_msg = 1;
-                tag->vtable = &eip_plc5_dhp_vtable;
-            }
-
-            tag->byte_order = &plc5_tag_byte_order;
-            tag->allow_packing = 0;
-            tag->first_read = 0; /* no first read for this kind of PLC. */
-
-            break;
-
-        case AB_PLC_SLC:
-        case AB_PLC_MLGX:
-            if(!tag->session->is_dhp) {
-
-                if(str_length(path)) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0,
-                           "A path is not supported for this PLC type if it is not for a DH+ bridge.");
-                }
-
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Setting up SLC/MicroLogix tag.");
-                tag->use_connected_msg = 0;
-                tag->vtable = &slc_vtable;
-            } else {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Setting up SLC/MicroLogix via DH+ bridge tag.");
-                tag->use_connected_msg = 1;
-                tag->vtable = &eip_slc_dhp_vtable;
-            }
-
-            tag->byte_order = &slc_tag_byte_order;
-            tag->allow_packing = 0;
-            tag->first_read = 0; /* no first read for this kind of PLC. */
-
+            tag->vtable = &plc5_vtable;
+            if(!tag->byte_order || !tag->byte_order->is_allocated) { tag->byte_order = &plc5_tag_byte_order; }
             break;
 
         case AB_PLC_LGX_PCCC:
-            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Setting up PCCC-mapped Logix tag.");
-            tag->use_connected_msg = 0;
-            tag->allow_packing = 0;
+            is_dhp = false;
             tag->vtable = &lgx_pccc_vtable;
-
-            tag->byte_order = &slc_tag_byte_order;
-            tag->first_read = 0; /* no first read for this kind of PLC. */
-
+            if(!tag->byte_order || !tag->byte_order->is_allocated) { tag->byte_order = &slc_tag_byte_order; }
             break;
 
-        case AB_PLC_LGX:
-            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Setting up Logix tag.");
-
-            /* Logix tags need a path. */
-            if(!src_tag && path == NULL && tag->plc_type == AB_PLC_LGX) {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "A path is required for Logix-class PLCs!");
-                tag->status = PLCTAG_ERR_BAD_PARAM;
-                return (plc_tag_p)tag;
-            }
-
-            /* if we did not fill in the byte order elsewhere, fill it in now. */
-            if(!tag->byte_order) {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Using default Logix byte order.");
-                tag->byte_order = &logix_tag_byte_order;
-            }
-
-            /* if this was not filled in elsewhere default to Logix */
-            if(tag->vtable == &default_vtable || !tag->vtable) {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Setting default Logix vtable.");
-                tag->vtable = &eip_cip_vtable;
-            }
-
-            /* default to requiring a connection. */
-            tag->use_connected_msg = attr_get_int(attribs, "use_connected_msg", 1);
-            tag->allow_packing = attr_get_int(attribs, "allow_packing", 1);
-            tag->first_read = 1; /* first read is needed to get the type. */
-
+        default: /* SLC and MicroLogix */
+            tag->vtable = &slc_vtable;
+            if(!tag->byte_order || !tag->byte_order->is_allocated) { tag->byte_order = &slc_tag_byte_order; }
             break;
-
-        case AB_PLC_MICRO800:
-            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Setting up Micro8X0 tag.");
-
-            if(path || str_length(path)) {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "A path is not supported for this PLC type.");
-            }
-
-            /* if we did not fill in the byte order elsewhere, fill it in now. */
-            if(!tag->byte_order) {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Using default Micro8x0 byte order.");
-                tag->byte_order = &logix_tag_byte_order;
-            }
-
-            /* if this was not filled in elsewhere default to generic *Logix */
-            if(tag->vtable == &default_vtable || !tag->vtable) {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Setting default Logix vtable.");
-                tag->vtable = &eip_cip_vtable;
-            }
-
-            tag->use_connected_msg = 1;
-            tag->allow_packing = 0;
-            tag->first_read = 1; /* first read is needed to get the type. */
-
-            break;
-
-        case AB_PLC_GENERIC:
-            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Setting up generic CIP connection tag.");
-
-            /* Generic type supports optional path for reaching modules in chassis */
-            if(path && str_length(path)) {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Generic device using path: %s", path);
-            }
-
-            /* if we did not fill in the byte order elsewhere, fill it in now. */
-            if(!tag->byte_order) {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Using default CIP byte order for generic device.");
-                tag->byte_order = &logix_tag_byte_order;
-            }
-
-            /* Set vtable based on element type (should be identity tag) */
-            if(tag->vtable == &default_vtable || !tag->vtable) {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Setting vtable based on tag type.");
-                /* The actual vtable will be set during get_tag_data_type */
-            }
-
-            tag->use_connected_msg = 0;
-            tag->allow_packing = 0;
-            tag->first_read = 0; /* no first read for special tags */
-
-            break;
-
-        default:
-            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Unknown PLC type!");
-            tag->status = PLCTAG_ERR_BAD_CONFIG;
-            return (plc_tag_p)tag;
     }
 
-    /* pass the connection requirement since it may be overridden above. */
+    /* DH+ goes over a connection to the bridge. */
+    tag->use_connected_msg = is_dhp ? 1 : 0;
+    tag->allow_packing = 0;
+    tag->first_read = 1; /* the create read finds a missing data file. */
+
+    return finish_tag_create(tag, attribs, true);
+}
+
+
+/* Logix, Micro800 and Omron: symbolic tags, sized by the first read. */
+int cip_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src) {
+    const cip_plc_type_t *plc = ab_plc_type_get(tag->plc_type);
+    int rc = (str_cmp_i(attr_get_str(attribs, "name", ""), "@identity") == 0) ? setup_identity_tag(tag)
+                                                                             : cip_tag_data_type(tag, attribs);
+
+    if(rc != PLCTAG_STATUS_OK) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Error %s getting tag element data type or handling special tag!",
+               plc_tag_decode_error(rc));
+        return rc;
+    }
+
+    if(plc->needs_path && !from_src && !attr_get_str(attribs, "path", NULL)) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "A path is required for this PLC type!");
+        return PLCTAG_ERR_BAD_PARAM;
+    }
+
+    /* the family's strings.  A special tag set its own; a deferred one started from Logix's. */
+    if(!tag->byte_order || tag->byte_order == &logix_tag_byte_order) {
+        switch(tag->plc_type) {
+            case AB_PLC_OMRON_NJNX: tag->byte_order = &omron_tag_byte_order; break;
+            case AB_PLC_MICRO800: tag->byte_order = &cip_short_string_byte_order; break;
+            default: tag->byte_order = &logix_tag_byte_order; break;
+        }
+    }
+
+    /* a special tag set its own vtable. */
+    if(tag->vtable == &default_vtable || !tag->vtable) { tag->vtable = &eip_cip_vtable; }
+
+    tag->first_read = 1; /* the first read gets the type. */
+
+    return finish_tag_create(tag, attribs, false);
+}
+
+
+/* generic CIP: @identity only. */
+int generic_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src) {
+    const char *name = attr_get_str(attribs, "name", "");
+    int rc = PLCTAG_STATUS_OK;
+
+    (void)from_src;
+
+    if(str_cmp_i(name, "@identity") != 0) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Generic PLC type only supports @identity tag, got: %s", name);
+        return PLCTAG_ERR_UNSUPPORTED;
+    }
+
+    if((rc = setup_identity_tag(tag)) != PLCTAG_STATUS_OK) { return rc; }
+
+    if(!tag->byte_order) { tag->byte_order = &logix_tag_byte_order; }
+
+    return finish_tag_create(tag, attribs, false);
+}
+
+
+/*
+ * What every PLC type does last: the element count and, for a sized tag, its buffer; the name
+ * check; and the create read, or CREATED when there is none.
+ */
+int finish_tag_create(ab_tag_p tag, attr attribs, bool sized) {
+    int rc = set_data_format(tag, attribs);
+
+    if(rc != PLCTAG_STATUS_OK) { return rc; }
+
+    /* pass the connection requirement on, since the PLC type may have set it. */
     attr_set_int(attribs, "use_connected_msg", tag->use_connected_msg);
 
-    /* get the element count, default to 1 if missing. */
     tag->elem_count = attr_get_int(attribs, "elem_count", 1);
 
     /*
@@ -515,252 +587,271 @@ plc_tag_p ab_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_id, 
      */
     if(tag->elem_count < 1) {
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Element count must be at least one, was %d!", tag->elem_count);
-        tag->status = PLCTAG_ERR_BAD_PARAM;
-        return (plc_tag_p)tag;
+        return PLCTAG_ERR_BAD_PARAM;
     }
 
-    switch(tag->plc_type) {
-        // case AB_PLC_OMRON_NJNX:
-        case AB_PLC_LGX:
-            /* fall through */
-        case AB_PLC_MICRO800:
-            /* fall through */
-        case AB_PLC_GENERIC:
-            /* fill this in when we read the tag. */
-            // tag->elem_size = 0;
-            tag->size = 0;
-            tag->data = NULL;
-            break;
+    if(sized) {
+        if(!tag->elem_size) { tag->elem_size = attr_get_int(attribs, "elem_size", 0); }
 
-        default:
-            /* we still need size on non Logix-class PLCs */
-            /* get the element size if it is not already set. */
-            if(!tag->elem_size) { tag->elem_size = attr_get_int(attribs, "elem_size", 0); }
+        if(tag->elem_size < 1) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Element size (%d) must be greater than zero!", tag->elem_size);
+            return PLCTAG_ERR_BAD_PARAM;
+        }
 
-            if(tag->elem_size < 1) {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Element size must be at least one byte, was %d!",
-                       tag->elem_size);
-                tag->status = PLCTAG_ERR_BAD_PARAM;
-                return (plc_tag_p)tag;
-            }
+        /*
+         * Both of these come from the attribute string, so their product can overflow.  Signed
+         * overflow is undefined, so test by division before multiplying.
+         */
+        if(tag->elem_count > AB_MAX_TAG_DATA_SIZE / tag->elem_size) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Tag of %d elements of %d bytes each is larger than the maximum tag size of %d bytes!",
+                   tag->elem_count, tag->elem_size, AB_MAX_TAG_DATA_SIZE);
+            return PLCTAG_ERR_TOO_LARGE;
+        }
 
-            /*
-             * Both of these come from the attribute string, so their product can overflow.
-             * Signed overflow is undefined, so test by division before multiplying rather than
-             * checking the result afterwards -- by then the damage is already done and the
-             * wrapped value looks like a perfectly reasonable size.
-             */
-            if(tag->elem_count > AB_MAX_TAG_DATA_SIZE / tag->elem_size) {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0,
-                       "Tag of %d elements of %d bytes each is larger than the maximum tag size of %d bytes!",
-                       tag->elem_count, tag->elem_size, AB_MAX_TAG_DATA_SIZE);
-                tag->status = PLCTAG_ERR_TOO_LARGE;
-                return (plc_tag_p)tag;
-            }
+        tag->size = (tag->elem_count) * (tag->elem_size);
 
-            /* Determine the tag size */
-            tag->size = (tag->elem_count) * (tag->elem_size);
+        tag->data = (uint8_t *)mem_alloc(tag->size);
+        if(tag->data == NULL) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Unable to allocate tag data!");
+            return PLCTAG_ERR_NO_MEM;
+        }
+    } else {
+        /* the CIP read and write services carry the element count in two bytes. */
+        if(tag->elem_count > UINT16_MAX) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Element count must be no more than %d, was %d!", UINT16_MAX,
+                   tag->elem_count);
+            return PLCTAG_ERR_TOO_LARGE;
+        }
 
-            /* this may be changed in the future if this is a tag list request. */
-            tag->data = (uint8_t *)mem_alloc(tag->size);
-
-            if(tag->data == NULL) {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Unable to allocate tag data!");
-                tag->status = PLCTAG_ERR_NO_MEM;
-                return (plc_tag_p)tag;
-            }
-            break;
+        /* filled in by the first read. */
+        tag->size = 0;
+        tag->data = NULL;
     }
-
-    /*
-     * check the tag name, this is protocol specific.
-     */
 
     if(!tag->special_tag && check_tag_name(tag, attr_get_str(attribs, "name", NULL)) != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, 0, "Bad tag name!");
-        tag->status = PLCTAG_ERR_BAD_PARAM;
-        return (plc_tag_p)tag;
+        return PLCTAG_ERR_BAD_PARAM;
     }
 
-    /* kick off a read to get the tag type and size. */
-    if(!tag->special_tag && tag->vtable->read && tag->first_read) {
-        /* trigger the first read. */
-        /* convoluted logic that needs to be refactored */
-
-        /* if this is a PLC that does not need first reads to get the type, then we do not trigger an
-        early read during creation.   We do, however, need to flag that the read is the first one so
-        that the created event will be raised. Ugh.  This is a mess. */
+    /* @udt reads its definition at create, so a UDT the PLC does not have fails the create. */
+    if((!tag->special_tag || tag->elem_type == AB_TYPE_TAG_UDT) && tag->vtable->read && tag->first_read) {
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Kicking off initial read.");
-
         tag->read_in_flight = 1;
-        tag->vtable->read((plc_tag_p)tag);
+        rc = tag->vtable->read((plc_tag_p)tag);
+
+        /* a read refused before it reaches the wire fails the create instead of staying in flight. */
+        if(rc != PLCTAG_STATUS_OK && rc != PLCTAG_STATUS_PENDING) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Unable to start the initial read, error %s!", plc_tag_decode_error(rc));
+            tag->read_in_flight = 0;
+            return rc;
+        }
     } else {
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Tag does not need a first read, raising created event.");
-
-        /* force the created event because we do not do an initial read here. */
         tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_CREATED, tag->status);
     }
 
-    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Using vtable %p.", tag->vtable);
+    return PLCTAG_STATUS_OK;
+}
 
-    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, 0, "Done.");
 
-    return (plc_tag_p)tag;
+/* data_format is raw or json, and only @tags and @udt/N take it.  Any other tag refuses it. */
+static int set_data_format(ab_tag_p tag, attr attribs) {
+    const char *format = attr_get_str(attribs, "data_format", NULL);
+    bool is_listing = (tag->elem_type == AB_TYPE_TAG_ENTRY || tag->elem_type == AB_TYPE_TAG_UDT);
+
+    if(!format) { return PLCTAG_STATUS_OK; }
+
+    if(!is_listing) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "data_format is only supported on @tags and @udt/N tags!");
+        return PLCTAG_ERR_UNSUPPORTED;
+    }
+
+    if(str_cmp_i(format, "raw") == 0) {
+        tag->data_format = AB_DATA_FORMAT_RAW;
+        return PLCTAG_STATUS_OK;
+    }
+
+    if(str_cmp_i(format, "json") == 0) {
+        tag->data_format = AB_DATA_FORMAT_JSON;
+        return (tag->elem_type == AB_TYPE_TAG_ENTRY) ? special_tags_set_tag_string_base(tag, attribs) : PLCTAG_STATUS_OK;
+    }
+
+    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "data_format must be raw or json, not \"%s\"!", format);
+
+    return PLCTAG_ERR_BAD_PARAM;
 }
 
 
 /*
- * determine the tag's data type and size.  Or at least guess it.
+ * A symbolic tag's element type and size from elem_type or elem_size, or a special tag.
  */
-
-int get_tag_data_type(ab_tag_p tag, attr attribs) {
-    int rc = PLCTAG_STATUS_OK;
+int cip_tag_data_type(ab_tag_p tag, attr attribs) {
     const char *elem_type = NULL;
-    const char *tag_name = NULL;
-    pccc_addr_t file_addr = {0};
 
-    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Starting.");
+    /* look for the elem_type attribute. */
+    elem_type = attr_get_str(attribs, "elem_type", NULL);
+    if(elem_type) {
+        /* PCCC tags take the type from the data file in the name; CIP tags get it from the PLC or the byte order attributes. */
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "The attribute \"elem_type\" is deprecated and will be removed.");
 
-    switch(tag->plc_type) {
-        case AB_PLC_PLC5:
-        case AB_PLC_SLC:
-        case AB_PLC_LGX_PCCC:
-        case AB_PLC_MLGX:
-            tag_name = attr_get_str(attribs, "name", NULL);
+        if(str_cmp_i(elem_type, "lint") == 0 || str_cmp_i(elem_type, "ulint") == 0) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of 64-bit integer.");
+            tag->elem_size = 8;
+            tag->elem_type = AB_TYPE_INT64;
+        } else if(str_cmp_i(elem_type, "dint") == 0 || str_cmp_i(elem_type, "udint") == 0) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of 32-bit integer.");
+            tag->elem_size = 4;
+            tag->elem_type = AB_TYPE_INT32;
+        } else if(str_cmp_i(elem_type, "int") == 0 || str_cmp_i(elem_type, "uint") == 0) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of 16-bit integer.");
+            tag->elem_size = 2;
+            tag->elem_type = AB_TYPE_INT16;
+        } else if(str_cmp_i(elem_type, "sint") == 0 || str_cmp_i(elem_type, "usint") == 0) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of 8-bit integer.");
+            tag->elem_size = 1;
+            tag->elem_type = AB_TYPE_INT8;
+        } else if(str_cmp_i(elem_type, "bool") == 0) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of bit.");
+            tag->elem_size = 1;
+            tag->elem_type = AB_TYPE_BOOL;
+        } else if(str_cmp_i(elem_type, "bool array") == 0) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of bool array.");
+            tag->elem_size = 4;
+            tag->elem_type = AB_TYPE_BOOL_ARRAY;
+        } else if(str_cmp_i(elem_type, "real") == 0) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of 32-bit float.");
+            tag->elem_size = 4;
+            tag->elem_type = AB_TYPE_FLOAT32;
+        } else if(str_cmp_i(elem_type, "lreal") == 0) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of 64-bit float.");
+            tag->elem_size = 8;
+            tag->elem_type = AB_TYPE_FLOAT64;
+        } else if(str_cmp_i(elem_type, "string") == 0) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of string.");
+            tag->elem_size = 88;
+            tag->elem_type = AB_TYPE_STRING;
+        } else if(str_cmp_i(elem_type, "short string") == 0) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of short string.");
+            tag->elem_size = 256; /* TODO - find the real length */
+            tag->elem_type = AB_TYPE_SHORT_STRING;
+        } else {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Unknown tag type %s", elem_type);
+            return PLCTAG_ERR_UNSUPPORTED;
+        }
+    } else {
+        /*
+         * We have two cases
+         *      * tag listing, but only for CIP PLCs (but not for UDTs!).
+         *      * no type, just elem_size.
+         * Otherwise this is an error.
+         */
+        int elem_size = attr_get_int(attribs, "elem_size", 0);
+        const char *tmp_tag_name = attr_get_str(attribs, "name", NULL);
+        int special_tag_rc = PLCTAG_STATUS_OK;
 
-            rc = parse_pccc_logical_address(tag_name, &file_addr);
-            if(rc != PLCTAG_STATUS_OK) {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Unable to parse data file %s!", tag_name);
-                return rc;
+        /* check for special tags. */
+        if(str_cmp_i(tmp_tag_name, "@raw") == 0) {
+            special_tag_rc = setup_raw_tag(tag);
+        } else if(tag->plc_type == AB_PLC_OMRON_NJNX && str_cmp_i(tmp_tag_name, "@tags") == 0) {
+            special_tag_rc = omron_setup_listing_tag(tag);
+        } else if(tag->plc_type == AB_PLC_OMRON_NJNX && str_str_cmp_i(tmp_tag_name, "@udt/")) {
+            special_tag_rc = omron_setup_udt_tag(tag, tmp_tag_name);
+        } else if(tag->plc_type == AB_PLC_OMRON_NJNX && str_str_cmp_i(tmp_tag_name, "@tags")) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Omron has no program tag listing, only @tags!");
+            special_tag_rc = PLCTAG_ERR_BAD_PARAM;
+        } else if(str_str_cmp_i(tmp_tag_name, "@tags")) {
+            special_tag_rc = setup_tag_listing_tag(tag, tmp_tag_name);
+        } else if(str_str_cmp_i(tmp_tag_name, "@udt/")) {
+            special_tag_rc = setup_udt_tag(tag, tmp_tag_name);
+        } /* else not a special tag. */
+
+        if(special_tag_rc != PLCTAG_STATUS_OK) {
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Error parsing tag listing name!");
+            return special_tag_rc;
+        }
+
+        /* if we did not set an element size yet, set one. */
+        if(tag->elem_size == 0) {
+            if(elem_size > 0) {
+                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, 0, "Setting element size to %d.", elem_size);
+                tag->elem_size = elem_size;
             }
-
-            tag->elem_size = file_addr.element_size_bytes;
-            tag->file_type = file_addr.file_type;
-
-            break;
-
-        case AB_PLC_LGX:
-        case AB_PLC_MICRO800:
-            // case AB_PLC_OMRON_NJNX:
-            /* look for the elem_type attribute. */
-            elem_type = attr_get_str(attribs, "elem_type", NULL);
-            if(elem_type) {
-                if(str_cmp_i(elem_type, "lint") == 0 || str_cmp_i(elem_type, "ulint") == 0) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of 64-bit integer.");
-                    tag->elem_size = 8;
-                    tag->elem_type = AB_TYPE_INT64;
-                } else if(str_cmp_i(elem_type, "dint") == 0 || str_cmp_i(elem_type, "udint") == 0) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of 32-bit integer.");
-                    tag->elem_size = 4;
-                    tag->elem_type = AB_TYPE_INT32;
-                } else if(str_cmp_i(elem_type, "int") == 0 || str_cmp_i(elem_type, "uint") == 0) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of 16-bit integer.");
-                    tag->elem_size = 2;
-                    tag->elem_type = AB_TYPE_INT16;
-                } else if(str_cmp_i(elem_type, "sint") == 0 || str_cmp_i(elem_type, "usint") == 0) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of 8-bit integer.");
-                    tag->elem_size = 1;
-                    tag->elem_type = AB_TYPE_INT8;
-                } else if(str_cmp_i(elem_type, "bool") == 0) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of bit.");
-                    tag->elem_size = 1;
-                    tag->elem_type = AB_TYPE_BOOL;
-                } else if(str_cmp_i(elem_type, "bool array") == 0) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of bool array.");
-                    tag->elem_size = 4;
-                    tag->elem_type = AB_TYPE_BOOL_ARRAY;
-                } else if(str_cmp_i(elem_type, "real") == 0) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of 32-bit float.");
-                    tag->elem_size = 4;
-                    tag->elem_type = AB_TYPE_FLOAT32;
-                } else if(str_cmp_i(elem_type, "lreal") == 0) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of 64-bit float.");
-                    tag->elem_size = 8;
-                    tag->elem_type = AB_TYPE_FLOAT64;
-                } else if(str_cmp_i(elem_type, "string") == 0) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of string.");
-                    tag->elem_size = 88;
-                    tag->elem_type = AB_TYPE_STRING;
-                } else if(str_cmp_i(elem_type, "short string") == 0) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found tag element type of short string.");
-                    tag->elem_size = 256; /* TODO - find the real length */
-                    tag->elem_type = AB_TYPE_SHORT_STRING;
-                } else {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Unknown tag type %s", elem_type);
-                    return PLCTAG_ERR_UNSUPPORTED;
-                }
-            } else {
-                /*
-                 * We have two cases
-                 *      * tag listing, but only for CIP PLCs (but not for UDTs!).
-                 *      * no type, just elem_size.
-                 * Otherwise this is an error.
-                 */
-                int elem_size = attr_get_int(attribs, "elem_size", 0);
-                int cip_plc =
-                    !!(tag->plc_type == AB_PLC_LGX || tag->plc_type == AB_PLC_MICRO800 /*|| tag->plc_type == AB_PLC_OMRON_NJNX*/);
-
-                if(cip_plc) {
-                    const char *tmp_tag_name = attr_get_str(attribs, "name", NULL);
-                    int special_tag_rc = PLCTAG_STATUS_OK;
-
-                    /* check for special tags. */
-                    if(str_cmp_i(tmp_tag_name, "@raw") == 0) {
-                        special_tag_rc = setup_raw_tag(tag);
-                    } else if(str_str_cmp_i(tmp_tag_name, "@tags")) {
-                        special_tag_rc = setup_tag_listing_tag(tag, tmp_tag_name);
-                    } else if(str_str_cmp_i(tmp_tag_name, "@udt/")) {
-                        special_tag_rc = setup_udt_tag(tag, tmp_tag_name);
-                    } /* else not a special tag. */
-
-                    if(special_tag_rc != PLCTAG_STATUS_OK) {
-                        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Error parsing tag listing name!");
-                        return special_tag_rc;
-                    }
-                }
-
-                /* if we did not set an element size yet, set one. */
-                if(tag->elem_size == 0) {
-                    if(elem_size > 0) {
-                        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, 0, "Setting element size to %d.", elem_size);
-                        tag->elem_size = elem_size;
-                    }
-                } else {
-                    if(elem_size > 0) {
-                        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0,
-                               "Tag has elem_size and either is a tag listing or has elem_type, only use one!");
-                    }
-                }
+        } else {
+            if(elem_size > 0) {
+                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0,
+                       "Tag has elem_size and either is a tag listing or has elem_type, only use one!");
             }
-
-            break;
-
-        case AB_PLC_GENERIC:
-            /* Generic PLC type only supports special tags like @identity */
-            tag_name = attr_get_str(attribs, "name", NULL);
-
-            if(str_cmp_i(tag_name, "@identity") == 0) {
-                rc = setup_identity_tag(tag);
-                if(rc != PLCTAG_STATUS_OK) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Error setting up identity tag!");
-                    return rc;
-                }
-            } else {
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Generic PLC type only supports @identity tag, got: %s", tag_name);
-                return PLCTAG_ERR_UNSUPPORTED;
-            }
-
-            break;
-
-        default:
-            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Unknown PLC type!");
-            return PLCTAG_ERR_BAD_DEVICE;
-            break;
+        }
     }
 
-    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Done.");
+    return PLCTAG_STATUS_OK;
+}
+
+
+/*
+ * Finish a tag created without plc= once identify has named the PLC type.
+ * ponytail: byte-order overrides on such a tag start from the Logix defaults, not the PLC type's.
+ */
+int finish_identified_tag(ab_tag_p tag, attr attribs, plc_type_t plc_type) {
+    const cip_plc_type_t *plc = ab_plc_type_get(plc_type);
+
+    if(!plc || !plc->tag_create) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "The identified PLC type is not supported here!");
+        return PLCTAG_ERR_UNSUPPORTED;
+    }
+
+    tag->plc_type = plc_type;
+    tag->use_connected_msg = (plc->connected < 0) ? attr_get_int(attribs, "use_connected_msg", 1) : plc->connected;
+    tag->allow_packing = plc->allow_packing ? attr_get_int(attribs, "allow_packing", 1) : 0;
+    tag->vtable = &default_vtable;
+    tag->status = PLCTAG_STATUS_OK;
+
+    return plc->tag_create(tag, attribs, false);
+}
+
+
+int deferred_abort(plc_tag_p tag) {
+    (void)tag;
 
     return PLCTAG_STATUS_OK;
+}
+
+
+/* nothing can be read or written until the PLC type is known. */
+int deferred_busy(plc_tag_p tag) {
+    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, tag->tag_id, "The tag is waiting for its PLC to be identified.");
+
+    return PLCTAG_ERR_BUSY;
+}
+
+
+int deferred_status(plc_tag_p tag) { return tag->status; }
+
+
+/* Runs under the tag's API mutex.  Finishes the tag once identify ends. */
+int deferred_tickler(plc_tag_p p_tag) {
+    ab_tag_p tag = (ab_tag_p)p_tag;
+    int32_t refused_rc = PLCTAG_STATUS_OK;
+    plc_type_t plc_type = session_plc_type(tag->session, &refused_rc);
+    int rc = PLCTAG_STATUS_OK;
+
+    if(plc_type == AB_PLC_NONE && refused_rc == PLCTAG_STATUS_OK) { return PLCTAG_STATUS_PENDING; }
+
+    rc = (plc_type == AB_PLC_NONE) ? refused_rc : finish_identified_tag(tag, tag->deferred_attribs, plc_type);
+
+    attr_destroy(tag->deferred_attribs);
+    tag->deferred_attribs = NULL;
+
+    if(rc != PLCTAG_STATUS_OK) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "Unable to finish the tag, %s!", plc_tag_decode_error(rc));
+        tag->status = (int8_t)rc;
+        tag_raise_event(p_tag, PLCTAG_EVENT_CREATED, (int8_t)rc);
+    }
+
+    /* a create waiting on this tag checks its status again. */
+    plc_tag_generic_wake_tag(p_tag);
+
+    return rc;
 }
 
 
@@ -822,18 +913,25 @@ int ab_tag_abort_request_only(ab_tag_p tag) {
         ab_request_p req = NULL;
 
         if(tag->req) {
-            critical_block(tag->api_mutex) { req = rc_inc(tag->req); }
+            critical_block(&tag->api_mutex) { req = rc_inc(tag->req); }
         }
 
         if(req) {
             spin_block(&req->lock) { atomic_set_int32(&req->abort_request, 1); }
 
-            critical_block(tag->api_mutex) {
+            critical_block(&tag->api_mutex) {
                 if(tag->req == req) {
                     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, tag->tag_id,
                            "rc_dec: Releasing tag-owned reference to request of tag %" PRId32 ".", tag->tag_id);
                     tag->req = NULL;
-                    rc_dec(req);
+
+                    /* the session is done with it: keep it for the next request. */
+                    if(!tag->spare_req && !atomic_get_bool(&req->in_session)) {
+                        tag->spare_req = req;
+                        REQUEST_SPARE_POISON(req);
+                    } else {
+                        rc_dec(req);
+                    }
                 } else {
                     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id,
                            "Request changed out from underneath us during abort process!");
@@ -864,6 +962,21 @@ int ab_tag_abort_request_only(ab_tag_p tag) {
  * that locks the tag's mutex or only from a single thread.
  */
 
+int ab_tag_vtable_abort(plc_tag_p tag) { return ab_tag_abort_request((ab_tag_p)tag); }
+
+
+extern ab_request_p ab_tag_take_spare_request(ab_tag_p tag) {
+    ab_request_p spare = NULL;
+
+    critical_block(&tag->api_mutex) {
+        spare = tag->spare_req;
+        tag->spare_req = NULL;
+    }
+
+    return spare;
+}
+
+
 int ab_tag_abort_request(ab_tag_p tag) {
     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, tag ? tag->tag_id : 0, "Starting.");
 
@@ -887,7 +1000,7 @@ int ab_tag_abort(ab_tag_p tag) {
     if(tag) {
         ab_request_p req = NULL;
 
-        critical_block(tag->api_mutex) { req = rc_inc(tag->req); }
+        critical_block(&tag->api_mutex) { req = rc_inc(tag->req); }
 
         if(req) {
             spin_block(&req->lock) { atomic_set_int32(&req->abort_request, 1); }
@@ -915,7 +1028,8 @@ int ab_tag_abort(ab_tag_p tag) {
  *
  * Generic status checker.   May be overridden by individual PLC types.
  */
-int ab_tag_status(ab_tag_p tag) {
+int ab_tag_status(plc_tag_p tag_arg) {
+    ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
     if(tag->read_in_progress) { return PLCTAG_STATUS_PENDING; }
@@ -942,7 +1056,7 @@ int ab_tag_status(ab_tag_p tag) {
  */
 
 void ab_tag_destroy(ab_tag_p tag) {
-    ab_session_p session = NULL;
+    cip_conn_p session = NULL;
 
     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, tag ? tag->tag_id : 0, "Starting.");
 
@@ -956,29 +1070,32 @@ void ab_tag_destroy(ab_tag_p tag) {
     /* abort anything in flight */
     ab_tag_abort(tag);
 
+    /* after the abort, which can leave one here. */
+    if(tag->spare_req) { REQUEST_SPARE_UNPOISON(tag->spare_req); }
+    tag->spare_req = rc_dec(tag->spare_req);
+
     session = tag->session;
 
     /* tags should always have a session.  Release it. */
     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, tag->tag_id, "Getting ready to release tag session %p",
-           tag ? tag->session : NULL);
+           tag ? (void *)tag->session : NULL);
     if(session) {
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, tag->tag_id, "Removing tag from session.");
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, tag->tag_id, "rc_dec: Releasing session reference of tag %" PRId32 ".",
                tag->tag_id);
+        conn_stats_tag_removed(&session->stats);
         rc_dec(session);
         tag->session = NULL;
     } else {
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "No session pointer!");
     }
 
-    if(tag->ext_mutex) {
+    if(tag->ext_mutex.initialized) {
         mutex_destroy(&(tag->ext_mutex));
-        tag->ext_mutex = NULL;
     }
 
-    if(tag->api_mutex) {
+    if(tag->api_mutex.initialized) {
         mutex_destroy(&(tag->api_mutex));
-        tag->api_mutex = NULL;
     }
 
     if(tag->tag_cond_wait) {
@@ -989,6 +1106,16 @@ void ab_tag_destroy(ab_tag_p tag) {
     if(tag->byte_order && tag->byte_order->is_allocated) {
         mem_free(tag->byte_order);
         tag->byte_order = NULL;
+    }
+
+    if(tag->deferred_attribs) {
+        attr_destroy(tag->deferred_attribs);
+        tag->deferred_attribs = NULL;
+    }
+
+    if(tag->tag_string_base) {
+        mem_free(tag->tag_string_base);
+        tag->tag_string_base = NULL;
     }
 
     if(tag->data) {
@@ -1007,207 +1134,384 @@ void ab_tag_destroy(ab_tag_p tag) {
 }
 
 
-int ab_get_int_attrib(plc_tag_p raw_tag, const char *attrib_name, int default_value) {
-    int res = default_value;
+/* Attribute accessors for the table below.  An accessor returns a status, or for a byte
+ * array the number of bytes copied, and never touches tag->status -- the core records it. */
+
+static int32_t ab_get_elem_size(plc_tag_p raw_tag, int32_t *result) {
     ab_tag_p tag = (ab_tag_p)raw_tag;
 
-    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_SPEW, tag->tag_id, "Starting.");
+    *result = (int32_t)tag->elem_size;
 
-    /* assume we have a match. */
-    tag->status = PLCTAG_STATUS_OK;
-
-    /* match the attribute. */
-    if(str_cmp_i(attrib_name, "elem_size") == 0) {
-        res = tag->elem_size;
-    } else if(str_cmp_i(attrib_name, "elem_count") == 0) {
-        res = tag->elem_count;
-    } else if(str_cmp_i(attrib_name, "connection_status") == 0) {
-        /* read connection status from session */
-        if(tag->session) {
-            res = atomic_get_int32(&tag->session->connection_status);
-        } else {
-            res = PLCTAG_CONN_STATUS_DOWN; /* no session = not connected */
-        }
-    } else if(str_cmp_i(attrib_name, "connection_inactivity_timeout_ms") == 0) {
-        /* read connection inactivity timeout from session */
-        if(tag->session) {
-            res = atomic_get_int32(&tag->session->connection_inactivity_timeout_ms);
-        } else {
-            res = SESSION_DISCONNECT_TIMEOUT; /* no session = use default */
-        }
-    } else if(str_cmp_i(attrib_name, "elem_type") == 0) {
-        switch(tag->plc_type) {
-            case AB_PLC_PLC5: /* fall through */
-            case AB_PLC_MLGX: /* fall through */
-            case AB_PLC_SLC:  /* fall through */
-            case AB_PLC_LGX_PCCC: res = (int)(tag->file_type); break;
-            case AB_PLC_LGX:      /* fall through */
-            case AB_PLC_MICRO800: /* fall through */
-                                  // case AB_PLC_OMRON_NJNX:
-                res = (int)(tag->elem_type);
-                break;
-            default: pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "Unsupported PLC type %d!", tag->plc_type); break;
-        }
-    } else if(str_cmp_i(attrib_name, "raw_tag_type_bytes.length") == 0) {
-        switch(tag->plc_type) {
-            case AB_PLC_LGX:      /* fall through */
-            case AB_PLC_MICRO800: /* fall through */
-                                  // case AB_PLC_OMRON_NJNX:
-                res = (int)(tag->encoded_type_info_size);
-                break;
-            default: pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "Unsupported PLC type %d!", tag->plc_type); break;
-        }
-    } else {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "Unsupported attribute name \"%s\"!", attrib_name);
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-    }
-
-    return res;
+    return PLCTAG_STATUS_OK;
 }
 
 
-int ab_set_int_attrib(plc_tag_p raw_tag, const char *attrib_name, int new_value) {
-    ab_tag_p tag = (ab_tag_p)raw_tag;
-    int rc = PLCTAG_STATUS_OK;
-
-    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_SPEW, tag->tag_id, "Starting.");
-
-    tag->status = PLCTAG_STATUS_OK;
-
-    if(str_cmp_i(attrib_name, "connection_inactivity_timeout_ms") == 0) {
-        /* Clamp to valid range: 100ms minimum, SESSION_DISCONNECT_TIMEOUT (31000ms) maximum */
-        int clamped_value = new_value;
-        int out_of_bounds = 0;
-
-        if(clamped_value < 100) {
-            clamped_value = 100;
-            out_of_bounds = 1;
-            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id,
-                   "connection_inactivity_timeout_ms value %d clamped to minimum 100ms.", new_value);
-        } else if(clamped_value > SESSION_DISCONNECT_TIMEOUT) {
-            clamped_value = SESSION_DISCONNECT_TIMEOUT;
-            out_of_bounds = 1;
-            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id,
-                   "connection_inactivity_timeout_ms value %d clamped to maximum %d ms.", new_value, SESSION_DISCONNECT_TIMEOUT);
-        }
-
-        if(tag->session) {
-            atomic_set_int32(&tag->session->connection_inactivity_timeout_ms, clamped_value);
-            if(out_of_bounds) {
-                tag->status = PLCTAG_ERR_OUT_OF_BOUNDS;
-                rc = PLCTAG_ERR_OUT_OF_BOUNDS;
-            } else {
-                tag->status = PLCTAG_STATUS_OK;
-                rc = PLCTAG_STATUS_OK;
-            }
-        } else {
-            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id,
-                   "Cannot set connection_inactivity_timeout_ms: no session exists.");
-            tag->status = PLCTAG_ERR_NOT_FOUND;
-            rc = PLCTAG_ERR_NOT_FOUND;
-        }
-    } else {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "Unsupported attribute \"%s\"!", attrib_name);
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-        rc = PLCTAG_ERR_UNSUPPORTED;
-    }
-
-    return rc;
-}
-
-int ab_get_byte_array_attrib(plc_tag_p raw_tag, const char *attrib_name, uint8_t *buffer, int buffer_length) {
-    int rc = PLCTAG_STATUS_OK;
+static int32_t ab_get_elem_count(plc_tag_p raw_tag, int32_t *result) {
     ab_tag_p tag = (ab_tag_p)raw_tag;
 
-    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_SPEW, tag->tag_id, "Starting.");
+    *result = (int32_t)tag->elem_count;
 
-    /* assume we have a match. */
-    tag->status = PLCTAG_STATUS_OK;
-
-    /* match the attribute. */
-    if(str_cmp_i(attrib_name, "raw_tag_type_bytes") == 0) {
-        switch(tag->plc_type) {
-            case AB_PLC_LGX:      /* fall through */
-            case AB_PLC_MICRO800: /* fall through */
-                                  // case AB_PLC_OMRON_NJNX:
-                if(tag->encoded_type_info_size > buffer_length) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id,
-                           "Tag type info is larger, %d bytes, than the buffer can hold, %d bytes.", tag->encoded_type_info_size,
-                           buffer_length);
-                    rc = PLCTAG_ERR_TOO_SMALL;
-                } else if(tag->encoded_type_info_size <= buffer_length) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, tag->tag_id,
-                           "Tag type info is smaller, %d bytes, than the buffer can hold, %d bytes.", tag->encoded_type_info_size,
-                           buffer_length);
-
-                    /* copy the data */
-                    mem_copy((void *)buffer, (void *)&(tag->encoded_type_info[0]), tag->encoded_type_info_size);
-
-                    /* return the number of bytes copied */
-                    rc = tag->encoded_type_info_size;
-                }
-                break;
-            default: pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "Unsupported PLC type %d!", tag->plc_type); break;
-        }
-    } else {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "Unsupported attribute name \"%s\"!", attrib_name);
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-    }
-
-    return rc;
+    return PLCTAG_STATUS_OK;
 }
 
 
-plc_type_t get_plc_type(attr attribs) {
-    const char *cpu_type = attr_get_str(attribs, "plc", attr_get_str(attribs, "cpu", "NONE"));
+static int32_t ab_get_connection_status(plc_tag_p raw_tag, int32_t *result) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
 
-    if(!str_cmp_i(cpu_type, "plc") || !str_cmp_i(cpu_type, "plc5")) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found PLC/5 PLC.");
-        return AB_PLC_PLC5;
-    } else if(!str_cmp_i(cpu_type, "slc") || !str_cmp_i(cpu_type, "slc500")) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found SLC 500 PLC.");
-        return AB_PLC_SLC;
-    } else if(!str_cmp_i(cpu_type, "lgxpccc") || !str_cmp_i(cpu_type, "logixpccc") || !str_cmp_i(cpu_type, "lgxplc5")
-              || !str_cmp_i(cpu_type, "logixplc5") || !str_cmp_i(cpu_type, "lgx-pccc") || !str_cmp_i(cpu_type, "logix-pccc")
-              || !str_cmp_i(cpu_type, "lgx-plc5") || !str_cmp_i(cpu_type, "logix-plc5")) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found Logix-class PLC using PCCC protocol.");
-        return AB_PLC_LGX_PCCC;
-    } else if(!str_cmp_i(cpu_type, "micrologix800") || !str_cmp_i(cpu_type, "mlgx800") || !str_cmp_i(cpu_type, "micro800")) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found Micro8xx PLC.");
-        return AB_PLC_MICRO800;
-    } else if(!str_cmp_i(cpu_type, "micrologix") || !str_cmp_i(cpu_type, "mlgx")) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found MicroLogix PLC.");
-        return AB_PLC_MLGX;
-    } else if(!str_cmp_i(cpu_type, "compactlogix") || !str_cmp_i(cpu_type, "clgx") || !str_cmp_i(cpu_type, "lgx")
-              || !str_cmp_i(cpu_type, "controllogix") || !str_cmp_i(cpu_type, "contrologix") || !str_cmp_i(cpu_type, "logix")) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found ControlLogix/CompactLogix PLC.");
-        return AB_PLC_LGX;
-    } else if(!str_cmp_i(cpu_type, "omron-njnx") || !str_cmp_i(cpu_type, "omron-nj") || !str_cmp_i(cpu_type, "omron-nx")
-              || !str_cmp_i(cpu_type, "njnx") || !str_cmp_i(cpu_type, "nx1p2")) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found OMRON NJ/NX Series PLC.");
-        return AB_PLC_OMRON_NJNX;
-    } else if(!str_cmp_i(cpu_type, "generic") || !str_cmp_i(cpu_type, "cip")) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Found generic CIP device.");
-        return AB_PLC_GENERIC;
-    } else {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Unsupported device type: %s", cpu_type);
+    /* no session means the tag is not connected, which is a state and not an error. */
+    *result = (tag->session ? atomic_get_int32(&tag->session->connection_status) : (int32_t)PLCTAG_CONN_STATUS_DOWN);
 
-        return AB_PLC_NONE;
+    return PLCTAG_STATUS_OK;
+}
+
+
+static int32_t ab_get_connection_inactivity_timeout_ms(plc_tag_p raw_tag, int32_t *result) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    /* no session means the session that will be created uses the default. */
+    *result = (tag->session ? atomic_get_int32(&tag->session->connection_inactivity_timeout_ms)
+                            : (int32_t)SESSION_DISCONNECT_TIMEOUT);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+static int32_t ab_get_connection_retry_max_delay_ms(plc_tag_p raw_tag, int32_t *result) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    /* no session means the session that will be created uses the default. */
+    *result = (tag->session ? atomic_get_int32(&tag->session->connection_retry_max_delay_ms) : (int32_t)RETRY_WAIT_MAX_MS);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+static int32_t ab_set_connection_inactivity_timeout_ms(plc_tag_p raw_tag, int32_t value) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    return session_set_inactivity_timeout_ms(tag->session, tag->tag_id, value);
+}
+
+
+static int32_t ab_set_connection_retry_max_delay_ms(plc_tag_p raw_tag, int32_t value) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    return session_set_retry_max_delay_ms(tag->session, tag->tag_id, value);
+}
+
+
+static int32_t ab_get_elem_type(plc_tag_p raw_tag, int32_t *result) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    switch(tag->plc_type) {
+        case AB_PLC_PLC5: /* fall through */
+        case AB_PLC_MLGX: /* fall through */
+        case AB_PLC_SLC:  /* fall through */
+        case AB_PLC_LGX_PCCC: *result = (int32_t)(tag->file_type); break;
+
+        case AB_PLC_LGX:      /* fall through */
+        case AB_PLC_MICRO800: /* fall through */
+        case AB_PLC_OMRON_NJNX: *result = (int32_t)(tag->elem_type); break;
+
+        default:
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "Unsupported PLC type %d!", tag->plc_type);
+            return PLCTAG_ERR_UNSUPPORTED;
+    }
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/* Only the PLC types that encode CIP type information carry this. */
+static int32_t ab_get_raw_tag_type_bytes_size(plc_tag_p raw_tag) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    switch(tag->plc_type) {
+        case AB_PLC_LGX:      /* fall through */
+        case AB_PLC_MICRO800: /* fall through */
+        case AB_PLC_OMRON_NJNX: return (int32_t)(tag->encoded_type_info_size);
+
+        default:
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "Unsupported PLC type %d!", tag->plc_type);
+            return PLCTAG_ERR_UNSUPPORTED;
     }
 }
 
 
-int check_cpu(ab_tag_p tag, attr attribs) {
-    plc_type_t result = get_plc_type(attribs);
+static int32_t ab_get_raw_tag_type_bytes_length(plc_tag_p raw_tag, int32_t *result) {
+    int32_t size = ab_get_raw_tag_type_bytes_size(raw_tag);
 
-    if(result != AB_PLC_NONE) {
-        tag->plc_type = result;
-        return PLCTAG_STATUS_OK;
-    } else {
-        tag->plc_type = result;
-        return PLCTAG_ERR_BAD_DEVICE;
-    }
+    if(size < 0) { return size; }
+
+    *result = size;
+
+    return PLCTAG_STATUS_OK;
 }
+
+
+static int32_t ab_get_raw_tag_type_bytes(plc_tag_p raw_tag, uint8_t *buffer, int32_t buffer_length) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+    int32_t size = ab_get_raw_tag_type_bytes_size(raw_tag);
+
+    if(size < 0) { return size; }
+
+    if(size > buffer_length) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id,
+               "Tag type info is larger, %d bytes, than the buffer can hold, %d bytes.", (int)size, (int)buffer_length);
+        return PLCTAG_ERR_TOO_SMALL;
+    }
+
+    mem_copy((void *)buffer, (void *)&(tag->encoded_type_info[0]), (int)size);
+
+    /* the caller gets the number of bytes copied. */
+    return size;
+}
+
+
+/* The PLC type as the tag string spells it, so plc_type_t stays private. */
+static const char *ab_plc_type_name(plc_type_t plc_type) {
+    const cip_plc_type_t *plc = ab_plc_type_get(plc_type);
+
+    return plc ? plc->aliases[0] : NULL;
+}
+
+
+static int32_t ab_get_plc(plc_tag_p raw_tag, uint8_t *buffer, int32_t buffer_length) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    return attr_copy_string(ab_plc_type_name(tag->plc_type), buffer, buffer_length);
+}
+
+
+static int32_t ab_get_plc_size(plc_tag_p raw_tag) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    return attr_string_size(ab_plc_type_name(tag->plc_type));
+}
+
+
+static const char *ab_data_format_name(ab_data_format_t data_format) {
+    return (data_format == AB_DATA_FORMAT_JSON) ? "json" : "raw";
+}
+
+
+static int32_t ab_get_data_format(plc_tag_p raw_tag, uint8_t *buffer, int32_t buffer_length) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    return attr_copy_string(ab_data_format_name(tag->data_format), buffer, buffer_length);
+}
+
+
+static int32_t ab_get_data_format_size(plc_tag_p raw_tag) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    return attr_string_size(ab_data_format_name(tag->data_format));
+}
+
+
+static int32_t ab_get_use_connected_msg(plc_tag_p raw_tag, int32_t *result) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    *result = (int32_t)tag->use_connected_msg;
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+static int32_t ab_get_allow_packing(plc_tag_p raw_tag, int32_t *result) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    *result = (int32_t)tag->allow_packing;
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/* the tag's own flag: 0 sends each of its requests alone.  Used from its next request. */
+static int32_t ab_set_allow_packing(plc_tag_p raw_tag, int32_t value) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+    const cip_plc_type_t *plc = ab_plc_type_get(tag->plc_type);
+
+    if(value != 0 && value != 1) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "allow_packing must be 0 or 1, not %d.", value);
+        return PLCTAG_ERR_OUT_OF_BOUNDS;
+    }
+
+    if(value == 1 && !(plc && plc->allow_packing)) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "This PLC type does not pack requests.");
+        return PLCTAG_ERR_NOT_ALLOWED;
+    }
+
+    tag->allow_packing = value;
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+static int32_t ab_get_gateway(plc_tag_p raw_tag, uint8_t *buffer, int32_t buffer_length) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    if(!tag->session) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return attr_copy_string(tag->session->host, buffer, buffer_length);
+}
+
+
+static int32_t ab_get_gateway_size(plc_tag_p raw_tag) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    if(!tag->session) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return attr_string_size(tag->session->host);
+}
+
+
+static int32_t ab_get_gateway_port(plc_tag_p raw_tag, int32_t *result) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    if(!tag->session) { return PLCTAG_ERR_NOT_FOUND; }
+
+    *result = (int32_t)tag->session->port;
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/* The encoded CIP path, not the "1,0" text it was built from. */
+static int32_t ab_get_path(plc_tag_p raw_tag, uint8_t *buffer, int32_t buffer_length) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    if(!tag->session) { return PLCTAG_ERR_NOT_FOUND; }
+
+    if((int32_t)tag->session->conn_path_size > buffer_length) { return PLCTAG_ERR_TOO_SMALL; }
+
+    mem_copy((void *)buffer, (void *)tag->session->conn_path, (int)tag->session->conn_path_size);
+
+    return (int32_t)tag->session->conn_path_size;
+}
+
+
+static int32_t ab_get_path_size(plc_tag_p raw_tag) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    if(!tag->session) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return (int32_t)tag->session->conn_path_size;
+}
+
+
+static int32_t ab_get_conn_only_use_old_forward_open(plc_tag_p raw_tag, int32_t *result) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    return session_get_only_use_old_forward_open(tag->session, result);
+}
+
+
+static int32_t ab_set_conn_only_use_old_forward_open(plc_tag_p raw_tag, int32_t value) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    return session_set_only_use_old_forward_open(tag->session, tag->tag_id, value);
+}
+
+
+const attr_def_t ab_attribs[] = {
+    {.name = "elemsize",
+     .type = ATTR_TYPE_INT,
+     .description = "The size in bytes of a single element of this tag.",
+     .get_int = ab_get_elem_size},
+
+    {.name = "elemcount",
+     .type = ATTR_TYPE_INT,
+     .description = "The number of elements this tag holds.",
+     .get_int = ab_get_elem_count},
+
+    /* Deprecated: being removed. */
+    {.name = "elemtype",
+     .type = ATTR_TYPE_INT,
+     .description = "Deprecated. The PLC's type code for a single element of this tag.",
+     .get_int = ab_get_elem_type},
+
+    {.name = "connectionstatus",
+     .type = ATTR_TYPE_INT,
+     .description = "The state of the session or connection this tag uses, as a plc_tag_conn_status_t.",
+     .get_int = ab_get_connection_status},
+
+    {.name = "connectioninactivitytimeoutms",
+     .type = ATTR_TYPE_INT,
+     .description = "Disconnect the session after this many milliseconds without traffic.",
+     .get_int = ab_get_connection_inactivity_timeout_ms,
+     .set_int = ab_set_connection_inactivity_timeout_ms},
+
+    {.name = "connectionretrymaxdelayms",
+     .type = ATTR_TYPE_INT,
+     .description = "The longest wait between reconnect attempts, in milliseconds.",
+     .get_int = ab_get_connection_retry_max_delay_ms,
+     .set_int = ab_set_connection_retry_max_delay_ms},
+
+    {.name = "rawtagtypebytes",
+     .type = ATTR_TYPE_BYTES,
+     .description = "The encoded CIP type information for this tag.",
+     .get_bytes = ab_get_raw_tag_type_bytes,
+     .get_bytes_size = ab_get_raw_tag_type_bytes_size},
+
+    /* Deprecated: it predates plc_tag_get_attribute_size().  No new byte array gets a length
+     * attribute of its own. */
+    {.name = "rawtagtypebytes.length",
+     .type = ATTR_TYPE_INT,
+     .description = "Deprecated, use plc_tag_get_attribute_size(). The size of raw_tag_type_bytes in bytes.",
+     .get_int = ab_get_raw_tag_type_bytes_length},
+
+    /* Read-only after creation, except allow_packing and conn_only_use_old_forward_open.  Those on
+     * the shared session report PLCTAG_ERR_NOT_FOUND until it exists. */
+    {.name = "plc",
+     .type = ATTR_TYPE_STRING,
+     .description = "The PLC family this tag talks to, as a canonical name.",
+     .get_bytes = ab_get_plc,
+     .get_bytes_size = ab_get_plc_size},
+
+    {.name = "dataformat",
+     .type = ATTR_TYPE_STRING,
+     .description = "How a @tags or @udt/N tag lays out its data: raw, the PLC's listing bytes, or json.",
+     .get_bytes = ab_get_data_format,
+     .get_bytes_size = ab_get_data_format_size},
+
+    {.name = "useconnectedmsg",
+     .type = ATTR_TYPE_INT,
+     .description = "This tag uses CIP connected messaging.",
+     .get_int = ab_get_use_connected_msg},
+
+    {.name = "allowpacking",
+     .type = ATTR_TYPE_INT,
+     .description = "This tag's requests may be packed with others into one CIP request.",
+     .get_int = ab_get_allow_packing,
+     .set_int = ab_set_allow_packing},
+
+    {.name = "gateway",
+     .type = ATTR_TYPE_STRING,
+     .description = "The host name or address of the gateway this tag's session connects to.",
+     .get_bytes = ab_get_gateway,
+     .get_bytes_size = ab_get_gateway_size},
+
+    {.name = "gatewayport",
+     .type = ATTR_TYPE_INT,
+     .description = "The TCP port this tag's session connects to.",
+     .get_int = ab_get_gateway_port},
+
+    {.name = "path",
+     .type = ATTR_TYPE_BYTES,
+     .description = "The encoded CIP path from the gateway to the PLC.",
+     .get_bytes = ab_get_path,
+     .get_bytes_size = ab_get_path_size},
+
+    {.name = "connonlyuseoldforwardopen",
+     .type = ATTR_TYPE_INT,
+     .description = "This tag's session uses the original Forward Open only, never the large one.",
+     .get_int = ab_get_conn_only_use_old_forward_open,
+     .set_int = ab_set_conn_only_use_old_forward_open},
+
+    {.name = NULL},
+};
+
 
 int check_tag_name(ab_tag_p tag, const char *name) {
     int rc = PLCTAG_STATUS_OK;
@@ -1241,6 +1545,8 @@ int check_tag_name(ab_tag_p tag, const char *name) {
                 return rc;
             }
 
+            tag->pccc_addr = pccc_address;
+
             break;
 
         case AB_PLC_SLC:
@@ -1262,11 +1568,13 @@ int check_tag_name(ab_tag_p tag, const char *name) {
                 return rc;
             }
 
+            tag->pccc_addr = pccc_address;
+
             break;
 
         case AB_PLC_MICRO800:
         case AB_PLC_LGX:
-            // case AB_PLC_OMRON_NJNX:
+        case AB_PLC_OMRON_NJNX:
             if((rc = cip_encode_tag_name(tag, name)) != PLCTAG_STATUS_OK) {
                 pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "parse of CIP-style tag name %s failed!", name);
 
@@ -1300,100 +1608,6 @@ int check_tag_name(ab_tag_p tag, const char *name) {
 }
 
 
-/*
- * Validate the Common Packet Format header of a connected response.
- *
- * The caller has already checked that the response is long enough to hold this header.  Every
- * field below is chosen by the PLC and the handlers downstream use them to find the CIP data,
- * so a response that is merely long enough is not yet a response we can parse.
- *
- * The connection ID is the important one.  It is the only thing that says this data belongs to
- * our connection rather than to some other conversation on the same socket, and the tag layer
- * copies the payload straight into the tag buffer on the strength of it.
- */
-static int check_cpf_connected(ab_tag_p tag, ab_request_p request) {
-    eip_cip_co_resp *resp = (eip_cip_co_resp *)(request->data);
-    size_t data_item_start = 0;
-    size_t data_item_length = 0;
-
-    if(le2h16(resp->cpf_item_count) != 2) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "Connected response has %u CPF items, expected 2!",
-               le2h16(resp->cpf_item_count));
-        return PLCTAG_ERR_BAD_DATA;
-    }
-
-    if(le2h16(resp->cpf_cai_item_type) != AB_EIP_ITEM_CAI || le2h16(resp->cpf_cdi_item_type) != AB_EIP_ITEM_CDI) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id,
-               "Connected response CPF item types are %04" PRIx16 "/%04" PRIx16 ", expected %04" PRIx16 "/%04" PRIx16 "!",
-               le2h16(resp->cpf_cai_item_type), le2h16(resp->cpf_cdi_item_type), AB_EIP_ITEM_CAI, AB_EIP_ITEM_CDI);
-        return PLCTAG_ERR_BAD_DATA;
-    }
-
-    /*
-     * Only meaningful once ForwardOpen has actually negotiated a connection.  Until then
-     * orig_connection_id is just the local placeholder, we send connection ID zero on the
-     * wire, and the target echoes zero back -- there is no connection identity to check.
-     */
-    if(tag->session && tag->session->targ_connection_id != 0
-       && le2h32(resp->cpf_orig_conn_id) != tag->session->orig_connection_id) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id,
-               "Connected response is for connection %" PRIx32 " but ours is %" PRIx32 "!", le2h32(resp->cpf_orig_conn_id),
-               tag->session->orig_connection_id);
-        return PLCTAG_ERR_BAD_DATA;
-    }
-
-    /*
-     * The connected data item covers the connection sequence number and everything after it.
-     * Require it to match what we actually received rather than merely fit, otherwise the PLC
-     * can shorten the item and leave the handlers reading bytes it never sent.
-     */
-    data_item_start = (size_t)((uint8_t *)(&resp->cpf_conn_seq_num) - request->data);
-    data_item_length = (size_t)le2h16(resp->cpf_cdi_item_length);
-
-    if(data_item_start + data_item_length != (size_t)request->request_size) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id,
-               "Connected data item claims %zu bytes but the response is %d bytes with the item starting at %zu!",
-               data_item_length, request->request_size, data_item_start);
-        return PLCTAG_ERR_BAD_DATA;
-    }
-
-    return PLCTAG_STATUS_OK;
-}
-
-
-/* As above, but for the unconnected CPF header.  There is no connection ID to check here. */
-static int check_cpf_unconnected(ab_tag_p tag, ab_request_p request) {
-    eip_cip_uc_resp *resp = (eip_cip_uc_resp *)(request->data);
-    size_t data_item_start = 0;
-    size_t data_item_length = 0;
-
-    if(le2h16(resp->cpf_item_count) != 2) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "Unconnected response has %u CPF items, expected 2!",
-               le2h16(resp->cpf_item_count));
-        return PLCTAG_ERR_BAD_DATA;
-    }
-
-    if(le2h16(resp->cpf_nai_item_type) != AB_EIP_ITEM_NAI || le2h16(resp->cpf_udi_item_type) != AB_EIP_ITEM_UDI) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id,
-               "Unconnected response CPF item types are %04" PRIx16 "/%04" PRIx16 ", expected %04" PRIx16 "/%04" PRIx16 "!",
-               le2h16(resp->cpf_nai_item_type), le2h16(resp->cpf_udi_item_type), AB_EIP_ITEM_NAI, AB_EIP_ITEM_UDI);
-        return PLCTAG_ERR_BAD_DATA;
-    }
-
-    data_item_start = (size_t)((uint8_t *)(&resp->reply_service) - request->data);
-    data_item_length = (size_t)le2h16(resp->cpf_udi_item_length);
-
-    if(data_item_start + data_item_length != (size_t)request->request_size) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id,
-               "Unconnected data item claims %zu bytes but the response is %d bytes with the item starting at %zu!",
-               data_item_length, request->request_size, data_item_start);
-        return PLCTAG_ERR_BAD_DATA;
-    }
-
-    return PLCTAG_STATUS_OK;
-}
-
-
 /**
  * @brief Check the status of the request
  *
@@ -1410,7 +1624,6 @@ static int check_cpf_unconnected(ab_tag_p tag, ab_request_p request) {
 int check_request_status(ab_tag_p tag) {
     int rc = PLCTAG_STATUS_OK;
     ab_request_p request = NULL;
-    eip_encap *eip_header = NULL;
 
     /* check early for null pointers */
     if(!tag) {
@@ -1430,7 +1643,7 @@ int check_request_status(ab_tag_p tag) {
 
         /* make sure the request cannot be pulled out from underneath us. */
         if(tag->req) {
-            critical_block(tag->api_mutex) { request = rc_inc(tag->req); }
+            critical_block(&tag->api_mutex) { request = rc_inc(tag->req); }
         }
 
         /* it was already gone. */
@@ -1466,68 +1679,8 @@ int check_request_status(ab_tag_p tag) {
         /* if we failed above, punt out of the do/while loop. */
         if(rc != PLCTAG_STATUS_OK) { break; }
 
-        /* check the length */
-        if((request->request_size < 0) || (size_t)request->request_size < sizeof(*eip_header)) {
-            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "Insufficient data returned for even an EIP header!");
-            rc = PLCTAG_ERR_TOO_SMALL;
-            break;
-        }
-
-        eip_header = (eip_encap *)(request->data);
-
-        if(le2h32(eip_header->encap_status) != AB_EIP_OK) {
-            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "EIP command failed, response code: %d",
-                   le2h32(eip_header->encap_status));
-            rc = PLCTAG_ERR_REMOTE_ERR;
-            break;
-        }
-
-        switch(le2h16(eip_header->encap_command)) {
-            case AB_EIP_CONNECTED_SEND:
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, tag->tag_id, "Received a connected send EIP packet.");
-
-                /*
-                 * The response must hold the EIP header, the connected CPF header and at
-                 * least a minimal CIP response.  The handlers below cast the buffer to
-                 * this type and read its fields, so check the length here, once, before
-                 * any of them touch it.
-                 */
-                if((size_t)request->request_size < sizeof(eip_cip_co_resp)) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id,
-                           "Connected response of %d bytes is too short to hold a CIP response of %d bytes!",
-                           request->request_size, (int)sizeof(eip_cip_co_resp));
-                    rc = PLCTAG_ERR_TOO_SMALL;
-                    break;
-                }
-
-                rc = check_cpf_connected(tag, request);
-
-                break;
-            case AB_EIP_UNCONNECTED_SEND:
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, tag->tag_id, "Received an unconnected send EIP packet.");
-
-                /* as above, but for the unconnected CPF header. */
-                if((size_t)request->request_size < sizeof(eip_cip_uc_resp)) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id,
-                           "Unconnected response of %d bytes is too short to hold a CIP response of %d bytes!",
-                           request->request_size, (int)sizeof(eip_cip_uc_resp));
-                    rc = PLCTAG_ERR_TOO_SMALL;
-                    break;
-                }
-
-                rc = check_cpf_unconnected(tag, request);
-
-                break;
-            default:
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "Request pointer %p, header pointer %p.", request,
-                       eip_header);
-                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "Received an unknown EIP packet type %04" PRIx16 ".",
-                       le2h16(eip_header->encap_command));
-                pdebug_dump_bytes(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, request->data, request->request_size);
-
-                rc = PLCTAG_ERR_BAD_DATA;
-                break;
-        }
+        /* the session already checked the framing and handed over only the CIP reply. */
+        if(request->request_size < (int)sizeof(cip_header)) { rc = PLCTAG_ERR_TOO_SMALL; }
     } while(0);
 
     /* if this is still hanging around, release the reference */
@@ -1536,6 +1689,14 @@ int check_request_status(ab_tag_p tag) {
     if(rc_is_error(rc)) {
         /* the request is dead, from session side. */
         ab_tag_abort(tag);
+
+        /* the create's own read failed, so the create did. */
+        if(tag->first_read) {
+            tag->first_read = 0;
+            tag->status = (int8_t)rc;
+            tag->read_complete = 1;
+            tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_CREATED, (int8_t)rc);
+        }
 
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, tag->tag_id, "Response not OK with status %s.", plc_tag_decode_error(rc));
     }
