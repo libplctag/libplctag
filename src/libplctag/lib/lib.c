@@ -1564,7 +1564,7 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
  * recover all system resources when a process is terminated and this will not be necessary.
  */
 
-LIB_EXPORT void plc_tag_shutdown(void) {
+LIB_EXPORT int32_t plc_tag_shutdown(void) {
     int tag_table_entries = 0;
     lib_instance_p inst = NULL;
 
@@ -1583,7 +1583,7 @@ LIB_EXPORT void plc_tag_shutdown(void) {
     if(!inst) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0,
                "plc_tag_shutdown() called after previous shutdown, or library not running. Ignoring.");
-        return;
+        return PLCTAG_STATUS_OK;
     }
 
     /* terminate anything waiting on the library and prevent any tags from being created. */
@@ -1658,6 +1658,8 @@ LIB_EXPORT void plc_tag_shutdown(void) {
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "Modules destroyed successfully.");
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "Done.");
+
+    return PLCTAG_STATUS_OK;
 }
 
 
