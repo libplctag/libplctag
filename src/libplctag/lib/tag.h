@@ -1,0 +1,84 @@
+#pragma once
+
+/***************************************************************************
+ *   Copyright (C) 2026 by Kyle Hayes                                      *
+ *   Author Kyle Hayes  kyle.hayes@gmail.com                               *
+ *                                                                         *
+ * This software is available under either the Mozilla Public License      *
+ * version 2.0 or the GNU LGPL version 2 (or later) license, whichever     *
+ * you choose.                                                             *
+ *                                                                         *
+ * MPL 2.0:                                                                *
+ *                                                                         *
+ *   This Source Code Form is subject to the terms of the Mozilla Public   *
+ *   License, v. 2.0. If a copy of the MPL was not distributed with this   *
+ *   file, You can obtain one at http://mozilla.org/MPL/2.0/.              *
+ *                                                                         *
+ *                                                                         *
+ * LGPL 2:                                                                 *
+ *                                                                         *
+ *   This program is free software; you can redistribute it and/or modify  *
+ *   it under the terms of the GNU Library General Public License as       *
+ *   published by the Free Software Foundation; either version 2 of the    *
+ *   License, or (at your option) any later version.                       *
+ *                                                                         *
+ *   This program is distributed in the hope that it will be useful,       *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+ *   GNU General Public License for more details.                          *
+ *                                                                         *
+ *   You should have received a copy of the GNU Library General Public     *
+ *   License along with this program; if not, write to the                 *
+ *   Free Software Foundation, Inc.,                                       *
+ *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
+ ***************************************************************************/
+
+/*
+ * Tags and their operations (docs/MVP_architecture.md A7, A32), shared by lib.c and the protocol code.  lib.c
+ * owns the tag list and every change of t->op; a protocol supplies the operations through tag_ops_t.
+ */
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include <libplctag/lib/libplctag.h>
+#include <utils/bytes.h>
+
+
+struct conn_t;
+struct cip_reply_t;
+struct tag_t;
+
+/* the app's callback, as plc_tag_create_ex() takes it */
+typedef void (*tag_callback_t)(int32_t tag_id, int32_t event, int32_t status, void *userdata);
+
+/* what varies by operation (A32) */
+typedef struct {
+    int32_t started_event;   /* 0: none (create) */
+    int32_t completed_event; /* CREATED, READ_COMPLETED, WRITE_COMPLETED */
+    plctag_error_code_t (*complete)(struct tag_t *t, const struct cip_reply_t *reply);
+} tag_op_t;
+
+/* a protocol's operations; a tag points to its protocol's set from create on */
+typedef struct {
+    const tag_op_t *create;
+    const tag_op_t *read;
+    const tag_op_t *write;
+} tag_ops_t;
+
+typedef struct tag_t {
+    struct tag_t *next;     /* lib.tags */
+    struct conn_t *conn;    /* set once by create; never changes */
+    const tag_ops_t *ops;   /* the protocol's operations; set once by create */
+    const tag_op_t *op;     /* the operation in progress (A32); NULL when none */
+    bytes_t *attrs;         /* the attribute string, as given (A28, A29) */
+    bytes_t *data;          /* the app's view; NULL until the create succeeds */
+    bytes_t *write_buf;     /* the commit: data as it was at plc_tag_write() */
+    bytes_t *type;          /* from the create read; sent back in writes */
+    tag_callback_t fn;      /* NULL: no events (A15) */
+    void *userdata;
+    uint64_t op_id;         /* the current or last operation, unique (A32) */
+    int32_t id;
+    int32_t last_rc;        /* result of the last operation */
+    bool events_lost;
+} tag_t;

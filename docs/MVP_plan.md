@@ -61,15 +61,17 @@ Gate: encodings equal the golden vectors byte for byte; U23's 100000 malformed f
 | Piece | Facets | Tests |
 |---|---|---|
 | `lib` state, tag list, `find()`, IDs | A5, A8, A33 | U1, U4 |
-| Derived tag state; `op_start()`, `op_end()`; the three `tag_op_t` tables | A7, A32 | U2 |
+| `lib/tag.h`; derived tag state; `op_start()`, `op_end()`; the three operations in `protocols/cip/cip_ops.c`, `encode()` excepted | A7, A32 | U2 |
 | Callback ring: `push()`, `push_destroyed()`, `ring_has()`, derived tag count | A9, A15 | U5, U6, U7, U8 |
 | `wait_op_locked()` with a test hook for `cond_wait` | A6, A19 | U3 |
-| `abort_locked()`, `destroy_locked()` | A20, A21 | U17, U18 |
+| `abort_locked()`, `destroy_locked()` | A20, A21 | U17, U18 (its connection check in Phase 5) |
 | `tag_read_bytes()`, `tag_write_bytes()`, getters, setters, raw bytes | A22 | U19 |
 | `plc_tag_decode_error()`, `plc_tag_check_lib_version()`, debug level calls | | U20 |
 | `complete()` of each operation | A32 | U13 |
 
 Gate: all listed U tests pass under ASan and UBSan.
+
+The library target stays off (`libplctag_MVP_API_COMPLETE` in `src/libplctag/CMakeLists.txt`) until Phase 6 completes the public API; the unit tests compile the sources directly.
 
 ## Phase 5: Connections and the IO loop, no threads
 
@@ -79,7 +81,7 @@ Gate: all listed U tests pass under ASan and UBSan.
 |---|---|---|
 | Connection list, `conn_any_tag()`, `conn_matches()`, freeing unused connections | A10, A11 | U10 |
 | Setup steps, `conn_fail()` | A12 | U16 |
-| `send_next_op()`, encode errors | A13, M4 | U15, U21 |
+| `send_next_op()`, the operations' `encode()`, encode errors | A13, M4 | U15, U21 |
 | Reply matching by `out_op_id` | A14 | U14 |
 | One pass of the IO loop as a function the thread calls | A16 | U13, U14 to U16 through it |
 
@@ -97,6 +99,7 @@ Gate: all U tests pass under ASan and UBSan.
 | `plc_tag_destroy()` | A21 | S16, S17, S18 |
 | Data access and attribute calls | A22, A28 | S14, S23, W1, W2 |
 | M9 functions return `PLCTAG_ERR_NOT_IMPLEMENTED` | M9 | S24 |
+| Set `libplctag_MVP_API_COMPLETE` ON, so the library and the tests that link it build | | all S and W tests |
 | A runner script that starts `ab_server` with each test's flags | | all S and W tests |
 
 Gate: S1 to S24 and W1 to W4 pass on macOS and Linux.

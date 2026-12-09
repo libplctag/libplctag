@@ -62,7 +62,7 @@
  * A reply to a Read or Write Tag with every field checked against the frame and the request.  type and data
  * are set only for a read reply with status 0; they are slices into the frame and live no longer than it.
  */
-typedef struct {
+typedef struct cip_reply_t {
     byte_slice_t type;   /* the CIP type: 2 bytes, or 4 for a structure (0xA0, 0xA1) */
     byte_slice_t data;   /* the values after the type */
     uint16_t ext_status; /* the first extended status word, or 0 */

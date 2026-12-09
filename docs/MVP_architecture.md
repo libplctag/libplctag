@@ -61,6 +61,7 @@ A33. Functions named `*_locked` run with the lock held and never take or release
 typedef struct tag_t {
     struct tag_t *next;          /* lib.tags */
     struct conn_t *conn;         /* set once by create; never changes */
+    const tag_ops_t *ops;        /* the protocol's operations (A32); set once by create */
     const tag_op_t *op;          /* the operation in progress (A32); NULL when none */
     bytes_t *attrs;              /* the attribute string, as given (A28, A29) */
     bytes_t *data;               /* the app's view; NULL until the create succeeds */
@@ -95,20 +96,26 @@ A9. The tag count is derived, not kept: tags on the list plus `DESTROYED` entrie
 
 ## Operations
 
-A32. What varies by operation sits in a small table of function pointers, one per kind:
+A32. What varies by operation sits in a small table of function pointers, one per kind. `tag_t`, `tag_op_t` and `tag_ops_t` are in `lib/tag.h`, shared by `lib.c` and the protocol code. The tables themselves are the protocol's, in `protocols/cip/cip_ops.c`, so `lib.c` knows no protocol: create sets `t->ops = &cip_tag_ops`, and from then on `lib.c` reaches the operations only through `t->ops`.
 
 ```c
 typedef struct {
     int32_t started_event;       /* 0: none (create) */
     int32_t completed_event;     /* CREATED, READ_COMPLETED, WRITE_COMPLETED */
-    plctag_error_code_t (*encode)(tag_t *t, byte_slice_t out, byte_slice_t *rest);
-    plctag_error_code_t (*complete)(tag_t *t, cip_reply_t *reply);
+    plctag_error_code_t (*encode)(tag_t *t, struct conn_t *c, byte_slice_t out, byte_slice_t *rest);
+    plctag_error_code_t (*complete)(tag_t *t, const struct cip_reply_t *reply);
 } tag_op_t;
 
-static const tag_op_t create_op;   /* encode: Read Tag;  complete: store type, allocate data and write_buf, copy */
-static const tag_op_t read_op;     /* encode: Read Tag;  complete: length must equal data->len, copy */
-static const tag_op_t write_op;    /* encode: Write Tag from write_buf;  complete: nothing to store */
+typedef struct {
+    const tag_op_t *create;      /* encode: Read Tag;  complete: store type, allocate data and write_buf, copy */
+    const tag_op_t *read;        /* encode: Read Tag;  complete: length must equal data->len, copy */
+    const tag_op_t *write;       /* encode: Write Tag from write_buf;  complete: nothing to store */
+} tag_ops_t;
+
+extern const tag_ops_t cip_tag_ops;   /* protocols/cip/cip_ops.c */
 ```
+
+`complete()` checks the reply's service against its operation (`PLCTAG_ERR_BAD_REPLY` otherwise).
 
 Two functions are the only writers of `t->op` and `t->op_id`:
 
@@ -502,7 +509,9 @@ Generic CIP code is in `src/libplctag/protocols/cip/`; code for one CIP dialect 
 
 | File | Contents |
 |---|---|
-| `lib.c` | API functions, library state, tags, IDs, operations (A32), ring, callback thread, start, shutdown |
+| `lib.c` | API functions, library state, tags, IDs, `op_start()` and `op_end()` (A32), ring, callback thread, start, shutdown. No protocol code |
+| `tag.h` | `tag_t`, `tag_op_t`, `tag_ops_t` (A7, A32) |
+| `src/libplctag/protocols/cip/cip_ops.h`, `cip_ops.c` | `cip_tag_ops`: the CIP create, read and write operations (A32) |
 | `src/libplctag/protocols/cip/io.c` | IO thread, connections, setup steps, reply matching |
 | `src/libplctag/protocols/cip/cip.h`, `cip.c` | Encode and parse; the gateway, path and tag name checks (A17, A28) |
 | `attr_list.h` | The attribute list, with every attribute limit (A28) |

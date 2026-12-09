@@ -37,6 +37,7 @@
  * failed check prints its file and line and exits non-zero.
  */
 
+#include <float.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -48,6 +49,8 @@
 #include <utils/debug.c>
 #include <libplctag/lib/attr.c>
 #include <libplctag/protocols/cip/cip.c>
+#include <libplctag/protocols/cip/cip_ops.c>
+#include <libplctag/lib/lib.c>
 
 #include <utils/bytes.h>
 #include <utils/debug.h>
@@ -55,6 +58,9 @@
 #include <libplctag/lib/mvp_limits.h>
 #include <libplctag/lib/attr.h>
 #include <libplctag/protocols/cip/cip.h>
+#include <libplctag/protocols/cip/cip_ops.h>
+#include <libplctag/lib/tag.h>
+#include <libplctag/lib/version.h>
 #include <libplctag/protocols/cip/cip_limits.h>
 #include <libplctag/protocols/cip/frame.h>
 #include <utils/native.h>
@@ -72,9 +78,22 @@
 #define TEST_LINE_MAX (4096)
 
 
+static void test_u1_ids(void);
+static void test_u2_ops(void);
+static void test_u3_wait(void);
+static void test_u4_tag_list(void);
+static void test_u5_ring_basics(void);
+static void test_u6_ring_full(void);
+static void test_u7_ring_reserve(void);
+static void test_u8_ring_has(void);
 static void test_u9_attr_check(void);
 static void test_u11_name_encoding(void);
 static void test_u12_frames(void);
+static void test_u13_complete(void);
+static void test_u17_abort(void);
+static void test_u18_destroy(void);
+static void test_u19_data(void);
+static void test_u20_library_calls(void);
 static void test_u22_encoding(void);
 static void test_u23_malformed(void);
 static void test_u22_attr_get(void);
@@ -90,6 +109,12 @@ static size_t u25_spell(char *out, size_t out_size, attr_id_t id, uint32_t form)
 static size_t golden_load(const char *name, uint8_t *buf, size_t max);
 static bool same_bytes(byte_slice_t used, const uint8_t *expected, size_t n);
 static plctag_error_code_t u23_parse(size_t i, uint8_t *data, size_t len);
+static void test_callback(int32_t tag_id, int32_t event, int32_t status, void *userdata);
+static tag_t *test_tag(int32_t id, bool with_fn, size_t data_len);
+static void ring_clear(void);
+static void tags_clear(void);
+static void expect_entry(int32_t id, int32_t event, int32_t status);
+static plctag_error_code_t u3_wait(cond_t *c, mutex_t *m, int64_t timeout_ms);
 static FILE *log_capture_start(void);
 static size_t log_capture_lines(FILE *f, char lines[][TEST_LINE_MAX], size_t max_lines);
 THREAD_FUNC(log_from_io_thread);
@@ -98,9 +123,22 @@ THREAD_FUNC(take_lock_and_signal);
 
 extern int main(void)
 {
+    test_u1_ids();
+    test_u2_ops();
+    test_u3_wait();
+    test_u4_tag_list();
+    test_u5_ring_basics();
+    test_u6_ring_full();
+    test_u7_ring_reserve();
+    test_u8_ring_has();
     test_u9_attr_check();
     test_u11_name_encoding();
     test_u12_frames();
+    test_u13_complete();
+    test_u17_abort();
+    test_u18_destroy();
+    test_u19_data();
+    test_u20_library_calls();
     test_u22_attr_get();
     test_u22_encoding();
     test_u23_malformed();
@@ -972,6 +1010,546 @@ static void test_u23_malformed(void)
         (void)cip_frame_split(byte_slice_make(buf, (int32_t)len), &frame);
         for(size_t i = 0; i < sizeof(u23_replies) / sizeof(u23_replies[0]); i++) { CHECK(u23_parse(i, buf, len) != PLCTAG_STATUS_OK); }
     }
+}
+
+/* Phase 4 helpers: tags made by hand, as create will make them */
+static int32_t test_userdata;
+
+static void test_callback(int32_t tag_id, int32_t event, int32_t status, void *userdata)
+{
+    (void)tag_id;
+    (void)event;
+    (void)status;
+    (void)userdata;
+}
+
+
+static tag_t *test_tag(int32_t id, bool with_fn, size_t data_len)
+{
+    tag_t *t = (tag_t *)mem_alloc(sizeof(tag_t));
+
+    CHECK(t);
+    t->id = id;
+    t->ops = &cip_tag_ops;
+    t->attrs = bytes_from_str("name=x");
+    CHECK(t->attrs);
+
+    if(with_fn) {
+        t->fn = test_callback;
+        t->userdata = &test_userdata;
+    }
+
+    if(data_len > 0) {
+        t->data = bytes_alloc(data_len);
+        t->write_buf = bytes_alloc(data_len);
+        t->type = bytes_alloc(2);
+        CHECK(t->data && t->write_buf && t->type);
+    }
+
+    link_locked(t);
+
+    return t;
+}
+
+
+static void ring_clear(void)
+{
+    cb_entry_t e;
+
+    while(ring_pop_locked(&e)) {}
+}
+
+
+static void tags_clear(void)
+{
+    while(lib.tags) { destroy_locked(lib.tags); }
+
+    ring_clear();
+}
+
+
+/* the next entry in the ring, which must be for id with this event and status */
+static void expect_entry(int32_t id, int32_t event, int32_t status)
+{
+    cb_entry_t e;
+
+    CHECK(ring_pop_locked(&e));
+    CHECK(e.id == id && e.event == event && e.status == status && e.fn != NULL);
+}
+
+
+/* U1: IDs */
+static void test_u1_ids(void)
+{
+    int32_t first = 0;
+    tag_t *t = NULL;
+
+    CHECK(init_once_locked() == PLCTAG_STATUS_OK);
+    first = lib.next_id;
+    CHECK(first > 0);
+    CHECK(init_once_locked() == PLCTAG_STATUS_OK);
+    CHECK(lib.next_id == first);
+
+    lib.next_id = 100;
+    CHECK(next_id_locked() == 100 && next_id_locked() == 101 && next_id_locked() == 102);
+
+    lib.next_id = INT32_MAX;
+    CHECK(next_id_locked() == INT32_MAX && next_id_locked() == 1);
+
+    t = test_tag(2, false, 0);
+    CHECK(next_id_locked() == 3);
+    tags_clear();
+    (void)t;
+}
+
+
+/* U4: tag list */
+static void test_u4_tag_list(void)
+{
+    tag_t *a = test_tag(1, false, 0);
+    tag_t *b = test_tag(2, false, 0);
+    tag_t *c = test_tag(3, false, 0);
+
+    CHECK(find_locked(1) == a && find_locked(2) == b && find_locked(3) == c && find_locked(4) == NULL);
+
+    unlink_locked(c); /* the head: the last linked */
+    CHECK(find_locked(3) == NULL && find_locked(1) == a && find_locked(2) == b);
+    unlink_locked(a); /* the tail */
+    CHECK(find_locked(1) == NULL && find_locked(2) == b);
+    unlink_locked(b);
+    CHECK(find_locked(2) == NULL && lib.tags == NULL);
+
+    tag_free(a);
+    tag_free(b);
+    tag_free(c);
+}
+
+
+/* U2: tag state, op_start(), op_end() */
+static void test_u2_ops(void)
+{
+    const tag_op_t *ops[3] = {cip_tag_ops.create, cip_tag_ops.read, cip_tag_ops.write};
+    tag_t *t = test_tag(10, true, 0);
+    uint64_t last_op_id = 0;
+
+    for(size_t i = 0; i < 3; i++) {
+        for(size_t pass = 0; pass < 2; pass++) {
+            plctag_error_code_t rc = pass == 0 ? PLCTAG_STATUS_OK : PLCTAG_ERR_NOT_FOUND;
+
+            op_start_locked(t, ops[i]);
+            CHECK(t->op == ops[i] && t->op_id > last_op_id);
+            last_op_id = t->op_id;
+            if(ops[i]->started_event) { expect_entry(10, ops[i]->started_event, PLCTAG_STATUS_OK); }
+            CHECK(lib.ring_count == 0);
+
+            op_end_locked(t, rc);
+            CHECK(t->op == NULL && t->last_rc == rc);
+            expect_entry(10, ops[i]->completed_event, rc);
+            CHECK(lib.ring_count == 0);
+        }
+    }
+
+    /* derived state (A7): create failed with no data, then ready once data exists */
+    CHECK(t->op == NULL && t->data == NULL);
+    t->data = bytes_alloc(4);
+    CHECK(t->op == NULL && t->data != NULL);
+
+    tags_clear();
+}
+
+
+/* U5: ring basics */
+static void test_u5_ring_basics(void)
+{
+    tag_t *a = test_tag(1, true, 0);
+    tag_t *b = test_tag(2, true, 0);
+    tag_t *c = test_tag(3, false, 0);
+
+    push_locked(a, PLCTAG_EVENT_READ_STARTED, 0);
+    push_locked(b, PLCTAG_EVENT_WRITE_STARTED, 0);
+    push_locked(c, PLCTAG_EVENT_READ_STARTED, 0);
+    push_locked(a, PLCTAG_EVENT_READ_COMPLETED, PLCTAG_ERR_TIMEOUT);
+    CHECK(lib.ring_count == 3);
+    expect_entry(1, PLCTAG_EVENT_READ_STARTED, 0);
+    expect_entry(2, PLCTAG_EVENT_WRITE_STARTED, 0);
+    expect_entry(1, PLCTAG_EVENT_READ_COMPLETED, PLCTAG_ERR_TIMEOUT);
+    CHECK(lib.ring_count == 0);
+
+    tags_clear();
+}
+
+
+/* U6: ring full */
+static void test_u6_ring_full(void)
+{
+    tag_t *a = test_tag(1, true, 0);
+    cb_entry_t e;
+
+    for(size_t i = 0; i < MVP_RING_SIZE - RING_RESERVE; i++) { push_locked(a, PLCTAG_EVENT_READ_STARTED, 0); }
+    CHECK(lib.ring_count == MVP_RING_SIZE - RING_RESERVE && !a->events_lost);
+
+    push_locked(a, PLCTAG_EVENT_READ_COMPLETED, 0);
+    CHECK(lib.ring_count == MVP_RING_SIZE - RING_RESERVE && a->events_lost);
+
+    /* one free normal slot: EVENTS_LOST and the event need two */
+    CHECK(ring_pop_locked(&e));
+    push_locked(a, PLCTAG_EVENT_READ_COMPLETED, 0);
+    CHECK(lib.ring_count == MVP_RING_SIZE - RING_RESERVE - 1 && a->events_lost);
+
+    CHECK(ring_pop_locked(&e));
+    push_locked(a, PLCTAG_EVENT_READ_COMPLETED, 7);
+    CHECK(lib.ring_count == MVP_RING_SIZE - RING_RESERVE && !a->events_lost);
+    for(size_t i = 0; i < MVP_RING_SIZE - RING_RESERVE - 2; i++) { expect_entry(1, PLCTAG_EVENT_READ_STARTED, 0); }
+    expect_entry(1, PLCTAG_EVENT_EVENTS_LOST, 0);
+    expect_entry(1, PLCTAG_EVENT_READ_COMPLETED, 7);
+
+    tags_clear();
+}
+
+
+/* U7: ring reserve */
+static void test_u7_ring_reserve(void)
+{
+    static tag_t many[MVP_MAX_TAGS];
+    tag_t *a = test_tag(1, true, 0);
+
+    for(size_t i = 0; i < MVP_RING_SIZE - RING_RESERVE; i++) { push_locked(a, PLCTAG_EVENT_READ_STARTED, (int32_t)i); }
+
+    for(size_t i = 0; i < MVP_MAX_TAGS; i++) {
+        many[i].id = (int32_t)(i + 100);
+        many[i].fn = test_callback;
+        many[i].events_lost = true;
+        push_destroyed_locked(&many[i]);
+    }
+
+    CHECK(lib.ring_count == MVP_RING_SIZE);
+    for(size_t i = 0; i < MVP_RING_SIZE - RING_RESERVE; i++) { expect_entry(1, PLCTAG_EVENT_READ_STARTED, (int32_t)i); }
+    for(size_t i = 0; i < MVP_MAX_TAGS; i++) {
+        expect_entry((int32_t)(i + 100), PLCTAG_EVENT_EVENTS_LOST, 0);
+        expect_entry((int32_t)(i + 100), PLCTAG_EVENT_DESTROYED, 0);
+    }
+
+    tags_clear();
+}
+
+
+/* U8: ring_has() */
+static void test_u8_ring_has(void)
+{
+    tag_t *five = test_tag(5, true, 0);
+    tag_t *six = test_tag(6, true, 0);
+    cb_entry_t e;
+
+    push_locked(five, PLCTAG_EVENT_READ_STARTED, 0);
+    push_locked(six, PLCTAG_EVENT_READ_STARTED, 0);
+    push_locked(five, PLCTAG_EVENT_READ_COMPLETED, 0);
+
+    CHECK(ring_has_locked(5) && ring_has_locked(6) && !ring_has_locked(7));
+    CHECK(ring_pop_locked(&e));
+    CHECK(ring_has_locked(5) && ring_has_locked(6));
+    CHECK(ring_pop_locked(&e));
+    CHECK(ring_has_locked(5) && !ring_has_locked(6));
+    CHECK(ring_pop_locked(&e));
+    CHECK(!ring_has_locked(5));
+
+    /* the derived tag count: tags on the list plus undelivered DESTROYED entries (A9) */
+    CHECK(tag_count_locked() == 2);
+    destroy_locked(six);
+    CHECK(tag_count_locked() == 2);
+    ring_clear();
+    CHECK(tag_count_locked() == 1);
+
+    tags_clear();
+}
+
+
+/* U3: wait_op_locked() by ID, with a cond_wait stand-in that does one thing per wake */
+static int32_t u3_mode;
+static int32_t u3_id;
+
+static plctag_error_code_t u3_wait(cond_t *c, mutex_t *m, int64_t timeout_ms)
+{
+    tag_t *t = find_locked(u3_id);
+
+    (void)c;
+    (void)m;
+    (void)timeout_ms;
+
+    if(u3_mode == 1) { op_end_locked(t, PLCTAG_STATUS_OK); }
+
+    if(u3_mode == 2) { destroy_locked(t); }
+
+    if(u3_mode == 3) {
+        op_end_locked(t, PLCTAG_ERR_BAD_DATA);
+        op_start_locked(t, t->ops->read);
+    }
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+static void test_u3_wait(void)
+{
+    tag_t *t = NULL;
+    uint64_t first_op = 0;
+
+    u3_id = 20;
+
+    /* the operation ends OK */
+    t = test_tag(u3_id, true, 4);
+    op_start_locked(t, t->ops->read);
+    u3_mode = 1;
+    CHECK(wait_op_locked(u3_id, t->op_id, 1000, u3_wait) == PLCTAG_STATUS_OK);
+
+    /* the tag is destroyed during the wait: freed, and never touched again */
+    u3_mode = 2;
+    op_start_locked(t, t->ops->read);
+    CHECK(wait_op_locked(u3_id, t->op_id, 1000, u3_wait) == PLCTAG_ERR_ABORT);
+    CHECK(find_locked(u3_id) == NULL);
+    ring_clear();
+
+    /* the operation ends and another starts: the first one's result */
+    t = test_tag(u3_id, true, 4);
+    op_start_locked(t, t->ops->read);
+    first_op = t->op_id;
+    u3_mode = 3;
+    CHECK(wait_op_locked(u3_id, first_op, 1000, u3_wait) == PLCTAG_ERR_BAD_DATA);
+    CHECK(t->op == t->ops->read && t->op_id > first_op);
+    op_end_locked(t, PLCTAG_STATUS_OK);
+    ring_clear();
+
+    /* nothing happens until the deadline */
+    u3_mode = 0;
+    op_start_locked(t, t->ops->read);
+    expect_entry(u3_id, PLCTAG_EVENT_READ_STARTED, 0);
+    CHECK(wait_op_locked(u3_id, t->op_id, 20, u3_wait) == PLCTAG_ERR_TIMEOUT);
+    CHECK(t->op == NULL && t->last_rc == PLCTAG_ERR_TIMEOUT);
+    expect_entry(u3_id, PLCTAG_EVENT_READ_COMPLETED, PLCTAG_ERR_TIMEOUT);
+
+    tags_clear();
+}
+
+
+/* U13: complete() of each operation, and the status table */
+static void test_u13_complete(void)
+{
+    static uint8_t type[] = {0xc4, 0x00};
+    static uint8_t value[] = {1, 2, 3, 4};
+    static uint8_t other[] = {9, 9, 9, 9};
+    static uint8_t longer[] = {1, 2, 3, 4, 5};
+    tag_t *t = test_tag(30, true, 0);
+    cip_reply_t reply;
+
+    memset(&reply, 0, sizeof(reply));
+    reply.service = CIP_SERVICE_READ | CIP_SERVICE_REPLY;
+    reply.type = byte_slice_make(type, 2);
+    reply.data = byte_slice_make(value, 4);
+
+    /* create: type, data and write_buf, at the size returned */
+    CHECK(t->ops->create->complete(t, &reply) == PLCTAG_STATUS_OK);
+    CHECK(t->type && t->type->len == 2 && memcmp(t->type->data, type, 2) == 0);
+    CHECK(t->data && t->data->len == 4 && memcmp(t->data->data, value, 4) == 0);
+    CHECK(t->write_buf && t->write_buf->len == 4);
+
+    /* read: the right length replaces the data; another length changes nothing */
+    reply.data = byte_slice_make(other, 4);
+    CHECK(t->ops->read->complete(t, &reply) == PLCTAG_STATUS_OK);
+    CHECK(memcmp(t->data->data, other, 4) == 0);
+    reply.data = byte_slice_make(longer, 5);
+    CHECK(t->ops->read->complete(t, &reply) == PLCTAG_ERR_BAD_REPLY);
+    CHECK(memcmp(t->data->data, other, 4) == 0);
+
+    /* a reply to the other service */
+    CHECK(t->ops->write->complete(t, &reply) == PLCTAG_ERR_BAD_REPLY);
+    reply.service = CIP_SERVICE_WRITE | CIP_SERVICE_REPLY;
+    CHECK(t->ops->write->complete(t, &reply) == PLCTAG_STATUS_OK);
+    CHECK(t->ops->read->complete(t, &reply) == PLCTAG_ERR_BAD_REPLY);
+
+    /* the status in front of complete() (A14): every row of the table, a partial reply, an unknown status */
+    for(size_t i = 0; i < sizeof(cip_statuses) / sizeof(cip_statuses[0]); i++) {
+        reply.status = (uint8_t)cip_statuses[i].status;
+        reply.ext_status = (uint16_t)(cip_statuses[i].ext_status < 0 ? 0 : cip_statuses[i].ext_status);
+        CHECK(cip_status_to_error(&reply) == cip_statuses[i].rc);
+    }
+    reply.status = CIP_STATUS_PARTIAL;
+    CHECK(cip_status_to_error(&reply) == PLCTAG_ERR_TOO_LARGE);
+    reply.status = 0x99;
+    CHECK(cip_status_to_error(&reply) == PLCTAG_ERR_REMOTE_ERR);
+
+    tags_clear();
+}
+
+
+/* U17: abort_locked() */
+static void test_u17_abort(void)
+{
+    const tag_op_t *ops[3] = {cip_tag_ops.create, cip_tag_ops.read, cip_tag_ops.write};
+    tag_t *t = test_tag(40, true, 0);
+
+    CHECK(abort_locked(41) == PLCTAG_ERR_NOT_FOUND);
+    CHECK(abort_locked(40) == PLCTAG_STATUS_OK && lib.ring_count == 0);
+
+    for(size_t i = 0; i < 3; i++) {
+        op_start_locked(t, ops[i]);
+        ring_clear();
+        CHECK(abort_locked(40) == PLCTAG_STATUS_OK);
+        CHECK(t->op == NULL && t->last_rc == PLCTAG_ERR_ABORT);
+        expect_entry(40, ops[i]->completed_event, PLCTAG_ERR_ABORT);
+        CHECK(lib.ring_count == 0);
+    }
+
+    /* an aborted create is final: no data, no operation */
+    CHECK(t->data == NULL && t->op == NULL);
+
+    tags_clear();
+}
+
+
+/* U18: destroy_locked() */
+static void test_u18_destroy(void)
+{
+    int32_t before = 0;
+    tag_t *t = NULL;
+    cb_entry_t e;
+
+    /* idle, with fn: freed at once (the tag, its attrs, data, write_buf and type), then DESTROYED */
+    t = test_tag(50, true, 8);
+    before = atomic_i32_load(&mem_live_count);
+    destroy_locked(t);
+    CHECK(atomic_i32_load(&mem_live_count) == before - 5);
+    CHECK(find_locked(50) == NULL);
+    CHECK(ring_pop_locked(&e));
+    CHECK(e.id == 50 && e.event == PLCTAG_EVENT_DESTROYED && e.fn == test_callback && e.userdata == &test_userdata);
+    CHECK(lib.ring_count == 0);
+
+    /* without fn: no event */
+    t = test_tag(51, false, 0);
+    before = atomic_i32_load(&mem_live_count);
+    destroy_locked(t);
+    CHECK(atomic_i32_load(&mem_live_count) == before - 2);
+    CHECK(lib.ring_count == 0);
+
+    /* an operation in progress ends first, with ABORT */
+    t = test_tag(52, true, 4);
+    op_start_locked(t, t->ops->write);
+    ring_clear();
+    destroy_locked(t);
+    expect_entry(52, PLCTAG_EVENT_WRITE_COMPLETED, PLCTAG_ERR_ABORT);
+    expect_entry(52, PLCTAG_EVENT_DESTROYED, 0);
+    CHECK(lib.ring_count == 0 && lib.tags == NULL);
+}
+
+
+/* U19: getters, setters, raw bytes */
+static void test_u19_data(void)
+{
+    uint8_t raw[16];
+    int32_t widths[4] = {1, 2, 4, 8};
+
+    test_tag(60, false, 16);
+
+    for(size_t w = 0; w < 4; w++) {
+        int32_t n = widths[w];
+        int32_t offsets[2] = {0, 16 - n};
+
+        for(size_t o = 0; o < 2; o++) {
+            int32_t at = offsets[o];
+
+            if(n == 1) {
+                CHECK(plc_tag_set_uint8(60, at, 0xfe) == PLCTAG_STATUS_OK && plc_tag_get_uint8(60, at) == 0xfe);
+                CHECK(plc_tag_set_int8(60, at, -5) == PLCTAG_STATUS_OK && plc_tag_get_int8(60, at) == -5);
+            }
+
+            if(n == 2) {
+                CHECK(plc_tag_set_uint16(60, at, 0xfedc) == PLCTAG_STATUS_OK && plc_tag_get_uint16(60, at) == 0xfedc);
+                CHECK(plc_tag_set_int16(60, at, -1234) == PLCTAG_STATUS_OK && plc_tag_get_int16(60, at) == -1234);
+            }
+
+            if(n == 4) {
+                CHECK(plc_tag_set_uint32(60, at, 0xfedcba98u) == PLCTAG_STATUS_OK && plc_tag_get_uint32(60, at) == 0xfedcba98u);
+                CHECK(plc_tag_set_int32(60, at, -123456) == PLCTAG_STATUS_OK && plc_tag_get_int32(60, at) == -123456);
+                CHECK(plc_tag_set_float32(60, at, 1.5f) == PLCTAG_STATUS_OK && plc_tag_get_float32(60, at) == 1.5f);
+            }
+
+            if(n == 8) {
+                CHECK(plc_tag_set_uint64(60, at, 0xfedcba9876543210ull) == PLCTAG_STATUS_OK
+                      && plc_tag_get_uint64(60, at) == 0xfedcba9876543210ull);
+                CHECK(plc_tag_set_int64(60, at, -1234567890123ll) == PLCTAG_STATUS_OK && plc_tag_get_int64(60, at) == -1234567890123ll);
+                CHECK(plc_tag_set_float64(60, at, -2.25) == PLCTAG_STATUS_OK && plc_tag_get_float64(60, at) == -2.25);
+            }
+        }
+    }
+
+    /* one past the end: the error value, or PLCTAG_ERR_OUT_OF_BOUNDS */
+    CHECK(plc_tag_get_uint8(60, 16) == UINT8_MAX && plc_tag_get_int8(60, 16) == INT8_MIN);
+    CHECK(plc_tag_get_uint16(60, 15) == UINT16_MAX && plc_tag_get_int16(60, 15) == INT16_MIN);
+    CHECK(plc_tag_get_uint32(60, 13) == UINT32_MAX && plc_tag_get_int32(60, 13) == INT32_MIN);
+    CHECK(plc_tag_get_uint64(60, 9) == UINT64_MAX && plc_tag_get_int64(60, 9) == INT64_MIN);
+    CHECK(plc_tag_get_float32(60, 13) == FLT_MIN && plc_tag_get_float64(60, 9) == DBL_MIN);
+    CHECK(plc_tag_get_int32(60, -1) == INT32_MIN);
+    CHECK(plc_tag_set_uint8(60, 16, 1) == PLCTAG_ERR_OUT_OF_BOUNDS && plc_tag_set_uint64(60, 9, 1) == PLCTAG_ERR_OUT_OF_BOUNDS);
+    CHECK(plc_tag_set_int32(60, -1, 1) == PLCTAG_ERR_OUT_OF_BOUNDS);
+    CHECK(plc_tag_set_int32(61, 0, 1) == PLCTAG_ERR_NOT_FOUND && plc_tag_get_int32(61, 0) == INT32_MIN);
+
+    /* little-endian, as ControlLogix stores it */
+    CHECK(plc_tag_set_uint32(60, 0, 0x01020304u) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_raw_bytes(60, 0, raw, 16) == PLCTAG_STATUS_OK);
+    CHECK(raw[0] == 4 && raw[1] == 3 && raw[2] == 2 && raw[3] == 1);
+
+    /* raw bytes past the end, with NULL, and a round trip */
+    CHECK(plc_tag_get_raw_bytes(60, 1, raw, 16) == PLCTAG_ERR_OUT_OF_BOUNDS);
+    CHECK(plc_tag_set_raw_bytes(60, 0, raw, 17) == PLCTAG_ERR_OUT_OF_BOUNDS);
+    CHECK(plc_tag_get_raw_bytes(60, 0, raw, -1) == PLCTAG_ERR_OUT_OF_BOUNDS);
+    CHECK(plc_tag_get_raw_bytes(60, 0, NULL, 4) == PLCTAG_ERR_NULL_PTR);
+    CHECK(plc_tag_set_raw_bytes(60, 0, NULL, 4) == PLCTAG_ERR_NULL_PTR);
+    memset(raw, 0xab, sizeof(raw));
+    CHECK(plc_tag_set_raw_bytes(60, 0, raw, 16) == PLCTAG_STATUS_OK && plc_tag_get_uint64(60, 8) == 0xababababababababull);
+
+    /* a tag whose create has not finished has no data */
+    test_tag(62, false, 0);
+    CHECK(plc_tag_get_uint8(62, 0) == UINT8_MAX && plc_tag_set_uint8(62, 0, 1) == PLCTAG_ERR_OUT_OF_BOUNDS);
+
+    tags_clear();
+}
+
+
+/* U20: plc_tag_decode_error(), plc_tag_check_lib_version(), the debug level */
+static void test_u20_library_calls(void)
+{
+    static const struct {
+        int32_t major, minor, patch;
+        int32_t rc;
+    } versions[] = {
+        {LIB_VER_MAJOR, LIB_VER_MINOR, LIB_VER_PATCH, PLCTAG_STATUS_OK},
+        {LIB_VER_MAJOR, LIB_VER_MINOR, 0, PLCTAG_STATUS_OK},
+        {LIB_VER_MAJOR, 0, 999, PLCTAG_STATUS_OK},
+        {LIB_VER_MAJOR, LIB_VER_MINOR, LIB_VER_PATCH + 1, PLCTAG_ERR_UNSUPPORTED},
+        {LIB_VER_MAJOR, LIB_VER_MINOR + 1, 0, PLCTAG_ERR_UNSUPPORTED},
+        {LIB_VER_MAJOR - 1, LIB_VER_MINOR, LIB_VER_PATCH, PLCTAG_ERR_UNSUPPORTED},
+        {LIB_VER_MAJOR + 1, 0, 0, PLCTAG_ERR_UNSUPPORTED},
+        {LIB_VER_MAJOR, -1, 0, PLCTAG_ERR_UNSUPPORTED},
+        {LIB_VER_MAJOR, 0, -1, PLCTAG_ERR_UNSUPPORTED},
+    };
+
+    for(int32_t code = PLCTAG_ERR_BUSY; code <= PLCTAG_STATUS_PENDING; code++) {
+        const char *name = plc_tag_decode_error(code);
+        CHECK(name && strncmp(name, "PLCTAG_", 7) == 0);
+    }
+    CHECK(strcmp(plc_tag_decode_error(PLCTAG_ERR_TIMEOUT), "PLCTAG_ERR_TIMEOUT") == 0);
+    CHECK(strcmp(plc_tag_decode_error(INT32_MIN), "Unknown error.") == 0);
+    CHECK(strcmp(plc_tag_decode_error(INT32_MAX), "Unknown error.") == 0);
+    CHECK(strcmp(plc_tag_decode_error(12345), "Unknown error.") == 0);
+
+    for(size_t i = 0; i < sizeof(versions) / sizeof(versions[0]); i++) {
+        CHECK(plc_tag_check_lib_version(versions[i].major, versions[i].minor, versions[i].patch) == versions[i].rc);
+    }
+
+    plc_tag_set_debug_level(3);
+    CHECK(plc_tag_get_debug_level() == 3);
+    plc_tag_set_debug_level(9);
+    CHECK(plc_tag_get_debug_level() == 3);
+    plc_tag_set_debug_level(0);
+    CHECK(plc_tag_get_debug_level() == 0);
 }
 
 static FILE *log_capture_start(void)

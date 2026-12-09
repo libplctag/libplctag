@@ -83,7 +83,8 @@ set(libplctag_MVP_FILES
     utils/native.h utils/native.c utils/bytes.h utils/debug.h utils/debug.c
     libplctag/lib/mvp_limits.h libplctag/protocols/cip/frame.h libplctag/protocols/cip/cip_limits.h
     libplctag/lib/attr_list.h libplctag/lib/attr.h libplctag/lib/attr.c
-    libplctag/protocols/cip/cip.h libplctag/protocols/cip/cip.c libplctag/protocols/cip/io.c libplctag/lib/lib.c)
+    libplctag/protocols/cip/cip.h libplctag/protocols/cip/cip.c libplctag/protocols/cip/io.c
+    libplctag/lib/tag.h libplctag/protocols/cip/cip_ops.h libplctag/protocols/cip/cip_ops.c libplctag/lib/lib.c)
 set(libplctag_MVP_C_SRCS "")
 foreach(mvp_file ${libplctag_MVP_FILES})
     set(mvp_path "${CMAKE_CURRENT_LIST_DIR}/../${mvp_file}")
@@ -104,10 +105,11 @@ if(CLANG_TIDY_EXE AND libplctag_MVP_C_SRCS)
         COMMENT "clang-tidy brace check on the library sources")
 endif()
 
-# ponytail: the library has its API functions only once lib.c exists (MVP Phase 6).  Until then the
+# ponytail: lib.c has the whole public API only at the end of MVP Phase 6, which sets this ON.  Until then the
 # library, and every target that links it, is skipped; the MVP unit tests compile the sources directly.
-if(NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/lib/lib.c")
-    message(STATUS "libplctag: lib/lib.c does not exist yet.  The library, and every target that links it, is skipped.")
+set(libplctag_MVP_API_COMPLETE OFF)
+if(NOT libplctag_MVP_API_COMPLETE)
+    message(STATUS "libplctag: the MVP public API is not complete yet.  The library, and every target that links it, is skipped.")
 else()
 
 
