@@ -75,7 +75,7 @@ The library target stays off (`libplctag_MVP_API_COMPLETE` in `src/libplctag/CMa
 
 ## Phase 5: Connections and the IO loop, no threads
 
-`src/libplctag/protocols/cip/io.c`, driven step by step by the unit tests with fake sockets.
+`src/libplctag/protocols/cip/io.c`, driven step by step by the unit tests. The tests use real sockets on loopback: the test plays the PLC, accepting the connection and answering with the golden replies. No fake socket layer is needed.
 
 | Piece | Facets | Tests |
 |---|---|---|
@@ -84,6 +84,9 @@ The library target stays off (`libplctag_MVP_API_COMPLETE` in `src/libplctag/CMa
 | `send_next_op()`, the operations' `encode()`, encode errors | A13, M4 | U15, U21 |
 | Reply matching by `out_op_id` | A14 | U14 |
 | One pass of the IO loop as a function the thread calls | A16 | U13, U14 to U16 through it |
+| `conn_get_locked()` for create; U18's connection check | A10, A11 | U10, U18 |
+
+U21 is part of U15: its encode error is the write too large. The IO pass releases the lock around `poll()` itself, so the tests call it inside `critical_block()`.
 
 Gate: all U tests pass under ASan and UBSan.
 

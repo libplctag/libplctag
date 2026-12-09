@@ -102,7 +102,7 @@ A32. What varies by operation sits in a small table of function pointers, one pe
 typedef struct {
     int32_t started_event;       /* 0: none (create) */
     int32_t completed_event;     /* CREATED, READ_COMPLETED, WRITE_COMPLETED */
-    plctag_error_code_t (*encode)(tag_t *t, struct conn_t *c, byte_slice_t out, byte_slice_t *rest);
+    byte_slice_t (*encode)(const tag_t *t, byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq);
     plctag_error_code_t (*complete)(tag_t *t, const struct cip_reply_t *reply);
 } tag_op_t;
 
@@ -115,7 +115,9 @@ typedef struct {
 extern const tag_ops_t cip_tag_ops;   /* protocols/cip/cip_ops.c */
 ```
 
-`complete()` checks the reply's service against its operation (`PLCTAG_ERR_BAD_REPLY` otherwise).
+`encode()` works like the `cip.c` encoders: it returns what is left of `out`, or an error slice. It gets the connection's three values, not the connection, so `conn_t` stays private to `io.c` and an operation cannot change a connection. `complete()` checks the reply's service against its operation (`PLCTAG_ERR_BAD_REPLY` otherwise).
+
+`tag.h` also declares the two `lib.c` functions that the protocol code calls: `tag_list_locked()`, the head of `lib.tags`, and `op_end_locked()`.
 
 Two functions are the only writers of `t->op` and `t->op_id`:
 
@@ -130,7 +132,7 @@ Every started operation therefore ends exactly once, with its completion event. 
 
 ```c
 typedef struct conn_t {
-    struct conn_t *next;         /* lib.conns */
+    struct conn_t *next;         /* conns, in io.c */
     int64_t retry_at_ms;         /* no socket: when to connect again */
     int64_t deadline_ms;         /* 0: nothing outstanding */
     uint64_t out_op_id;          /* the operation whose request is out; 0: none */
@@ -145,7 +147,7 @@ typedef struct conn_t {
 } conn_t;
 ```
 
-A10. Connection list: one singly linked list `lib.conns`. A connection keeps no attribute string: its key, the address and port from `gateway` plus the encoded `path`, is the key of every tag on it. `conn_any_tag(c)` scans `lib.tags` for a tag whose `conn` is `c`. `conn_matches(c, attrs)` derives both keys, from that tag's `attrs` and from the new create's string, into stack buffers and compares them, so `10.0.0.1` and `10.0.0.1:44818` match. A connection with no tag matches nothing. Create finds or adds under the lock. The IO thread derives the address at each connect and the path at each Forward Open from `conn_any_tag(c)`.
+A10. Connection list: one singly linked list, `conns` in `io.c`, guarded by `lib.mu` like everything else. A connection keeps no attribute string: its key, the address and port from `gateway` plus the encoded `path`, is the key of every tag on it. `conn_any_tag(c)` scans `lib.tags` for a tag whose `conn` is `c`. `conn_matches(c, attrs)` derives both keys, from that tag's `attrs` and from the new create's string, into stack buffers and compares them, so `10.0.0.1` and `10.0.0.1:44818` match. A connection with no tag matches nothing. Create finds or adds under the lock with `conn_get_locked(attrs, &c_new)`. The IO thread derives the address at each connect and the path at each Forward Open from `conn_any_tag(c)`.
 
 A11. Lifetime: a connection is in use while a tag on `lib.tags` points to it; nothing counts that. `t->conn` is set once, by create, and never changes. Only the IO thread frees a connection: at each pass, one with no tag is closed (no Forward Close), unlinked and freed. A connection is always linked in the same lock hold that links its first tag, so the IO thread never sees a new one before it has a tag. The IO thread keeps connection pointers across `poll()`; nothing else does.
 
@@ -154,7 +156,7 @@ A12. Setup is a fixed sequence of steps, not a state enum:
 ```c
 typedef struct {
     const char *name;                                           /* for log lines */
-    plctag_error_code_t (*start)(conn_t *c);                    /* send, set deadline_ms */
+    plctag_error_code_t (*start)(conn_t *c, const char *attrs); /* send; attrs of any tag on c */
     plctag_error_code_t (*finish)(conn_t *c, byte_slice_t frame);
 } conn_step_t;
 
@@ -165,7 +167,7 @@ static const conn_step_t conn_steps[] = {
 };
 ```
 
-`c->step` counts the steps done; the connection is up exactly when `c->step == CONN_STEP_COUNT`. A step's `finish()` returning OK adds 1 to `step` and clears `deadline_ms`; any error goes to `conn_fail()`. `conn_fail()` is the one failure path: close the socket, clear `tx` and `rx` (zero their bytes, `len = 0`) so nothing from the old socket is sent or parsed on the next one, `step = 0`, `deadline_ms = 0`, `out_op_id = 0`, `retry_at_ms = now + MVP_RETRY_MS`. Its causes: a connect or socket error, a close, a deadline passed (`MVP_REQUEST_TIMEOUT_MS`), a Forward Open rejection, any frame that is malformed or not the one expected (M10). A tag whose request was out still has its operation in progress, so it is sent again after the reconnect with no special code.
+`c->step` counts the steps done; the connection is up exactly when `c->step == CONN_STEP_COUNT`. The pass sets `deadline_ms` after a `start()` succeeds. A frame during setup with nothing outstanding fails the connection. A step's `finish()` returning OK adds 1 to `step` and clears `deadline_ms`; any error goes to `conn_fail()`. `conn_fail()` is the one failure path: close the socket, clear `tx` and `rx` (zero their bytes, `len = 0`) so nothing from the old socket is sent or parsed on the next one, `step = 0`, `deadline_ms = 0`, `out_op_id = 0`, `retry_at_ms = now + MVP_RETRY_MS`. Its causes: a connect or socket error, a close, a deadline passed (`MVP_REQUEST_TIMEOUT_MS`), a Forward Open rejection, any frame that is malformed or not the one expected (M10). A tag whose request was out still has its operation in progress, so it is sent again after the reconnect with no special code.
 
 A13. One request in flight per connection. When the connection is up and nothing is outstanding, `send_next_op()` picks, among tags with this connection and an operation in progress, the one with the smallest `op_id`, so tags are sent in the order their operations started (M6). It calls `t->op->encode()` into `tx`, then sets `out_op_id = t->op_id`, the sequence number and `deadline_ms`. An encode error (a write too large, M4) ends that operation with `op_end(t, rc)` and nothing is sent.
 
@@ -512,7 +514,7 @@ Generic CIP code is in `src/libplctag/protocols/cip/`; code for one CIP dialect 
 | `lib.c` | API functions, library state, tags, IDs, `op_start()` and `op_end()` (A32), ring, callback thread, start, shutdown. No protocol code |
 | `tag.h` | `tag_t`, `tag_op_t`, `tag_ops_t` (A7, A32) |
 | `src/libplctag/protocols/cip/cip_ops.h`, `cip_ops.c` | `cip_tag_ops`: the CIP create, read and write operations (A32) |
-| `src/libplctag/protocols/cip/io.c` | IO thread, connections, setup steps, reply matching |
+| `src/libplctag/protocols/cip/io.h`, `io.c` | IO pass (and, from Phase 6, the IO thread), connections, setup steps, reply matching |
 | `src/libplctag/protocols/cip/cip.h`, `cip.c` | Encode and parse; the gateway, path and tag name checks (A17, A28) |
 | `attr_list.h` | The attribute list, with every attribute limit (A28) |
 | `mvp_limits.h` | `MVP_MAX_TAGS`, `MVP_RING_SIZE` (Limits) |

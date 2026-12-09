@@ -34,7 +34,8 @@
  ***************************************************************************/
 
 /*
- * The CIP tag operations (docs/MVP_architecture.md A32): what a create, read or write does with its reply.
+ * The CIP tag operations (docs/MVP_architecture.md A32): the request a create, read or write sends, and what
+ * it does with the reply.
  */
 
 #include <libplctag/lib/tag.h>

@@ -142,7 +142,6 @@ static void link_locked(tag_t *t);
 static void unlink_locked(tag_t *t);
 static int32_t next_id_locked(void);
 static void op_start_locked(tag_t *t, const tag_op_t *op);
-static void op_end_locked(tag_t *t, plctag_error_code_t rc);
 static void push_locked(tag_t *t, int32_t event, int32_t status);
 static void push_destroyed_locked(tag_t *t);
 static void ring_put_locked(tag_t *t, int32_t event, int32_t status);
@@ -407,6 +406,9 @@ static void unlink_locked(tag_t *t)
 }
 
 
+extern tag_t *tag_list_locked(void) { return lib.tags; }
+
+
 /* the next ID in sequence, wrapping from INT32_MAX to 1, skipping live IDs (R13); at most MVP_MAX_TAGS are live */
 static int32_t next_id_locked(void)
 {
@@ -435,7 +437,7 @@ static void op_start_locked(tag_t *t, const tag_op_t *op)
 }
 
 
-static void op_end_locked(tag_t *t, plctag_error_code_t rc)
+extern void op_end_locked(tag_t *t, plctag_error_code_t rc)
 {
     t->last_rc = rc;
     push_locked(t, t->op->completed_event, rc);

@@ -42,6 +42,7 @@
 #include <stdint.h>
 
 #include <libplctag/lib/libplctag.h>
+#include <utils/byte_slice.h>
 #include <utils/bytes.h>
 
 
@@ -56,6 +57,8 @@ typedef void (*tag_callback_t)(int32_t tag_id, int32_t event, int32_t status, vo
 typedef struct {
     int32_t started_event;   /* 0: none (create) */
     int32_t completed_event; /* CREATED, READ_COMPLETED, WRITE_COMPLETED */
+    /* the request into out, as the CIP encoders do: returns what is left, or an error slice */
+    byte_slice_t (*encode)(const struct tag_t *t, byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq);
     plctag_error_code_t (*complete)(struct tag_t *t, const struct cip_reply_t *reply);
 } tag_op_t;
 
@@ -82,3 +85,10 @@ typedef struct tag_t {
     int32_t last_rc;        /* result of the last operation */
     bool events_lost;
 } tag_t;
+
+
+/* lib.c, under the lock: the first tag on the list; walk the rest with t->next */
+extern tag_t *tag_list_locked(void);
+
+/* lib.c, under the lock: ends t's operation with rc (A32) */
+extern void op_end_locked(tag_t *t, plctag_error_code_t rc);

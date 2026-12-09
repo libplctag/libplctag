@@ -50,17 +50,34 @@
 #include <utils/debug.h>
 
 
+static byte_slice_t read_encode(const tag_t *t, byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq);
+static byte_slice_t write_encode(const tag_t *t, byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq);
 static plctag_error_code_t create_complete(tag_t *t, const cip_reply_t *reply);
 static plctag_error_code_t read_complete(tag_t *t, const cip_reply_t *reply);
 static plctag_error_code_t write_complete(tag_t *t, const cip_reply_t *reply);
 static bytes_t *bytes_from_slice(byte_slice_t s);
 
 
-static const tag_op_t cip_create_op = {0, PLCTAG_EVENT_CREATED, create_complete};
-static const tag_op_t cip_read_op = {PLCTAG_EVENT_READ_STARTED, PLCTAG_EVENT_READ_COMPLETED, read_complete};
-static const tag_op_t cip_write_op = {PLCTAG_EVENT_WRITE_STARTED, PLCTAG_EVENT_WRITE_COMPLETED, write_complete};
+/* a create is a read: its reply gives the type and the data size */
+static const tag_op_t cip_create_op = {0, PLCTAG_EVENT_CREATED, read_encode, create_complete};
+static const tag_op_t cip_read_op = {PLCTAG_EVENT_READ_STARTED, PLCTAG_EVENT_READ_COMPLETED, read_encode, read_complete};
+static const tag_op_t cip_write_op = {PLCTAG_EVENT_WRITE_STARTED, PLCTAG_EVENT_WRITE_COMPLETED, write_encode, write_complete};
 
 const tag_ops_t cip_tag_ops = {&cip_create_op, &cip_read_op, &cip_write_op};
+
+
+static byte_slice_t read_encode(const tag_t *t, byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq)
+{
+    return cip_encode_read(out, session, conn_id_ot, seq, (const char *)t->attrs->data);
+}
+
+
+/* sends write_buf, the commit, not data (R14); a request larger than the connection is PLCTAG_ERR_TOO_LARGE (M4) */
+static byte_slice_t write_encode(const tag_t *t, byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq)
+{
+    return cip_encode_write(out, session, conn_id_ot, seq, (const char *)t->attrs->data, bytes_slice(t->type),
+                            bytes_slice(t->write_buf));
+}
 
 
 /* stores the type, and allocates data and write_buf at the size the PLC returned (A7: data stands for all three) */

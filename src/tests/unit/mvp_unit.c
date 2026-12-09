@@ -38,11 +38,15 @@
  */
 
 #include <float.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 /* the sources under test */
 #include <utils/native.c>
@@ -51,6 +55,7 @@
 #include <libplctag/protocols/cip/cip.c>
 #include <libplctag/protocols/cip/cip_ops.c>
 #include <libplctag/lib/lib.c>
+#include <libplctag/protocols/cip/io.c>
 
 #include <utils/bytes.h>
 #include <utils/debug.h>
@@ -63,6 +68,7 @@
 #include <libplctag/lib/version.h>
 #include <libplctag/protocols/cip/cip_limits.h>
 #include <libplctag/protocols/cip/frame.h>
+#include <libplctag/protocols/cip/io.h>
 #include <utils/native.h>
 
 
@@ -87,9 +93,13 @@ static void test_u6_ring_full(void);
 static void test_u7_ring_reserve(void);
 static void test_u8_ring_has(void);
 static void test_u9_attr_check(void);
+static void test_u10_conn_key(void);
 static void test_u11_name_encoding(void);
 static void test_u12_frames(void);
 static void test_u13_complete(void);
+static void test_u14_reply_matching(void);
+static void test_u15_send_order(void);
+static void test_u16_setup(void);
 static void test_u17_abort(void);
 static void test_u18_destroy(void);
 static void test_u19_data(void);
@@ -115,6 +125,15 @@ static void ring_clear(void);
 static void tags_clear(void);
 static void expect_entry(int32_t id, int32_t event, int32_t status);
 static plctag_error_code_t u3_wait(cond_t *c, mutex_t *m, int64_t timeout_ms);
+static tag_t *io_tag(int32_t id, const char *attrs, conn_t *c, size_t data_len);
+static void io_pass(void);
+static size_t plc_recv(sock_t fd, uint8_t *buf, size_t max);
+static void plc_reply(sock_t fd, const char *golden, conn_t *c);
+static sock_t plc_accept(sock_t listener);
+static void check_failed(conn_t *c, tag_t *t);
+static void pass_until_failed(conn_t *c);
+static sock_t setup_to_register(conn_t *c, sock_t listener);
+static sock_t setup_all(conn_t *c, sock_t listener);
 static FILE *log_capture_start(void);
 static size_t log_capture_lines(FILE *f, char lines[][TEST_LINE_MAX], size_t max_lines);
 THREAD_FUNC(log_from_io_thread);
@@ -132,9 +151,13 @@ extern int main(void)
     test_u7_ring_reserve();
     test_u8_ring_has();
     test_u9_attr_check();
+    test_u10_conn_key();
     test_u11_name_encoding();
     test_u12_frames();
     test_u13_complete();
+    test_u14_reply_matching();
+    test_u15_send_order();
+    test_u16_setup();
     test_u17_abort();
     test_u18_destroy();
     test_u19_data();
@@ -1410,6 +1433,8 @@ static void test_u18_destroy(void)
 {
     int32_t before = 0;
     tag_t *t = NULL;
+    conn_t *c_new = NULL;
+    conn_t *c = NULL;
     cb_entry_t e;
 
     /* idle, with fn: freed at once (the tag, its attrs, data, write_buf and type), then DESTROYED */
@@ -1437,6 +1462,22 @@ static void test_u18_destroy(void)
     expect_entry(52, PLCTAG_EVENT_WRITE_COMPLETED, PLCTAG_ERR_ABORT);
     expect_entry(52, PLCTAG_EVENT_DESTROYED, 0);
     CHECK(lib.ring_count == 0 && lib.tags == NULL);
+
+    /* the only tag on a connection: the connection is untouched and has no tag; the next pass frees it */
+    c_new = conn_new();
+    CHECK(c_new);
+    c = conn_get_locked(G_TAG, &c_new);
+    t = io_tag(53, G_TAG, c, 0);
+    c->step = 2;
+    c->out_op_id = 77;
+    c->deadline_ms = time_ms() + 100000;
+    op_start_locked(t, t->ops->read);
+    destroy_locked(t);
+    ring_clear();
+    CHECK(conns == c && c->step == 2 && c->out_op_id == 77 && c->sock == SOCK_INVALID);
+    CHECK(conn_any_tag(c) == NULL);
+    io_pass();
+    CHECK(conns == NULL);
 }
 
 
@@ -1595,4 +1636,353 @@ THREAD_FUNC(take_lock_and_signal)
     }
 
     THREAD_RETURN;
+}
+
+
+/* Phase 5 helpers: a tag on a connection, one IO pass with the lock held, and a stand-in PLC on loopback */
+static tag_t *io_tag(int32_t id, const char *attrs, conn_t *c, size_t data_len)
+{
+    tag_t *t = test_tag(id, false, data_len);
+
+    bytes_free(t->attrs);
+    t->attrs = bytes_from_str(attrs);
+    CHECK(t->attrs);
+    t->conn = c;
+
+    return t;
+}
+
+
+static void io_pass(void)
+{
+    critical_block(&lib.mu) {
+        io_pass_locked(&lib.mu);
+    }
+}
+
+
+/* passes until a whole frame from the library has arrived at fd */
+static size_t plc_recv(sock_t fd, uint8_t *buf, size_t max)
+{
+    size_t len = 0;
+
+    for(int32_t i = 0; i < 200; i++) {
+        int64_t n = 0;
+
+        io_pass();
+        n = (int64_t)recv(fd, buf + len, max - len, MSG_DONTWAIT);
+        if(n > 0) { len += (size_t)n; }
+        if(len >= 24 && len >= 24 + (size_t)(buf[2] | (buf[3] << 8))) { return len; }
+    }
+
+    return 0;
+}
+
+
+/* a golden reply; with c, given c's session, our connection ID and the sequence number of c's last request */
+static void plc_reply(sock_t fd, const char *golden, conn_t *c)
+{
+    uint8_t buf[MVP_FRAME_MAX];
+    size_t n = golden_load(golden, buf, sizeof(buf));
+
+    CHECK(n > 0);
+
+    if(c) {
+        byte_slice_write_u32_le(byte_slice_make(buf + 4, 4), c->session);
+        byte_slice_write_u32_le(byte_slice_make(buf + 36, 4), c->conn_id_to);
+        byte_slice_write_u16_le(byte_slice_make(buf + 44, 2), c->seq);
+    }
+
+    CHECK(send(fd, buf, n, 0) == (int64_t)n);
+}
+
+
+/* passes until the library's connect has reached the listener; the PLC's end of it */
+static sock_t plc_accept(sock_t listener)
+{
+    for(int32_t i = 0; i < 200; i++) {
+        struct pollfd p = {listener, POLLIN, 0};
+
+        io_pass();
+        if(poll(&p, 1, 0) > 0) { return accept(listener, NULL, NULL); }
+    }
+
+    return SOCK_INVALID;
+}
+
+
+/* the state conn_fail() leaves (A12), with the tag's operation still in progress */
+static void check_failed(conn_t *c, tag_t *t)
+{
+    int64_t now = time_ms();
+
+    CHECK(c->sock == SOCK_INVALID && c->step == 0 && c->deadline_ms == 0 && c->out_op_id == 0);
+    CHECK(c->tx.len == 0 && c->rx.len == 0);
+    for(size_t i = 0; i < MVP_FRAME_MAX; i++) { CHECK(c->tx.data[i] == 0 && c->rx.data[i] == 0); }
+    CHECK(c->retry_at_ms > now + MVP_RETRY_MS - 1000 && c->retry_at_ms <= now + MVP_RETRY_MS);
+    CHECK(t->op != NULL);
+}
+
+
+/* passes until c fails; c->retry_at_ms is 0 until then */
+static void pass_until_failed(conn_t *c)
+{
+    for(int32_t i = 0; i < 200 && c->retry_at_ms == 0; i++) { io_pass(); }
+
+    CHECK(c->retry_at_ms != 0);
+}
+
+
+/* connect and RegisterSession; the PLC's end of the connection */
+static sock_t setup_to_register(conn_t *c, sock_t listener)
+{
+    uint8_t buf[MVP_FRAME_MAX];
+    sock_t plc = SOCK_INVALID;
+
+    c->retry_at_ms = 0;
+    io_next_conn_id = G_CONN_ID_TO;
+
+    plc = plc_accept(listener);
+    CHECK(plc != SOCK_INVALID);
+    CHECK(plc_recv(plc, buf, sizeof(buf)) > 0);
+    CHECK(c->step == 1);
+
+    return plc;
+}
+
+
+/* every step, as the golden captures did it */
+static sock_t setup_all(conn_t *c, sock_t listener)
+{
+    uint8_t buf[MVP_FRAME_MAX];
+    sock_t plc = setup_to_register(c, listener);
+
+    plc_reply(plc, "01_register_session_reply", NULL);
+    CHECK(plc_recv(plc, buf, sizeof(buf)) > 0);
+    CHECK(c->step == 2 && c->session == G_SESSION);
+
+    plc_reply(plc, "02_forward_open_reply", NULL);
+    for(int32_t i = 0; i < 200 && c->step < CONN_STEP_COUNT; i++) { io_pass(); }
+    CHECK(c->step == CONN_STEP_COUNT && c->conn_id_ot == G_CONN_ID_OT);
+
+    return plc;
+}
+
+
+/* U10: connection key */
+static void test_u10_conn_key(void)
+{
+    conn_t *c = conn_new();
+    conn_t *c_new = conn_new();
+
+    CHECK(c && c_new);
+    CHECK(conn_get_locked("protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=A", &c) != NULL);
+    CHECK(c == NULL && conns != NULL);
+    c = conns;
+    io_tag(80, "protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=A", c, 0);
+
+    CHECK(conn_matches(c, "name=B&path=1,0&plc=lgx&gateway=10.0.0.1:44818&protocol=ab_eip"));
+    CHECK(conn_matches(c, "protocol=ab_eip&Gateway=10.0.0.1:44818&PATH=1,0&plc=controllogix&name=B"));
+    CHECK(conn_matches(c, "protocol=ab_eip&GATE_WAY=10.0.0.1&path=1,0&plc=controllogix&name=B"));
+    CHECK(!conn_matches(c, "protocol=ab_eip&gateway=10.0.0.1:44819&path=1,0&plc=controllogix&name=B"));
+    CHECK(!conn_matches(c, "protocol=ab_eip&gateway=10.0.0.1&path=1,1&plc=controllogix&name=B"));
+
+    /* a match gives the linked connection and leaves c_new; no match links c_new */
+    CHECK(conn_get_locked("protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=lgx&name=B", &c_new) == c && c_new);
+    CHECK(conn_get_locked("protocol=ab_eip&gateway=10.0.0.2&path=1,0&plc=lgx&name=B", &c_new) == conns && !c_new);
+
+    /* with no tag, nothing matches */
+    tags_clear();
+    CHECK(!conn_matches(c, "protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=A"));
+
+    io_close_all_locked();
+}
+
+
+/* U14: reply matching by out_op_id */
+static void test_u14_reply_matching(void)
+{
+    uint8_t buf[MVP_FRAME_MAX];
+    size_t n = golden_load("07_read_tag_reply", buf, sizeof(buf));
+    byte_slice_t frame = byte_slice_make(buf, (int32_t)n);
+    conn_t *c = conn_new();
+    tag_t *t = NULL;
+
+    CHECK(n > 0 && c);
+    c->session = G_READ_SESSION;
+    c->conn_id_to = G_READ_CONN_ID_TO;
+    c->seq = (uint16_t)(buf[44] | (buf[45] << 8));
+    t = io_tag(90, G_TAG, c, 0);
+
+    /* the matching operation ends */
+    op_start_locked(t, t->ops->create);
+    c->out_op_id = t->op_id;
+    c->deadline_ms = 1;
+    CHECK(handle_reply(c, frame) == PLCTAG_STATUS_OK);
+    CHECK(c->out_op_id == 0 && c->deadline_ms == 0);
+    CHECK(t->op == NULL && t->last_rc == PLCTAG_STATUS_OK && t->data && t->data->len == 4);
+
+    /* aborted: the reply changes no tag */
+    op_start_locked(t, t->ops->read);
+    c->out_op_id = t->op_id;
+    abort_locked(t->id);
+    CHECK(handle_reply(c, frame) == PLCTAG_STATUS_OK);
+    CHECK(c->out_op_id == 0 && t->op == NULL && t->last_rc == PLCTAG_ERR_ABORT);
+
+    /* aborted, then a new read: the reply is the old one's, so the new read stays in progress */
+    op_start_locked(t, t->ops->read);
+    c->out_op_id = t->op_id;
+    abort_locked(t->id);
+    op_start_locked(t, t->ops->read);
+    CHECK(handle_reply(c, frame) == PLCTAG_STATUS_OK);
+    CHECK(c->out_op_id == 0 && t->op == t->ops->read);
+
+    /* a wrong sequence number fails the reply, which fails the connection; nothing else changes */
+    c->out_op_id = t->op_id;
+    c->seq++;
+    CHECK(handle_reply(c, frame) == PLCTAG_ERR_BAD_REPLY);
+    CHECK(c->out_op_id == t->op_id && t->op == t->ops->read);
+
+    /* and a reply with nothing out */
+    c->out_op_id = 0;
+    c->seq--;
+    CHECK(handle_reply(c, frame) == PLCTAG_ERR_BAD_REPLY);
+
+    tags_clear();
+    conn_free(c);
+}
+
+
+/* U15: send order; U21: a write too large for tx ends with PLCTAG_ERR_TOO_LARGE and sends nothing */
+static void test_u15_send_order(void)
+{
+    conn_t *a = conn_new();
+    conn_t *b = conn_new();
+    uint64_t ids[3] = {7, 3, 9};
+    tag_t *picked = NULL;
+    tag_t *t = NULL;
+
+    CHECK(a && b);
+
+    for(size_t i = 0; i < 3; i++) {
+        t = io_tag((int32_t)(100 + i), G_TAG, a, 4);
+
+        t->op = t->ops->read;
+        t->op_id = ids[i];
+        if(ids[i] == 3) { picked = t; }
+    }
+
+    t = io_tag(103, G_TAG, b, 4); /* older, but on b */
+    t->op = t->ops->read;
+    t->op_id = 1;
+    io_tag(104, G_TAG, a, 4)->op_id = 2; /* older, but no operation */
+
+    send_next_op(a, 1000);
+    CHECK(a->out_op_id == 3 && a->tx.len > 0 && a->seq == 1 && a->deadline_ms == 1000 + MVP_REQUEST_TIMEOUT_MS);
+
+    /* U21 */
+    frame_clear(&a->tx);
+    a->out_op_id = 0;
+    a->deadline_ms = 0;
+    bytes_free(picked->write_buf);
+    picked->write_buf = bytes_alloc(CIP_CONN_SIZE + 1);
+    CHECK(picked->write_buf);
+    picked->op = picked->ops->write;
+    send_next_op(a, 1000);
+    CHECK(picked->op == NULL && picked->last_rc == PLCTAG_ERR_TOO_LARGE);
+    CHECK(a->tx.len == 0 && a->out_op_id == 0 && a->deadline_ms == 0);
+
+    tags_clear();
+    conn_free(a);
+    conn_free(b);
+}
+
+
+/* U16: setup steps and conn_fail(), through the IO pass against a stand-in PLC on loopback; U13 through it */
+static void test_u16_setup(void)
+{
+    uint8_t buf[MVP_FRAME_MAX];
+    char attrs[160];
+    struct sockaddr_in addr;
+    socklen_t addr_len = (socklen_t)sizeof(addr);
+    sock_t listener = socket(AF_INET, SOCK_STREAM, 0);
+    sock_t plc = SOCK_INVALID;
+    conn_t *c_new = conn_new();
+    conn_t *c = NULL;
+    tag_t *t = NULL;
+    debug_level_t level = debug_get_level();
+
+    /* conn_fail() logs at WARN; each failure here is on purpose */
+    debug_set_level(DEBUG_ERROR);
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(listener != SOCK_INVALID && c_new);
+    CHECK(bind(listener, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(listener, 4) == 0);
+    CHECK(getsockname(listener, (struct sockaddr *)&addr, &addr_len) == 0);
+    snprintf(attrs, sizeof(attrs), "protocol=ab_eip&gateway=127.0.0.1:%u&path=1,0&plc=controllogix&name=TestDINT",
+             (unsigned)ntohs(addr.sin_port));
+
+    c = conn_get_locked(attrs, &c_new);
+    t = io_tag(110, attrs, c, 0);
+    op_start_locked(t, t->ops->create);
+
+    /* good replies: up exactly at CONN_STEP_COUNT, then the create's read goes out and completes */
+    plc = setup_all(c, listener);
+    CHECK(plc_recv(plc, buf, sizeof(buf)) > 0 && c->out_op_id == t->op_id);
+    plc_reply(plc, "07_read_tag_reply", c);
+    for(int32_t i = 0; i < 200 && t->op; i++) { io_pass(); }
+    CHECK(t->op == NULL && t->last_rc == PLCTAG_STATUS_OK && t->data && t->data->len == 4);
+
+    /* a read whose request is out when the PLC closes: it stays in progress */
+    op_start_locked(t, t->ops->read);
+    CHECK(plc_recv(plc, buf, sizeof(buf)) > 0 && c->out_op_id == t->op_id);
+    sock_close(plc);
+    c->retry_at_ms = 0;
+    pass_until_failed(c);
+    check_failed(c, t);
+
+    /* the register step gets the wrong reply */
+    plc = setup_to_register(c, listener);
+    plc_reply(plc, "02_forward_open_reply", NULL);
+    pass_until_failed(c);
+    check_failed(c, t);
+    sock_close(plc);
+
+    /* the forward open step gets the wrong reply */
+    plc = setup_to_register(c, listener);
+    plc_reply(plc, "01_register_session_reply", NULL);
+    CHECK(plc_recv(plc, buf, sizeof(buf)) > 0 && c->step == 2);
+    plc_reply(plc, "01_register_session_reply", NULL);
+    pass_until_failed(c);
+    check_failed(c, t);
+    sock_close(plc);
+
+    /* no reply by the deadline */
+    plc = setup_to_register(c, listener);
+    c->deadline_ms = 1;
+    pass_until_failed(c);
+    check_failed(c, t);
+    sock_close(plc);
+
+    /* after the reconnect, the read is sent again and completes */
+    plc = setup_all(c, listener);
+    CHECK(plc_recv(plc, buf, sizeof(buf)) > 0 && c->out_op_id == t->op_id);
+    plc_reply(plc, "07_read_tag_reply", c);
+    for(int32_t i = 0; i < 200 && t->op; i++) { io_pass(); }
+    CHECK(t->op == NULL && t->last_rc == PLCTAG_STATUS_OK);
+    sock_close(plc);
+
+    /* the connect itself fails: nothing listens */
+    sock_close(listener);
+    op_start_locked(t, t->ops->read);
+    for(int32_t i = 0; i < 200 && c->sock != SOCK_INVALID; i++) { io_pass(); }
+    c->retry_at_ms = 0;
+    pass_until_failed(c);
+    check_failed(c, t);
+
+    debug_set_level((int32_t)level);
+    tags_clear();
+    io_close_all_locked();
 }
