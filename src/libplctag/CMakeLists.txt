@@ -78,23 +78,32 @@ set ( libplctag_SRCS
 
 # list(APPEND libplctag_SRCS "${AB_PROTOCOL_SOURCES}")
 
-# ponytail: until the MVP sources exist (docs/MVP_architecture.md, "Files"), lib/ has no .c file,
-# so the library and every target that links it are skipped.
-set(libplctag_LIB_C_SRCS ${libplctag_SRCS})
-list(FILTER libplctag_LIB_C_SRCS INCLUDE REGEX "/lib/[^/]+\\.c$")
-
-if(NOT libplctag_LIB_C_SRCS)
-    message(STATUS "libplctag: no library .c sources in lib/.  The library, and every target that links it, is skipped.")
-else()
+# MVP sources (docs/MVP_plan.md).  Each is added once it exists, so the build works at every phase.
+set(libplctag_MVP_FILES mvp_limits.h native.h bytes.h debug.h debug.c attr_list.h attr.h attr.c cip.h cip.c io.c lib.c)
+set(libplctag_MVP_C_SRCS "")
+foreach(mvp_file ${libplctag_MVP_FILES})
+    if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/lib/${mvp_file}")
+        list(APPEND libplctag_SRCS "${CMAKE_CURRENT_LIST_DIR}/lib/${mvp_file}")
+        if(mvp_file MATCHES "\\.c$")
+            list(APPEND libplctag_MVP_C_SRCS "${CMAKE_CURRENT_LIST_DIR}/lib/${mvp_file}")
+        endif()
+    endif()
+endforeach()
 
 # Brace lint: every control statement has braces (.clang-tidy at the repository root).  Run with: cmake --build . --target lint
 find_program(CLANG_TIDY_EXE NAMES clang-tidy)
-if(CLANG_TIDY_EXE)
+if(CLANG_TIDY_EXE AND libplctag_MVP_C_SRCS)
     add_custom_target(lint
-        COMMAND ${CLANG_TIDY_EXE} -p ${CMAKE_BINARY_DIR} ${libplctag_LIB_C_SRCS}
+        COMMAND ${CLANG_TIDY_EXE} -p ${CMAKE_BINARY_DIR} ${libplctag_MVP_C_SRCS}
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         COMMENT "clang-tidy brace check on the library sources")
 endif()
+
+# ponytail: the library has its API functions only once lib.c exists (MVP Phase 6).  Until then the
+# library, and every target that links it, is skipped; the MVP unit tests compile the sources directly.
+if(NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/lib/lib.c")
+    message(STATUS "libplctag: lib/lib.c does not exist yet.  The library, and every target that links it, is skipped.")
+else()
 
 
 macro(print_all_ar_link_variables)

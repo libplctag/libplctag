@@ -49,3 +49,11 @@ The CIP status to error mapping is one table in `cip.c`, taken from the old `err
 **Where:** `MVP_architecture.md` A24, A26, A27.
 
 A24 initialized `lib.mu` at the first start, but create takes `lib.mu` before it can start the library, and a POSIX error-checking mutex has no portable static initializer. `lib.mu` is now a plain mutex initialized at compile time (`PTHREAD_MUTEX_INITIALIZER`, `SRWLOCK_INIT`), and a thread-local flag in `mutex_lock()` catches a second take on the same thread. This replaces `PTHREAD_MUTEX_ERRORCHECK` and the Windows owner ID.
+
+## Golden vectors for U12
+
+**Completed:** 2026-12-09
+
+**Where:** `src/tests/unit/golden/`.
+
+Built the `release` branch library in `~/tmp/libplctag_release` and captured RegisterSession, Large Forward Open, Read Tag Fragmented and Write Tag requests and replies against `ab_server`, with packing off. The README there says how to regenerate them. The library reads ControlLogix with Read Tag Fragmented (0x52); the Read Tag (0x4C) pair was captured separately with `plc=omron-njnx`, which uses 0x4C.

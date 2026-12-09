@@ -349,6 +349,8 @@ LIB_EXPORT void plc_tag_shutdown(void);
  * - PLCTAG_EVENT_ABORTED: Tag operation has been aborted.
  * - PLCTAG_EVENT_DESTROYED: Tag is being destroyed.
  * - PLCTAG_EVENT_CREATED: Tag has been created.
+ * - PLCTAG_EVENT_EVENTS_LOST: Events for this tag were dropped because the callback queue was full; delivered
+ *   before the tag's next event.
  */
 
 typedef enum {
@@ -359,6 +361,7 @@ typedef enum {
     PLCTAG_EVENT_ABORTED = 5,         /* Operation aborted */
     PLCTAG_EVENT_DESTROYED = 6,       /* Tag destroyed */
     PLCTAG_EVENT_CREATED = 7,         /* Tag created */
+    PLCTAG_EVENT_EVENTS_LOST = 8,     /* Events dropped; precedes the tag's next event */
 
     /* Connection status events */
     PLCTAG_EVENT_CONN_STATUS_OFFSET = 100,        /* Base offset for connection status change events */
