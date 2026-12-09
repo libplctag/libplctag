@@ -46,11 +46,15 @@
 /* the sources under test */
 #include <utils/native.c>
 #include <utils/debug.c>
+#include <libplctag/lib/attr.c>
+#include <libplctag/protocols/cip/cip.c>
 
 #include <utils/bytes.h>
 #include <utils/debug.h>
 #include <libplctag/lib/libplctag.h>
 #include <libplctag/lib/mvp_limits.h>
+#include <libplctag/lib/attr.h>
+#include <libplctag/protocols/cip/cip.h>
 #include <libplctag/protocols/cip/cip_limits.h>
 #include <libplctag/protocols/cip/frame.h>
 #include <utils/native.h>
@@ -68,11 +72,18 @@
 #define TEST_LINE_MAX (4096)
 
 
+static void test_u9_attr_check(void);
+static void test_u11_name_encoding(void);
+static void test_u22_attr_get(void);
 static void test_u24_bytes(void);
+static void test_u25_attr_table(void);
 static void test_u26_logging(void);
 static void test_u27_critical_block(void);
 static void test_u29_frame(void);
 
+static plctag_error_code_t u9_check(const char *attrs);
+static uint32_t u25_rand(void);
+static size_t u25_spell(char *out, size_t out_size, attr_id_t id, uint32_t form);
 static FILE *log_capture_start(void);
 static size_t log_capture_lines(FILE *f, char lines[][TEST_LINE_MAX], size_t max_lines);
 THREAD_FUNC(log_from_io_thread);
@@ -81,7 +92,11 @@ THREAD_FUNC(take_lock_and_signal);
 
 extern int main(void)
 {
+    test_u9_attr_check();
+    test_u11_name_encoding();
+    test_u22_attr_get();
     test_u24_bytes();
+    test_u25_attr_table();
     test_u26_logging();
     test_u27_critical_block();
     test_u29_frame();
@@ -336,6 +351,342 @@ static void test_u27_critical_block(void)
     CHECK(thread_join(helper) == PLCTAG_STATUS_OK);
 }
 
+
+#define U9_BASE "protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=MyTag"
+
+typedef struct {
+    const char *attrs;
+    plctag_error_code_t rc;
+} u9_case_t;
+
+static const u9_case_t u9_cases[] = {
+    {U9_BASE, PLCTAG_STATUS_OK},
+    /* M1 */
+    {"protocol=ab-eip&gateway=10.0.0.1&path=1,0&plc=CompactLogix&name=MyTag", PLCTAG_STATUS_OK},
+    {"protocol=AB_EIP&gateway=10.0.0.1&path=1,0&plc=lgx&name=MyTag", PLCTAG_STATUS_OK},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,0&name=MyTag", PLCTAG_ERR_BAD_PARAM},
+    {"gateway=10.0.0.1&path=1,0&plc=controllogix&name=MyTag", PLCTAG_ERR_BAD_PARAM},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=plc5&name=MyTag", PLCTAG_ERR_UNSUPPORTED},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=micrologix&name=MyTag", PLCTAG_ERR_UNSUPPORTED},
+    {"protocol=modbus_tcp&gateway=10.0.0.1&path=1,0&plc=controllogix&name=MyTag", PLCTAG_ERR_UNSUPPORTED},
+    /* M2 */
+    {"protocol=ab_eip&gateway=10.0.0.1:44818&path=1,0&plc=controllogix&name=MyTag", PLCTAG_STATUS_OK},
+    {"protocol=ab_eip&gateway=plc.local&path=1,0&plc=controllogix&name=MyTag", PLCTAG_ERR_BAD_GATEWAY},
+    {"protocol=ab_eip&gateway=10.0.0&path=1,0&plc=controllogix&name=MyTag", PLCTAG_ERR_BAD_GATEWAY},
+    {"protocol=ab_eip&gateway=10.0.0.256&path=1,0&plc=controllogix&name=MyTag", PLCTAG_ERR_BAD_GATEWAY},
+    {"protocol=ab_eip&gateway=10.0.0.1.5&path=1,0&plc=controllogix&name=MyTag", PLCTAG_ERR_BAD_GATEWAY},
+    {"protocol=ab_eip&gateway=10.0.0.1:&path=1,0&plc=controllogix&name=MyTag", PLCTAG_ERR_BAD_GATEWAY},
+    {"protocol=ab_eip&gateway=10.0.0.1:0&path=1,0&plc=controllogix&name=MyTag", PLCTAG_ERR_BAD_GATEWAY},
+    {"protocol=ab_eip&gateway=10.0.0.1:65536&path=1,0&plc=controllogix&name=MyTag", PLCTAG_ERR_BAD_GATEWAY},
+    {"protocol=ab_eip&gateway=10.0.0.1:abc&path=1,0&plc=controllogix&name=MyTag", PLCTAG_ERR_BAD_GATEWAY},
+    {"protocol=ab_eip&gateway=a&path=1,0&plc=controllogix&name=MyTag", PLCTAG_ERR_BAD_GATEWAY},
+    {"protocol=ab_eip&path=1,0&plc=controllogix&name=MyTag", PLCTAG_ERR_BAD_PARAM},
+    /* M3 */
+    {"protocol=ab_eip&gateway=10.0.0.1&plc=controllogix&name=MyTag", PLCTAG_ERR_BAD_PARAM},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,256&plc=controllogix&name=MyTag", PLCTAG_ERR_BAD_PARAM},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,&plc=controllogix&name=MyTag", PLCTAG_ERR_BAD_PARAM},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=,1&plc=controllogix&name=MyTag", PLCTAG_ERR_BAD_PARAM},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1.0&plc=controllogix&name=MyTag", PLCTAG_ERR_BAD_PARAM},
+    /* M7 */
+    {U9_BASE "&use_connected_msg=0", PLCTAG_ERR_UNSUPPORTED},
+    {U9_BASE "&use_connected_msg=1", PLCTAG_ERR_UNSUPPORTED},
+    {U9_BASE "&allow_packing=1", PLCTAG_ERR_UNSUPPORTED},
+    {U9_BASE "&size=4", PLCTAG_ERR_UNSUPPORTED},
+    {U9_BASE "&version_major=2", PLCTAG_ERR_UNSUPPORTED},
+    {U9_BASE "&elem_size=4", PLCTAG_STATUS_OK},
+    {U9_BASE "&elem_size=abc", PLCTAG_STATUS_OK},
+    /* names: any case, any '_', last duplicate wins */
+    {U9_BASE "&Elem_Count=5", PLCTAG_STATUS_OK},
+    {U9_BASE "&ELEMCOUNT=5", PLCTAG_STATUS_OK},
+    {U9_BASE "&name=Other", PLCTAG_STATUS_OK},
+    /* M10 */
+    {U9_BASE "&elem_count=abc", PLCTAG_ERR_BAD_PARAM},
+    {U9_BASE "&elem_count=0", PLCTAG_ERR_BAD_PARAM},
+    {U9_BASE "&elem_count=-1", PLCTAG_ERR_BAD_PARAM},
+    {U9_BASE "&elem_count=65536", PLCTAG_ERR_BAD_PARAM},
+    {U9_BASE "&elem_count=99999999999", PLCTAG_ERR_BAD_PARAM},
+    {U9_BASE "&elem_count=99999999999999999999999", PLCTAG_ERR_BAD_PARAM},
+    {U9_BASE "&elem_count=+5", PLCTAG_ERR_BAD_PARAM},
+    {U9_BASE "&elem_count=-", PLCTAG_ERR_BAD_PARAM},
+    {U9_BASE "&elem_count=", PLCTAG_ERR_BAD_PARAM},
+    {U9_BASE "&elem_count", PLCTAG_ERR_BAD_PARAM},
+    {U9_BASE "&=5", PLCTAG_ERR_BAD_PARAM},
+    {U9_BASE "&&elem_count=5", PLCTAG_ERR_BAD_PARAM},
+    {U9_BASE "&", PLCTAG_ERR_BAD_PARAM},
+    {"&" U9_BASE, PLCTAG_ERR_BAD_PARAM},
+    {"", PLCTAG_ERR_BAD_PARAM},
+    {U9_BASE "&debug=5", PLCTAG_STATUS_OK},
+    {U9_BASE "&debug=6", PLCTAG_ERR_BAD_PARAM},
+    {U9_BASE "&elem_count=1&elem_count=x", PLCTAG_ERR_BAD_PARAM},
+    /* tag names */
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=Program:Main.arr[1,2,3].b", PLCTAG_STATUS_OK},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=Local:1:I.Data[0]", PLCTAG_STATUS_OK},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=_a1[4294967295]", PLCTAG_STATUS_OK},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=a[4294967296]", PLCTAG_ERR_BAD_PARAM},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=a[1,2,3,4]", PLCTAG_ERR_BAD_PARAM},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=a.5", PLCTAG_ERR_BAD_PARAM},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=1abc", PLCTAG_ERR_BAD_PARAM},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=a[", PLCTAG_ERR_BAD_PARAM},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=a[]", PLCTAG_ERR_BAD_PARAM},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=a[1", PLCTAG_ERR_BAD_PARAM},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=a..b", PLCTAG_ERR_BAD_PARAM},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=a.", PLCTAG_ERR_BAD_PARAM},
+    {"protocol=ab_eip&gateway=10.0.0.1&path=1,0&plc=controllogix&name=a b", PLCTAG_ERR_BAD_PARAM},
+};
+
+/* attr_check(), then the CIP values, as create runs them */
+static plctag_error_code_t u9_check(const char *attrs)
+{
+    plctag_error_code_t rc = attr_check(attrs);
+
+    if(rc != PLCTAG_STATUS_OK) { return rc; }
+
+    return cip_attr_check(attrs);
+}
+
+
+/* U9: attribute parse */
+static void test_u9_attr_check(void)
+{
+    static char buf[ATTR_STRING_MAX + 2];
+    static char lines[16][TEST_LINE_MAX];
+    FILE *f = NULL;
+    size_t len = 0;
+
+    for(size_t i = 0; i < sizeof(u9_cases) / sizeof(u9_cases[0]); i++) {
+        if(u9_check(u9_cases[i].attrs) != u9_cases[i].rc) {
+            fprintf(stderr, "U9 case %zu \"%s\": got %d, expected %d\n", i, u9_cases[i].attrs,
+                    (int)u9_check(u9_cases[i].attrs), (int)u9_cases[i].rc);
+            CHECK(false);
+        }
+    }
+
+    CHECK(attr_check(NULL) == PLCTAG_ERR_BAD_PARAM);
+
+    /* an attribute name of 1000 bytes, and a tag name and a symbol past their limits */
+    len = (size_t)snprintf(buf, sizeof(buf), "%s&", U9_BASE);
+    memset(buf + len, 'n', 1000);
+    snprintf(buf + len + 1000, sizeof(buf) - len - 1000, "=1");
+    CHECK(attr_check(buf) == PLCTAG_ERR_UNSUPPORTED);
+
+    len = (size_t)snprintf(buf, sizeof(buf), "%s&name=", U9_BASE);
+    memset(buf + len, 'a', 255);
+    buf[len + 255] = 0;
+    CHECK(u9_check(buf) == PLCTAG_STATUS_OK);
+    buf[len + 255] = 'a';
+    buf[len + 256] = 0;
+    CHECK(u9_check(buf) == PLCTAG_ERR_BAD_PARAM);
+
+    /* a valid string padded with leading zeros to 4096 bytes, then to 4097 */
+    len = (size_t)snprintf(buf, sizeof(buf), "%s&elem_count=", U9_BASE);
+    memset(buf + len, '0', ATTR_STRING_MAX - len - 1);
+    buf[ATTR_STRING_MAX - 1] = '1';
+    buf[ATTR_STRING_MAX] = 0;
+    CHECK(strlen(buf) == ATTR_STRING_MAX);
+    CHECK(u9_check(buf) == PLCTAG_STATUS_OK);
+    buf[ATTR_STRING_MAX - 1] = '0';
+    buf[ATTR_STRING_MAX] = '1';
+    buf[ATTR_STRING_MAX + 1] = 0;
+    CHECK(attr_check(buf) == PLCTAG_ERR_TOO_LARGE);
+
+    /* elem_size is accepted, logged once at WARN, and its value never read */
+    CHECK(debug_set_level(DEBUG_WARN) == PLCTAG_STATUS_OK);
+    f = log_capture_start();
+    CHECK(attr_check(U9_BASE "&elem_size=abc") == PLCTAG_STATUS_OK);
+    CHECK(log_capture_lines(f, lines, 16) == 1);
+    CHECK(strstr(lines[0], " WARN ") != NULL && strstr(lines[0], "elemsize") != NULL);
+    fclose(f);
+    debug_out = NULL;
+    CHECK(debug_set_level(DEBUG_NONE) == PLCTAG_STATUS_OK);
+}
+
+
+/* U11: name encoding */
+static void test_u11_name_encoding(void)
+{
+    static const uint8_t tag[] = {0x91, 3, 'T', 'a', 'g', 0};
+    static const uint8_t ab[] = {0x91, 2, 'a', 'b', 0x91, 1, 'c', 0};
+    static const uint8_t arr[] = {0x91, 3, 'a', 'r', 'r', 0, 0x28, 1, 0x29, 0, 0x2c, 0x01, 0x2a, 0, 0x70, 0x11, 0x01, 0};
+    static const uint8_t prog[] = {0x91, 12, 'P', 'r', 'o', 'g', 'r', 'a', 'm', ':', 'M', 'a', 'i', 'n', 0x91, 1, 'x', 0};
+    static const uint8_t path[] = {1, 0, 255};
+    uint8_t buf[64];
+    byte_slice_t space = byte_slice_make(buf, (int32_t)sizeof(buf));
+    byte_slice_t used;
+    uint32_t ipv4 = 0;
+    uint16_t port = 0;
+
+    used = byte_slice_used(space, cip_encode_tag_name(space, byte_slice_make((uint8_t *)"Tag", 3)));
+    CHECK(byte_slice_len(used) == sizeof(tag) && memcmp(buf, tag, sizeof(tag)) == 0);
+
+    used = byte_slice_used(space, cip_encode_tag_name(space, byte_slice_make((uint8_t *)"ab.c", 4)));
+    CHECK(byte_slice_len(used) == sizeof(ab) && memcmp(buf, ab, sizeof(ab)) == 0);
+
+    used = byte_slice_used(space, cip_encode_tag_name(space, byte_slice_make((uint8_t *)"arr[1,300,70000]", 16)));
+    CHECK(byte_slice_len(used) == sizeof(arr) && memcmp(buf, arr, sizeof(arr)) == 0);
+
+    used = byte_slice_used(space, cip_encode_tag_name(space, byte_slice_make((uint8_t *)"Program:Main.x", 14)));
+    CHECK(byte_slice_len(used) == sizeof(prog) && memcmp(buf, prog, sizeof(prog)) == 0);
+
+    /* an output too small is an error, not a short name */
+    CHECK(byte_slice_get_error(cip_encode_tag_name(byte_slice_make(buf, 5), byte_slice_make((uint8_t *)"Tag", 3)))
+          == PLCTAG_ERR_TOO_SMALL);
+
+    used = byte_slice_used(space, cip_encode_route_path(space, byte_slice_make((uint8_t *)"1,0,255", 7)));
+    CHECK(byte_slice_len(used) == sizeof(path) && memcmp(buf, path, sizeof(path)) == 0);
+
+    CHECK(cip_gateway_parse(byte_slice_make((uint8_t *)"10.1.2.3", 8), &ipv4, &port) == PLCTAG_STATUS_OK);
+    CHECK(ipv4 == 0x0A010203u && port == CIP_DEFAULT_PORT);
+    CHECK(cip_gateway_parse(byte_slice_make((uint8_t *)"10.1.2.3:2222", 13), &ipv4, &port) == PLCTAG_STATUS_OK);
+    CHECK(ipv4 == 0x0A010203u && port == 2222);
+}
+
+
+/* U22: attr_get_int(), attr_get_str() */
+static void test_u22_attr_get(void)
+{
+    static char buf[1024];
+    int64_t val = 0;
+    byte_slice_t str;
+    size_t len = 0;
+
+    CHECK(attr_get_int(U9_BASE "&elem_count=7", ATTR_ELEM_COUNT, &val) == PLCTAG_STATUS_OK && val == 7);
+    CHECK(attr_get_int(U9_BASE "&ElemCount=8", ATTR_ELEM_COUNT, &val) == PLCTAG_STATUS_OK && val == 8);
+    CHECK(attr_get_int(U9_BASE "&ELEM_COUNT=9", ATTR_ELEM_COUNT, &val) == PLCTAG_STATUS_OK && val == 9);
+    CHECK(attr_get_int(U9_BASE "&elem_count=2&ELEMCOUNT=3", ATTR_ELEM_COUNT, &val) == PLCTAG_STATUS_OK && val == 3);
+    CHECK(attr_get_int(U9_BASE, ATTR_ELEM_COUNT, &val) == PLCTAG_STATUS_OK && val == 1);
+    CHECK(attr_get_int(U9_BASE, ATTR_PLC, &val) == PLCTAG_STATUS_OK && val == 0);
+    CHECK(attr_get_int(U9_BASE "&elem_count=0", ATTR_ELEM_COUNT, &val) == PLCTAG_ERR_BAD_PARAM && val == 0);
+    CHECK(attr_get_int(U9_BASE, ATTR_NAME, &val) == PLCTAG_ERR_BAD_PARAM);
+    CHECK(attr_get_int(U9_BASE, ATTR_NONE, &val) == PLCTAG_ERR_BAD_PARAM);
+    CHECK(attr_get_int(U9_BASE, ATTR_COUNT, &val) == PLCTAG_ERR_BAD_PARAM);
+
+    CHECK(attr_get_str(U9_BASE "&name=Other", ATTR_NAME, &str) == PLCTAG_STATUS_OK);
+    CHECK(byte_slice_len(str) == 5 && memcmp(byte_slice_get_data(str), "Other", 5) == 0);
+    CHECK(attr_get_str("protocol=ab_eip", ATTR_NAME, &str) == PLCTAG_ERR_NOT_FOUND);
+    CHECK(attr_get_str(U9_BASE, ATTR_ELEM_COUNT, &str) == PLCTAG_ERR_BAD_PARAM);
+    CHECK(attr_get_str(NULL, ATTR_NAME, &str) == PLCTAG_ERR_BAD_PARAM);
+
+    /* a value longer than the attribute allows */
+    len = (size_t)snprintf(buf, sizeof(buf), "name=");
+    memset(buf + len, 'a', 256);
+    buf[len + 256] = 0;
+    CHECK(attr_get_str(buf, ATTR_NAME, &str) == PLCTAG_ERR_BAD_PARAM && byte_slice_len(str) == 0);
+}
+
+
+/* U25: the attribute table */
+static uint32_t u25_rand_state = 12345;
+
+static uint32_t u25_rand(void)
+{
+    /* xorshift32: the same sequence on every platform */
+    u25_rand_state ^= u25_rand_state << 13;
+    u25_rand_state ^= u25_rand_state >> 17;
+    u25_rand_state ^= u25_rand_state << 5;
+
+    return u25_rand_state;
+}
+
+
+/* the name of id, canonical, uppercase or with '_' after each character */
+static size_t u25_spell(char *out, size_t out_size, attr_id_t id, uint32_t form)
+{
+    const char *name = attr_defs[id].name;
+    size_t len = 0;
+
+    for(size_t i = 0; name[i] && len + 3 < out_size; i++) {
+        out[len++] = (form == 1) ? (char)(name[i] - 'a' + 'A') : name[i];
+        if(form == 2) { out[len++] = '_'; }
+    }
+    out[len] = 0;
+
+    return len;
+}
+
+
+static void test_u25_attr_table(void)
+{
+    static char buf[ATTR_STRING_MAX + 1];
+    char name[ATTR_NAME_MAX * 2];
+    char value[32];
+    int64_t int_val = 0;
+    byte_slice_t str_val;
+    size_t passed = 0;
+    size_t len = 0;
+
+    for(size_t i = 0; i < ATTR_COUNT; i++) {
+        const attr_def_t *def = &attr_defs[i];
+
+        CHECK(def->name && def->name[0]);
+        CHECK(strlen(def->name) < ATTR_NAME_MAX);
+        for(size_t c = 0; def->name[c]; c++) { CHECK(def->name[c] >= 'a' && def->name[c] <= 'z'); }
+        for(size_t j = 0; j < i; j++) { CHECK(strcmp(def->name, attr_defs[j].name) != 0); }
+
+        CHECK(!(def->flags & ATTR_REQUIRED) || (def->flags & ATTR_IN_STRING));
+        CHECK(!(def->flags & ATTR_RUNTIME) || (def->flags & ATTR_READABLE));
+        CHECK(!(def->flags & ATTR_IGNORED) || ((def->flags & ATTR_IN_STRING) && !(def->flags & ATTR_REQUIRED)));
+        CHECK(def->type != ATTR_TYPE_INT || (def->min <= def->def && def->def <= def->max));
+        CHECK(def->type != ATTR_TYPE_CHOICE || (def->choices && def->choices[0]));
+        CHECK(def->type != ATTR_TYPE_STR || (def->min >= 1 && def->min <= def->max));
+
+        for(uint32_t form = 0; form < 3; form++) {
+            len = u25_spell(name, sizeof(name), (attr_id_t)i, form);
+            CHECK(attr_find(byte_slice_make((uint8_t *)name, (int32_t)len)) == (attr_id_t)i);
+        }
+
+        if(def->type == ATTR_TYPE_INT) {
+            int64_t edges[4] = {def->min - 1, def->min, def->max, def->max + 1};
+            for(size_t e = 0; e < 4; e++) {
+                len = (size_t)snprintf(value, sizeof(value), "%lld", (long long)edges[e]);
+                CHECK(attr_parse((attr_id_t)i, byte_slice_make((uint8_t *)value, (int32_t)len), &int_val, &str_val)
+                      == ((e == 1 || e == 2) ? PLCTAG_STATUS_OK : PLCTAG_ERR_BAD_PARAM));
+            }
+        }
+    }
+
+    CHECK(attr_find(byte_slice_make((uint8_t *)"nosuchname", 10)) == ATTR_NONE);
+
+    /* random strings: any string attr_check() passes, every getter reads */
+    for(size_t n = 0; n < 1000; n++) {
+        len = (size_t)snprintf(buf, sizeof(buf), "protocol=ab_eip&plc=lgx&gateway=10.0.0.1&path=1,0&name=t");
+
+        for(uint32_t pairs = u25_rand() % 6; pairs > 0; pairs--) {
+            attr_id_t id = (attr_id_t)(u25_rand() % ATTR_COUNT);
+            const attr_def_t *def = &attr_defs[id];
+            uint32_t pick = u25_rand() % 4;
+
+            u25_spell(name, sizeof(name), id, u25_rand() % 3);
+
+            if(def->type == ATTR_TYPE_INT) {
+                int64_t vals[4] = {def->min, def->max, def->min - 1, def->max + 1};
+                snprintf(value, sizeof(value), "%lld", (long long)vals[pick]);
+            } else if(def->type == ATTR_TYPE_CHOICE) {
+                snprintf(value, sizeof(value), "%s", pick < 3 ? def->choices[0] : "bogus");
+            } else {
+                memset(value, 'a', sizeof(value));
+                value[pick < 3 ? def->min : 0] = 0;
+            }
+
+            len += (size_t)snprintf(buf + len, sizeof(buf) - len, "&%s=%s", name, value);
+        }
+
+        if(attr_check(buf) != PLCTAG_STATUS_OK) { continue; }
+
+        passed++;
+        for(size_t i = 0; i < ATTR_COUNT; i++) {
+            if(attr_defs[i].flags & ATTR_IGNORED) { continue; }
+
+            if(attr_defs[i].type == ATTR_TYPE_STR) {
+                CHECK(attr_get_str(buf, (attr_id_t)i, &str_val) == PLCTAG_STATUS_OK);
+            } else {
+                CHECK(attr_get_int(buf, (attr_id_t)i, &int_val) == PLCTAG_STATUS_OK);
+            }
+        }
+    }
+
+    /* both outcomes were exercised */
+    CHECK(passed > 100 && passed < 1000);
+}
 
 static FILE *log_capture_start(void)
 {

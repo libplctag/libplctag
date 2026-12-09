@@ -83,7 +83,7 @@ The MVP implements the subset below. Requirement IDs match the full requirements
 | `version_major`, `version_minor`, `version_patch` | read-only | The library's version. |
 | **Tag string** | | |
 | `protocol`, `plc`, `gateway`, `path` | string | M1 to M3. |
-| `name` | string | The Logix tag: symbolic names joined by `.`, array indices as `[i]`, `[i,j]` or `[i,j,k]`, `Program:<name>.` prefix allowed. Required. |
+| `name` | string | The Logix tag: symbolic names joined by `.`, array indices as `[i]`, `[i,j]` or `[i,j,k]`, each 0 to 4294967295, `Program:<name>.` prefix allowed. A symbolic name starts with a letter or `_`, then letters, digits, `_` and `:` (`Local:1:I`). Bit access (`tag.5`) is not supported. At most 255 characters. Required. |
 | `elem_count` | string, read-only | Elements read and written, default 1. |
 | `elem_size` | ignored in the string; read-only | Ignored in a tag string, with a WARN log line (M7). Reads as the tag's size divided by `elem_count`. |
 | `size` | read-only | Same as `plc_tag_get_size()`. |

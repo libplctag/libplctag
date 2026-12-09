@@ -39,15 +39,16 @@ Gate: U24, U26, U27, U29 pass on both platforms; U28 (clang-tidy) passes on macO
 | File | Contents | Tests |
 |---|---|---|
 | `attr_list.h` | One row per attribute in the Attributes table, with every limit, the `plc` choices, and `elem_size` as `ATTR_IGNORED` | U25 |
-| `attr.h`, `attr.c` | `ATTR_STRING_MAX`, `attr_find()`, `attr_parse()`, `attr_check()` with the gateway, path and tag-name checks, `attr_get_int()`, `attr_get_str()` (A28) | U9, U22, U25 |
+| `attr.h`, `attr.c` | `ATTR_STRING_MAX`, `attr_find()`, `attr_parse()`, `attr_check()`, `attr_get_int()`, `attr_get_str()` (A28) | U9, U22, U25 |
+| `src/libplctag/protocols/cip/cip.h`, `cip.c` | The gateway parser, the route path and tag name encoders, `cip_attr_check()` (A17, A28) | U9, U11 |
 
-Gate: every U9 string gives its documented code; 1000 random strings pass U25.
+Gate: every U9 string gives its documented code; 1000 random strings pass U25. U22's encoding of a Read request comes in Phase 3.
 
 ## Phase 3: Protocol encoding
 
 | File | Contents | Tests |
 |---|---|---|
-| `src/libplctag/protocols/cip/cip.h`, `cip.c` | Encode RegisterSession, Large Forward Open, Read Tag, Write Tag in SendUnitData; encode the tag name and the route path; split frames; `cip_parse_reply()` into a checked `cip_reply_t`; the CIP status table from `backup/.../ab/error_codes.c` (A14, A17) | U11, U12, U23 |
+| `src/libplctag/protocols/cip/cip.h`, `cip.c` | Encode RegisterSession, Large Forward Open, Read Tag, Write Tag in SendUnitData, using the Phase 2 name and path encoders; split frames; `cip_parse_reply()` into a checked `cip_reply_t`; the CIP status table from `backup/.../ab/error_codes.c` (A14, A17) | U12, U22 (encoding), U23 |
 
 Source of ideas: `src/tools/ab_server/eip.c`, `cpf.c` and `cip.c` already encode and decode the EIP, CPF and CIP headers with `byte_slice_t`. Read them for structure and field layouts. Copy a piece only when it is already as simple as possible and fits the MVP: pure (no sockets, globals or server state), returning `plctag_error_code_t`, following [MVP_coding_guidelines.md](MVP_coding_guidelines.md), and logging only through `debug.h` (never `ab_server`'s `log.h`). Anything that does not meet that is rewritten.
 

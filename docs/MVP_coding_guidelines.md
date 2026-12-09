@@ -40,7 +40,7 @@ These rules govern all MVP code on `simplified_implementation`. They condense [c
 - A buffer's length lives only in its `bytes_t` or `frame_t`. No separate size field.
 - Every access to tag data goes through `bytes_check()`; every wire read and write goes through `byte_slice_t`.
 - Allocate with `mem_alloc()` (zeroed) and free with `mem_free()` (A26).
-- All `MVP_*` limits are in `mvp_limits.h`; all attribute limits are in `attr_list.h`.
+- The `MVP_*` limits are in `mvp_limits.h` (library) and `protocols/cip/cip_limits.h` (CIP); all attribute limits are in `attr_list.h`, and the whole-string limit in `attr.h`.
 
 ## Platform
 

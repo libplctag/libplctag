@@ -229,7 +229,7 @@ A28. Attribute strings are kept as given and never parsed into storage.
 /*   id           name         type    choices           min  max    def  flags */
 ATTR(PROTOCOL,    "protocol",  CHOICE, protocol_choices, 0,   0,     0,   ATTR_IN_STRING | ATTR_REQUIRED)
 ATTR(PLC,         "plc",       CHOICE, plc_choices,      0,   0,     0,   ATTR_IN_STRING | ATTR_REQUIRED)
-ATTR(GATEWAY,     "gateway",   STR,    NULL,             7,   21,    0,   ATTR_IN_STRING | ATTR_REQUIRED)
+ATTR(GATEWAY,     "gateway",   STR,    NULL,             1,   255,   0,   ATTR_IN_STRING | ATTR_REQUIRED)
 ATTR(ELEM_COUNT,  "elemcount", INT,    NULL,             1,   65535, 1,   ATTR_IN_STRING | ATTR_READABLE)
 ATTR(ELEM_SIZE,   "elemsize",  INT,    NULL,             0,   0,     0,   ATTR_IN_STRING | ATTR_IGNORED | ATTR_READABLE)
 ATTR(DEBUG,       "debug",     INT,    NULL,             0,   5,     0,   ATTR_IN_STRING | ATTR_READABLE | ATTR_RUNTIME | ATTR_LIBRARY)
@@ -288,8 +288,8 @@ Functions, all in `attr.c`, pure: no lock, no allocation, no state.
   - an `ATTR_IGNORED` name is logged at WARN and skipped; its value is never used, so it is not parsed;
   - `attr_parse()` accepts the value;
   - every `ATTR_REQUIRED` name is present.
-  - Values with their own syntax are then checked by their parser into stack buffers: gateway (M2), path (M3), tag name.
-- `attr_get_int(attrs, id, &out)` and `attr_get_str(attrs, id, &slice)` find the last pair whose name is `id` and run the same `attr_parse()`. An absent INT gets `def`; an absent STR is `PLCTAG_ERR_NOT_FOUND`. They return a status and pass the value through the pointer. Because `attr_check()` and the getters share one parser, a string that passed the check cannot fail a later get.
+  - It does not check values with their own syntax. `cip_attr_check(attrs)` in `protocols/cip/cip.c` does, right after it in create: it runs the CIP parsers on the gateway (M2), path (M3) and tag name, into stack buffers. So `attr.c` holds nothing CIP-specific, and the parsers that check a value are the ones that later use it. The `attr_list.h` lengths of these three only bound what the parsers read; a gateway of the wrong form, at any length, is `PLCTAG_ERR_BAD_GATEWAY`.
+- `attr_get_int(attrs, id, &out)` and `attr_get_str(attrs, id, &slice)` find the last pair whose name is `id` and run the same `attr_parse()`. An absent INT or CHOICE gets `def`; an absent STR is `PLCTAG_ERR_NOT_FOUND`; an `ATTR_IGNORED` attribute is `PLCTAG_ERR_BAD_PARAM`, since its value is never read. They return a status and pass the value through the pointer. Because `attr_check()` and the getters share one parser, a string that passed the check cannot fail a later get.
 - `plc_tag_get_int_attribute()` and `plc_tag_set_int_attribute()`:
   - `attr_find()` the name;
   - check `ATTR_READABLE` or `ATTR_RUNTIME`, and `ATTR_LIBRARY` against the ID being 0;
@@ -333,7 +333,7 @@ typedef struct {
 
 ## Protocol code
 
-A17. `cip.c` holds pure functions with no lock and no state: encode RegisterSession, Large Forward Open, Read Tag (0x4C) and Write Tag (0x4D) inside SendUnitData; encode a tag name into a symbolic path, straight into the request; encode a numeric route path; split a frame from `rx`. `cip_parse_reply()` returns a `cip_reply_t` holding only checked values (status, extended status, and a slice of the data already bounds-checked), so nothing after it touches raw bytes or checks them again. Every read and write of wire data goes through `byte_slice_t` (A29). Formats as today's code in `backup/src/libplctag/protocols/ab/`.
+A17. `cip.c` holds pure functions with no lock and no state: encode RegisterSession, Large Forward Open, Read Tag (0x4C) and Write Tag (0x4D) inside SendUnitData; parse the gateway; encode a tag name into a symbolic path, straight into the request; encode a numeric route path; `cip_attr_check()` (A28); split a frame from `rx`. `cip_parse_reply()` returns a `cip_reply_t` holding only checked values (status, extended status, and a slice of the data already bounds-checked), so nothing after it touches raw bytes or checks them again. Every read and write of wire data goes through `byte_slice_t` (A29). Formats as today's code in `backup/src/libplctag/protocols/ab/`.
 
 ## API calls
 
@@ -341,7 +341,7 @@ A18. Create:
 
 ```
 check_timeout(timeout) (A1)
-attr_check(attrs) (no lock, A28): M1 to M3, M7, M10
+attr_check(attrs), then cip_attr_check(attrs) (no lock, A28): M1 to M3, M7, M10
 prepare (no lock): t = mem_alloc; t->attrs = bytes_from_str(attrs); c_new = mem_alloc
     any failure ──► free what was made; NO_MEM
 critical_block:                                   /* each ──► sets the result and breaks out */
@@ -504,7 +504,7 @@ Generic CIP code is in `src/libplctag/protocols/cip/`; code for one CIP dialect 
 |---|---|
 | `lib.c` | API functions, library state, tags, IDs, operations (A32), ring, callback thread, start, shutdown |
 | `src/libplctag/protocols/cip/io.c` | IO thread, connections, setup steps, reply matching |
-| `src/libplctag/protocols/cip/cip.h`, `cip.c` | Encode and parse (A17) |
+| `src/libplctag/protocols/cip/cip.h`, `cip.c` | Encode and parse; the gateway, path and tag name checks (A17, A28) |
 | `attr_list.h` | The attribute list, with every attribute limit (A28) |
 | `mvp_limits.h` | `MVP_MAX_TAGS`, `MVP_RING_SIZE` (Limits) |
 | `src/libplctag/protocols/cip/cip_limits.h` | The CIP limits: frame size, timeouts, retry, tick (Limits) |
