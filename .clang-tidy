@@ -1,0 +1,7 @@
+# Every if, else, for, while and do body has braces.  Statements produced by a macro expansion
+# (the for loops inside critical_block()) are not checked.
+Checks: '-*,readability-braces-around-statements'
+WarningsAsErrors: 'readability-braces-around-statements'
+CheckOptions:
+  - key: readability-braces-around-statements.ShortStatementLines
+    value: '0'

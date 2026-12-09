@@ -8,5 +8,8 @@ endif()
 
 # Build tool executables
 add_subdirectory("ab_server")
-add_subdirectory("tag_rw2")
-add_subdirectory("list_tags_cip")
+# ponytail: these link the library; skipped until the MVP library has sources.
+if(TARGET plctag_static)
+    add_subdirectory("tag_rw2")
+    add_subdirectory("list_tags_cip")
+endif()

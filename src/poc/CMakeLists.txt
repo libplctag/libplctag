@@ -9,4 +9,4 @@ endif()
 # Build POC programs
 add_subdirectory("modbus_server")
 add_subdirectory("scan_eip_network")
-add_subdirectory("test_alternate_tag_listing")
+# add_subdirectory("test_alternate_tag_listing")  (in backup/)

@@ -14,7 +14,7 @@ endif()
  set(EXAMPLE_EXECUTABLES
   async
   bits
-  data_dumper
+#  data_dumper  (in backup/)
   get_identity
   multithread
   shared_tag
@@ -22,6 +22,8 @@ endif()
   strings
 )
 
+# ponytail: the examples link the library; skipped until the MVP library has sources.
+if(TARGET plctag_static)
 foreach(example ${EXAMPLE_EXECUTABLES})
     # message("${example}:${CMAKE_BUILD_TYPE} is being compiled with flags=${CMAKE_C_FLAGS}")
 
@@ -43,3 +45,4 @@ foreach(example ${EXAMPLE_EXECUTABLES})
     #     target_link_options(${example} PRIVATE ${EXTRA_LINK_OPTIONS})
     # endif()
 endforeach()
+endif()

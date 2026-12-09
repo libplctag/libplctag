@@ -6,12 +6,12 @@ CONFIGURE_FILE("${CMAKE_CURRENT_LIST_DIR}/lib/version.h.in" "${CMAKE_CURRENT_LIS
 # Parse libplctag.h to generate internal debug constants
 # This creates add_custom_command for debug_generated.h and debug_module_names.c
 # The .c file is included in libplctag_SRCS below, so CMake tracks the dependency automatically
-include("${CMAKE_CURRENT_LIST_DIR}/cmake/ParseLibplctagHeader.cmake")
-parse_libplctag_header(
-    "${CMAKE_CURRENT_LIST_DIR}/lib/libplctag.h"
-    "${CMAKE_CURRENT_LIST_DIR}/../utils/debug_generated.h"
-    "${CMAKE_CURRENT_LIST_DIR}/../utils/debug_module_names.c"
-)
+# include("${CMAKE_CURRENT_LIST_DIR}/cmake/ParseLibplctagHeader.cmake")
+# parse_libplctag_header(
+#     "${CMAKE_CURRENT_LIST_DIR}/lib/libplctag.h"
+#     "${CMAKE_CURRENT_LIST_DIR}/../utils/debug_generated.h"
+#     "${CMAKE_CURRENT_LIST_DIR}/../utils/debug_module_names.c"
+# )
 # DEBUG_GENERATED_NAMES_C is now set and used in libplctag_SRCS
 
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -28,53 +28,73 @@ endif()
 
 # message("CMAKE_C_FLAGS = ${CMAKE_C_FLAGS}")
 
-message("Adding AB protocol sources to build.")
-add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/protocols/ab")
+# message("Adding AB protocol sources to build.")
+# add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/protocols/ab")
 
 # set up the library sources
-set ( libplctag_SRCS "${CMAKE_CURRENT_LIST_DIR}/lib/init.c"
-                     "${CMAKE_CURRENT_LIST_DIR}/lib/init.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/lib/conn_stats.c"
-                     "${CMAKE_CURRENT_LIST_DIR}/lib/conn_stats.h"
+set ( libplctag_SRCS
+#                    "${CMAKE_CURRENT_LIST_DIR}/lib/init.c"
+#                    "${CMAKE_CURRENT_LIST_DIR}/lib/init.h"
+#                    "${CMAKE_CURRENT_LIST_DIR}/lib/conn_stats.c"
+#                    "${CMAKE_CURRENT_LIST_DIR}/lib/conn_stats.h"
                      "${CMAKE_CURRENT_LIST_DIR}/lib/libplctag.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/lib/lib.c"
-                     "${CMAKE_CURRENT_LIST_DIR}/lib/tag.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/lib/tag_attribs.c"
+#                    "${CMAKE_CURRENT_LIST_DIR}/lib/lib.c"
+#                    "${CMAKE_CURRENT_LIST_DIR}/lib/tag.h"
+#                    "${CMAKE_CURRENT_LIST_DIR}/lib/tag_attribs.c"
                      "${CMAKE_CURRENT_LIST_DIR}/lib/version.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/lib/version.c"
-                     "${CMAKE_CURRENT_LIST_DIR}/protocols/mb/modbus.c"
-                     "${CMAKE_CURRENT_LIST_DIR}/protocols/mb/modbus.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/protocols/system/system.c"
-                     "${CMAKE_CURRENT_LIST_DIR}/protocols/system/system.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/protocols/system/tag.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/atomic_utils.c"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/atomic_utils.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/attr.c"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/attr.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/byteorder.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/debug.c"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/debug.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/debug_module_names.c"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/hash.c"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/hash.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/hashtable.c"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/hashtable.h"
+#                    "${CMAKE_CURRENT_LIST_DIR}/lib/version.c"
+#                    "${CMAKE_CURRENT_LIST_DIR}/protocols/mb/modbus.c"
+#                    "${CMAKE_CURRENT_LIST_DIR}/protocols/mb/modbus.h"
+#                    "${CMAKE_CURRENT_LIST_DIR}/protocols/system/system.c"
+#                    "${CMAKE_CURRENT_LIST_DIR}/protocols/system/system.h"
+#                    "${CMAKE_CURRENT_LIST_DIR}/protocols/system/tag.h"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/atomic_utils.c"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/atomic_utils.h"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/attr.c"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/attr.h"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/byteorder.h"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/debug.c"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/debug.h"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/debug_module_names.c"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/hash.c"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/hash.h"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/hashtable.c"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/hashtable.h"
 #                    "${CMAKE_CURRENT_LIST_DIR}/../utils/macros.h"
                      "${CMAKE_CURRENT_LIST_DIR}/../utils/random_utils.c"
                      "${CMAKE_CURRENT_LIST_DIR}/../utils/random_utils.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/rc.c"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/rc.h"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/rc.c"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/rc.h"
                      "${CMAKE_CURRENT_LIST_DIR}/../utils/backoff.c"
                      "${CMAKE_CURRENT_LIST_DIR}/../utils/backoff.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/time_utils.c"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/time_utils.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/vector.c"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/vector.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/../platform/platform_common.c"
-                     "${PLATFORM_SHIM_PATH}/platform.c"
-                     "${PLATFORM_SHIM_PATH}/platform.h" )
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/time_utils.c"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/time_utils.h"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/vector.c"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../utils/vector.h"
+#                    "${CMAKE_CURRENT_LIST_DIR}/../platform/platform_common.c"
+#                    "${PLATFORM_SHIM_PATH}/platform.c"
+#                    "${PLATFORM_SHIM_PATH}/platform.h"
+    )
 
-list(APPEND libplctag_SRCS "${AB_PROTOCOL_SOURCES}")
+# list(APPEND libplctag_SRCS "${AB_PROTOCOL_SOURCES}")
+
+# ponytail: until the MVP sources exist (docs/MVP_architecture.md, "Files"), lib/ has no .c file,
+# so the library and every target that links it are skipped.
+set(libplctag_LIB_C_SRCS ${libplctag_SRCS})
+list(FILTER libplctag_LIB_C_SRCS INCLUDE REGEX "/lib/[^/]+\\.c$")
+
+if(NOT libplctag_LIB_C_SRCS)
+    message(STATUS "libplctag: no library .c sources in lib/.  The library, and every target that links it, is skipped.")
+else()
+
+# Brace lint: every control statement has braces (.clang-tidy at the repository root).  Run with: cmake --build . --target lint
+find_program(CLANG_TIDY_EXE NAMES clang-tidy)
+if(CLANG_TIDY_EXE)
+    add_custom_target(lint
+        COMMAND ${CLANG_TIDY_EXE} -p ${CMAKE_BINARY_DIR} ${libplctag_LIB_C_SRCS}
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        COMMENT "clang-tidy brace check on the library sources")
+endif()
 
 
 macro(print_all_ar_link_variables)
@@ -177,12 +197,16 @@ if(LIBPLCTAG_ENABLE_COVERAGE)
     endif()
 endif()
 
+endif()
+
 # make sure the .h file is in the output directory
 CONFIGURE_FILE("${CMAKE_CURRENT_LIST_DIR}/lib/libplctag.h" "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libplctag.h" COPYONLY)
 
-install(TARGETS plctag_static
-    ARCHIVE DESTINATION lib${LIB_SUFFIX}
-    COMPONENT devel)
+if(TARGET plctag_static)
+    install(TARGETS plctag_static
+        ARCHIVE DESTINATION lib${LIB_SUFFIX}
+        COMPONENT devel)
+endif()
 
 install(FILES "${CMAKE_CURRENT_LIST_DIR}/lib/libplctag.h"
     DESTINATION include
