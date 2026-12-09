@@ -25,20 +25,21 @@ Gate: configure and build pass with no library sources; `ab_server` runs every f
 
 | File | Contents | Tests |
 |---|---|---|
-| `mvp_limits.h` | Every `MVP_*` limit | |
-| `native.h` | Mutex with the thread-local `lib_lock_held` flag, condition variable, thread, `THREAD_LOCAL`, `mem_alloc()`/`mem_free()` with the debug allocation count, `time_ms()`, socket names, `LINE_ID`, `critical_block()` (A26, A27, A31) | U27 |
-| `bytes.h` | `bytes_t`, `frame_t` (A29) | U24, U29 |
-| `debug.h`, `debug.c` | `pdebug()`, levels, one line per call (A30) | U26 |
+| `mvp_limits.h`, `protocols/cip/cip_limits.h` | The `MVP_*` limits (Limits) | |
+| `src/utils/native.h`, `native.c` | Mutex with the thread-local `lib_lock_held` flag, condition variable, thread, `THREAD_LOCAL`, `mem_alloc()`/`mem_free()` with the debug allocation count, `time_ms()`, socket names, `LINE_ID`, `critical_block()` (A26, A27, A31) | U27 |
+| `src/utils/bytes.h` | `bytes_t` (A29) | U24 |
+| `src/libplctag/protocols/cip/frame.h` | `frame_t` (A29) | U29 |
+| `src/utils/debug.h`, `debug.c` | `pdebug()`, levels, one line per call (A30) | U26 |
 | `.clang-tidy`, `lint` target | Already in place (A34) | U28 |
 
-Gate: U24, U26, U27, U28, U29 pass on both platforms.
+Gate: U24, U26, U27, U29 pass on both platforms; U28 (clang-tidy) passes on macOS.
 
 ## Phase 2: Attributes
 
 | File | Contents | Tests |
 |---|---|---|
 | `attr_list.h` | One row per attribute in the Attributes table, with every limit, the `plc` choices, and `elem_size` as `ATTR_IGNORED` | U25 |
-| `attr.h`, `attr.c` | `attr_find()`, `attr_parse()`, `attr_check()` with the gateway, path and tag-name checks, `attr_get_int()`, `attr_get_str()` (A28) | U9, U22, U25 |
+| `attr.h`, `attr.c` | `ATTR_STRING_MAX`, `attr_find()`, `attr_parse()`, `attr_check()` with the gateway, path and tag-name checks, `attr_get_int()`, `attr_get_str()` (A28) | U9, U22, U25 |
 
 Gate: every U9 string gives its documented code; 1000 random strings pass U25.
 
@@ -46,7 +47,7 @@ Gate: every U9 string gives its documented code; 1000 random strings pass U25.
 
 | File | Contents | Tests |
 |---|---|---|
-| `cip.h`, `cip.c` | Encode RegisterSession, Large Forward Open, Read Tag, Write Tag in SendUnitData; encode the tag name and the route path; split frames; `cip_parse_reply()` into a checked `cip_reply_t`; the CIP status table from `backup/.../ab/error_codes.c` (A14, A17) | U11, U12, U23 |
+| `src/libplctag/protocols/cip/cip.h`, `cip.c` | Encode RegisterSession, Large Forward Open, Read Tag, Write Tag in SendUnitData; encode the tag name and the route path; split frames; `cip_parse_reply()` into a checked `cip_reply_t`; the CIP status table from `backup/.../ab/error_codes.c` (A14, A17) | U11, U12, U23 |
 
 Source of ideas: `src/tools/ab_server/eip.c`, `cpf.c` and `cip.c` already encode and decode the EIP, CPF and CIP headers with `byte_slice_t`. Read them for structure and field layouts. Copy a piece only when it is already as simple as possible and fits the MVP: pure (no sockets, globals or server state), returning `plctag_error_code_t`, following [MVP_coding_guidelines.md](MVP_coding_guidelines.md), and logging only through `debug.h` (never `ab_server`'s `log.h`). Anything that does not meet that is rewritten.
 
@@ -71,7 +72,7 @@ Gate: all listed U tests pass under ASan and UBSan.
 
 ## Phase 5: Connections and the IO loop, no threads
 
-`io.c`, driven step by step by the unit tests with fake sockets.
+`src/libplctag/protocols/cip/io.c`, driven step by step by the unit tests with fake sockets.
 
 | Piece | Facets | Tests |
 |---|---|---|

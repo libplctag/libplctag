@@ -1,7 +1,8 @@
 # Every if, else, for, while and do body has braces.  Statements produced by a macro expansion
-# (the for loops inside critical_block()) are not checked.
+# (the for loops inside critical_block()) are not checked.  Headers under src/ are checked too.
 Checks: '-*,readability-braces-around-statements'
 WarningsAsErrors: 'readability-braces-around-statements'
+HeaderFilterRegex: '.*/src/(utils|libplctag)/.*'
 CheckOptions:
   - key: readability-braces-around-statements.ShortStatementLines
     value: '0'

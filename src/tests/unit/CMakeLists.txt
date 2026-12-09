@@ -432,6 +432,22 @@ endif()
 add_test(NAME unit_test_backoff COMMAND test_backoff)
 add_test(NAME unit_test_byte_slice COMMAND test_byte_slice)
 add_test(NAME unit_test_mvp COMMAND mvp_unit)
+
+# U28: the brace lint reports every unbraced statement and accepts critical_block().
+if(CLANG_TIDY_EXE)
+    foreach(fixture_expected "braces_bad.c;5" "braces_good.c;0")
+        list(GET fixture_expected 0 fixture)
+        list(GET fixture_expected 1 expected)
+        add_test(NAME unit_test_lint_${fixture}
+                 COMMAND ${CMAKE_COMMAND} -DCLANG_TIDY=${CLANG_TIDY_EXE}
+                         -DFILE=${CMAKE_CURRENT_SOURCE_DIR}/lint_fixtures/${fixture}
+                         -DINCLUDE=${CMAKE_CURRENT_SOURCE_DIR}/../.. -DEXPECTED=${expected}
+                         -P ${CMAKE_CURRENT_SOURCE_DIR}/lint_check.cmake)
+    endforeach()
+endif()
+if(TARGET lint)
+    add_test(NAME unit_test_lint_mvp_sources COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target lint)
+endif()
 # add_test(NAME unit_test_byte_buffer COMMAND test_byte_buffer)
 # add_test(NAME unit_test_udt_size COMMAND test_udt_size)
 # add_test(NAME unit_test_special_json COMMAND test_special_json)

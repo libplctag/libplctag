@@ -57,3 +57,11 @@ A24 initialized `lib.mu` at the first start, but create takes `lib.mu` before it
 **Where:** `src/tests/unit/golden/`.
 
 Built the `release` branch library in `~/tmp/libplctag_release` and captured RegisterSession, Large Forward Open, Read Tag Fragmented and Write Tag requests and replies against `ab_server`, with packing off. The README there says how to regenerate them. The library reads ControlLogix with Read Tag Fragmented (0x52); the Read Tag (0x4C) pair was captured separately with `plc=omron-njnx`, which uses 0x4C.
+
+## `lint` had no compile commands for the MVP sources
+
+**Completed:** 2026-12-09
+
+**Where:** `src/libplctag/CMakeLists.txt`, `.clang-tidy`.
+
+The MVP `.c` files are compiled only by being included into `mvp_unit.c` until `lib.c` exists, so they had no compile commands for clang-tidy's `-p`. The `lint` target now passes the include path and `-std=c11` directly, and `.clang-tidy` checks headers under `src/` too.

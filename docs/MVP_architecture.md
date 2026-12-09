@@ -14,7 +14,7 @@ A1. Each thread has a thread-local name, `"app"` by default; the IO and callback
 
 ## The lock
 
-A2. One mutex `lib.mu` and one condition variable `lib.cv` guard all library state: the library state, the tag and connection lists, every tag and connection field, the callback ring, every counter. No other locks. The only atomic is the log level (A30).
+A2. One mutex `lib.mu` and one condition variable `lib.cv` guard all library state: the library state, the tag and connection lists, every tag and connection field, the callback ring, every counter. No other locks. There are two atomics: the log level (A30) and the debug allocation count `mem_live_count` (A27), which `mem_alloc()` and `mem_free()` change on any thread, with or without the lock.
 
 A3. The lock is held only while touching memory. It is never held across `poll()`, a callback, a thread join, or a sleep. Starting a thread does not wait for the new thread, so A24 starts both threads under the lock, and never taken twice. `cond_wait` releases it. Sockets are non-blocking, so `connect()`, `send()` and `recv()` run under it. Log lines go to stderr under it, so a stderr reader that stops reading stops the library (Ceilings). One lock, never nested and never held while waiting on another thread, cannot deadlock (R3).
 
@@ -222,7 +222,7 @@ A28. Attribute strings are kept as given and never parsed into storage.
 - Nothing derived from them is stored. The tag name, `elem_count`, gateway address and port, and route path are derived again each time they are needed (each request, connect, Forward Open, connection match, attribute get). Only what the PLC reports (`type`, the data size) is stored.
 - One list, `attr_list.h`, defines every attribute the MVP knows, one `ATTR()` row each. It is expanded twice: into the `attr_id_t` enum in `attr.h` and into the `attr_defs[]` table in `attr.c`, so the IDs and the table cannot drift apart. This X-macro is the one exception to the guidelines' "no metaprogramming": it is the smallest generator that keeps one source for the list. `attr_list.h` has no `#pragma once`, because it is included once per expansion.
 - Code names attributes by `attr_id_t`, so a misspelled attribute is a compile error, not a silent default.
-- Every attribute limit (range, length, accepted choices, default) is in its `attr_list.h` row, and nowhere else.
+- Every per-attribute limit (range, length, accepted choices, default) is in its `attr_list.h` row, and nowhere else. The limit on the whole string, `ATTR_STRING_MAX`, is in `attr.h`.
 
 ```c
 /* attr_list.h: the only list of attributes.  No #pragma once: included once per expansion. */
@@ -282,6 +282,7 @@ Functions, all in `attr.c`, pure: no lock, no allocation, no state.
   - CHOICE: one of `choices`, ignoring case; the result is its index. Any other value is `PLCTAG_ERR_UNSUPPORTED`: the attribute is valid, the thing it names is not in the MVP (M1).
   - Anything else is `PLCTAG_ERR_BAD_PARAM` (M10).
 - `attr_check(attrs)` runs at the start of create and walks the string once:
+  - a string longer than `ATTR_STRING_MAX` (4096 bytes) is `PLCTAG_ERR_TOO_LARGE`, checked with `strnlen()` before anything else and before create copies the string;
   - every pair has a non-empty name, `=` and a non-empty value;
   - the name is known and `ATTR_IN_STRING` (else `PLCTAG_ERR_UNSUPPORTED`, M7);
   - an `ATTR_IGNORED` name is logged at WARN and skipped; its value is never used, so it is not parsed;
@@ -307,8 +308,8 @@ typedef struct {
 } bytes_t;
 ```
 
-- Owned: `bytes_t`, in `bytes.h`.
-  - `bytes_alloc(len)` makes one zeroed allocation of `sizeof(bytes_t) + len + 1`. The extra byte is a NUL, so a string kept in a `bytes_t` can go to C functions. It returns NULL when `len > MVP_BYTES_MAX` (64 KiB), so the size arithmetic cannot overflow.
+- Owned: `bytes_t`, in `src/utils/bytes.h`.
+  - `bytes_alloc(len)` makes one zeroed allocation of `sizeof(bytes_t) + len + 1`, as large as asked. The extra byte is a NUL, so a string kept in a `bytes_t` can go to C functions. It has no size limit of its own: limits belong to the code that knows why they exist. It refuses only a `len` over `INT32_MAX`, which a `byte_slice_t` cannot view; that also keeps the size arithmetic from overflowing.
   - `bytes_from_str()` copies a C string; `bytes_free()` frees.
   - `bytes_check(b, offset, n)` is true only when `b` is not NULL, `offset >= 0`, `n >= 0` and `offset + n <= b->len`, computed in `int64_t`. Every getter, setter, raw byte copy and buffer copy goes through it.
   - The length lives only in the `bytes_t`; no other field holds a buffer's size, so a size and its buffer cannot disagree.
@@ -316,7 +317,7 @@ typedef struct {
   - Views into a `bytes_t`, `rx`, `tx` or an attribute string, with bounds-checked readers and writers that carry their error to the end of a chain.
   - Used by `cip.c` for every encode and parse, and by `attr.c` for names and values.
   - Never stored in a struct (its contract): a slice lives in one function.
-- Frame buffers: `frame_t`, in `bytes.h`, for a connection's `tx` and `rx`. A counted array of fixed size:
+- Frame buffers: `frame_t`, in `src/libplctag/protocols/cip/frame.h`, for a connection's `tx` and `rx`. A counted array of fixed size:
 
   ```c
   typedef struct {
@@ -475,7 +476,7 @@ extern plctag_error_code_t debug_set_level(int32_t level);   /* 0 to 5, else PLC
   `2026-12-09 10:11:12.123456 io tag(5) DETAIL io.c:send_next_op:212 Sent read request.`
   Wall-clock time, thread name (A1), tag ID, level, file (basename of `__FILE__`), function, line, message. The prefix is formatted first and the message after it with `vsnprintf()`, so the app's text is never part of a format string. A line too long for the buffer is cut and ends with `...`.
 - `PLCTAG_COMPILE_DEBUG_LEVEL` (CMake `MAX_DEBUG_LEVEL`) removes calls above it at compile time.
-- The level is the one atomic in the library (A2): `pdebug()` reads it on every thread, with and without the lock, and taking the lock to read it would make logging under the lock recursive. `plc_tag_set_debug_level()`, the `debug` attribute and `debug=` in a tag string all go through `debug_set_level()`.
+- The level is one of the two atomics in the library (A2): `pdebug()` reads it on every thread, with and without the lock, and taking the lock to read it would make logging under the lock recursive. `plc_tag_set_debug_level()`, the `debug` attribute and `debug=` in a tag string all go through `debug_set_level()`.
 - Time: `clock_gettime(CLOCK_REALTIME)` and `localtime_r()`, or `GetSystemTimePreciseAsFileTime()` and `FileTimeToSystemTime()`, one inline `#ifdef` (A26).
 
 ## Native calls
@@ -497,18 +498,22 @@ The memory and thread wrappers are also where tests hook in: debug builds count 
 
 ## Files
 
+Generic CIP code is in `src/libplctag/protocols/cip/`; code for one CIP dialect goes in `protocols/ab/` or `protocols/omron/`, and the MVP has none. Files without a directory are in `src/libplctag/lib/`.
+
 | File | Contents |
 |---|---|
 | `lib.c` | API functions, library state, tags, IDs, operations (A32), ring, callback thread, start, shutdown |
-| `io.c` | IO thread, connections, setup steps, reply matching |
-| `cip.c` | Encode and parse (A17) |
+| `src/libplctag/protocols/cip/io.c` | IO thread, connections, setup steps, reply matching |
+| `src/libplctag/protocols/cip/cip.h`, `cip.c` | Encode and parse (A17) |
 | `attr_list.h` | The attribute list, with every attribute limit (A28) |
-| `mvp_limits.h` | Every `MVP_*` limit (Limits) |
+| `mvp_limits.h` | `MVP_MAX_TAGS`, `MVP_RING_SIZE` (Limits) |
+| `src/libplctag/protocols/cip/cip_limits.h` | The CIP limits: frame size, timeouts, retry, tick (Limits) |
 | `attr.h`, `attr.c` | `attr_id_t`; the attribute table and functions (A28) |
-| `debug.c`, `debug.h` | Logging (A30) |
-| `bytes.h` | `bytes_t`, `frame_t` (A29) |
+| `src/utils/debug.c`, `src/utils/debug.h` | Logging (A30) |
+| `src/utils/bytes.h` | `bytes_t` (A29) |
+| `src/libplctag/protocols/cip/frame.h` | `frame_t` (A29) |
 | `src/utils/byte_slice.h` | Existing: `byte_slice_t` (A29) |
-| `native.h` | A26: the wrappers and `#define`s; `critical_block()` (A31) |
+| `src/utils/native.h`, `src/utils/native.c` | A26: the wrappers and `#define`s; `critical_block()` (A31); the lock flag and allocation count (A27) |
 
 `libplctag.h` is unchanged except for `PLCTAG_EVENT_EVENTS_LOST`.
 
@@ -529,17 +534,17 @@ A34. Every `if`, `else`, `for`, `while` and `do` body has braces. The `lint` tar
 
 ## Limits
 
-All in `mvp_limits.h`. Attribute limits are in `attr_list.h` (A28).
+| Name | Value | Where | Why |
+|---|---|---|---|
+| `MVP_MAX_TAGS` | 1024 | `src/libplctag/lib/mvp_limits.h` | M5 |
+| `MVP_RING_SIZE` | `2 * MVP_MAX_TAGS + 1024` | `src/libplctag/lib/mvp_limits.h` | A15: 2 reserved per tag for `EVENTS_LOST` and `DESTROYED` |
+| `MVP_FRAME_MAX` | 4002 | `src/libplctag/protocols/cip/cip_limits.h` | The Large Forward Open connection size. Tag data must fit in one reply (M4), so this also bounds every tag's data; it needs no limit of its own |
+| `MVP_REQUEST_TIMEOUT_MS` | 5000 | `src/libplctag/protocols/cip/cip_limits.h` | A12: a request or setup step with no reply by then fails the connection |
+| `MVP_RETRY_MS` | 5000 | `src/libplctag/protocols/cip/cip_limits.h` | A12: delay before reconnecting |
+| `MVP_TICK_MS` | 10 | `src/libplctag/protocols/cip/cip_limits.h` | A16: `poll()` timeout of the IO thread |
+| `ATTR_STRING_MAX` | 4096 | `src/libplctag/lib/attr.h` | A28: the longest attribute string create accepts |
 
-| Name | Value | Why |
-|---|---|---|
-| `MVP_MAX_TAGS` | 1024 | M5 |
-| `MVP_RING_SIZE` | `2 * MVP_MAX_TAGS + 1024` | A15: 2 reserved per tag for `EVENTS_LOST` and `DESTROYED` |
-| `MVP_BYTES_MAX` | 65536 | A29: caps `bytes_alloc()` so its size arithmetic cannot overflow |
-| `MVP_FRAME_MAX` | 4002 | The Large Forward Open connection size |
-| `MVP_REQUEST_TIMEOUT_MS` | 5000 | A12: a request or setup step with no reply by then fails the connection |
-| `MVP_RETRY_MS` | 5000 | A12: delay before reconnecting |
-| `MVP_TICK_MS` | 10 | A16: `poll()` timeout |
+Per-attribute limits (ranges, lengths, choices, defaults) are in `attr_list.h` (A28).
 
 ## Ceilings
 

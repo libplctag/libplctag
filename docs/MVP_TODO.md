@@ -19,9 +19,3 @@ Document, next to the CMake files, the commands that build and test the MVP: the
 **Added:** 2026-12-09
 
 `.claude/AGENTS.md` names `src/external_docs/coding_guidelines.md`. On this branch the rules are [MVP_coding_guidelines.md](MVP_coding_guidelines.md); decide whether AGENTS.md should point there.
-
-## `lint` has no compile commands for the MVP sources before Phase 6
-
-**Added:** 2026-12-09
-
-The `lint` target runs clang-tidy with `-p` on the build's `compile_commands.json`, but until `lib.c` exists the MVP `.c` files are compiled only by being `#include`d into `mvp_unit.c`, so they have no entries of their own. In Phase 1, either lint `mvp_unit.c` (which pulls them in) or give clang-tidy the include paths directly.

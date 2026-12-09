@@ -78,14 +78,19 @@ set ( libplctag_SRCS
 
 # list(APPEND libplctag_SRCS "${AB_PROTOCOL_SOURCES}")
 
-# MVP sources (docs/MVP_plan.md).  Each is added once it exists, so the build works at every phase.
-set(libplctag_MVP_FILES mvp_limits.h native.h bytes.h debug.h debug.c attr_list.h attr.h attr.c cip.h cip.c io.c lib.c)
+# MVP sources (docs/MVP_plan.md), relative to src/.  Each is added once it exists, so the build works at every phase.
+set(libplctag_MVP_FILES
+    utils/native.h utils/native.c utils/bytes.h utils/debug.h utils/debug.c
+    libplctag/lib/mvp_limits.h libplctag/protocols/cip/frame.h libplctag/protocols/cip/cip_limits.h
+    libplctag/lib/attr_list.h libplctag/lib/attr.h libplctag/lib/attr.c
+    libplctag/protocols/cip/cip.h libplctag/protocols/cip/cip.c libplctag/protocols/cip/io.c libplctag/lib/lib.c)
 set(libplctag_MVP_C_SRCS "")
 foreach(mvp_file ${libplctag_MVP_FILES})
-    if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/lib/${mvp_file}")
-        list(APPEND libplctag_SRCS "${CMAKE_CURRENT_LIST_DIR}/lib/${mvp_file}")
+    set(mvp_path "${CMAKE_CURRENT_LIST_DIR}/../${mvp_file}")
+    if(EXISTS "${mvp_path}")
+        list(APPEND libplctag_SRCS "${mvp_path}")
         if(mvp_file MATCHES "\\.c$")
-            list(APPEND libplctag_MVP_C_SRCS "${CMAKE_CURRENT_LIST_DIR}/lib/${mvp_file}")
+            list(APPEND libplctag_MVP_C_SRCS "${mvp_path}")
         endif()
     endif()
 endforeach()
@@ -94,7 +99,7 @@ endforeach()
 find_program(CLANG_TIDY_EXE NAMES clang-tidy)
 if(CLANG_TIDY_EXE AND libplctag_MVP_C_SRCS)
     add_custom_target(lint
-        COMMAND ${CLANG_TIDY_EXE} -p ${CMAKE_BINARY_DIR} ${libplctag_MVP_C_SRCS}
+        COMMAND ${CLANG_TIDY_EXE} ${libplctag_MVP_C_SRCS} -- -std=c11 -I${CMAKE_CURRENT_LIST_DIR}/..
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         COMMENT "clang-tidy brace check on the library sources")
 endif()
