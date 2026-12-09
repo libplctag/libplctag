@@ -1,6 +1,6 @@
 # Simplified libplctag MVP
 
-Requirements: [simplified_libplctag_requirements.md](simplified_libplctag_requirements.md). MVP detail: [MVP_requirements.md](MVP_requirements.md), [MVP_architecture.md](MVP_architecture.md), [MVP_tests.md](MVP_tests.md).
+Requirements: [simplified_libplctag_requirements.md](backup/simplified_libplctag_requirements.md). MVP detail: [MVP_requirements.md](MVP_requirements.md), [MVP_architecture.md](MVP_architecture.md), [MVP_tests.md](MVP_tests.md).
 
 The first build implements a minimal subset of the requirements. Every API function stays in `libplctag.h`. Anything left out returns `PLCTAG_ERR_UNSUPPORTED`, or `PLCTAG_ERR_NOT_IMPLEMENTED` for a function, so the API contract does not change.
 
@@ -19,7 +19,7 @@ The first build implements a minimal subset of the requirements. Every API funct
 | Special tags | `@connection`, `@raw`, `@tags`, `@udt/N`, `@identity`, `@version`, `@debug` and other system tags | `@connection` exposes the connection rather than fitting the tag model; the rest are special cases of protocol code |
 | PLC families | Micro800, PLC5, SLC, MicroLogix, LGX_PCCC, Omron, Modbus | One protocol path |
 | `plc` | Required, so no read of the Identity object | No connected or unconnected decision |
-| Messaging | `use_connected_msg=0`, fallback to the original Forward Open; a Forward Open rejection is retried, never fails a create | One connection path |
+| Messaging | The `use_connected_msg` attribute (any value returns `PLCTAG_ERR_UNSUPPORTED`; messages are always connected), fallback to the original Forward Open; a Forward Open rejection is retried, never fails a create | One connection path |
 | Requests | Packing (one tag per request), fragmented reads and writes (a tag's data must fit in one packet) | Most of the protocol code; reply matching becomes one tag per request |
 | Gateway | Hostnames: an IP address only | No DNS in create; shutdown never waits on a lookup |
 | Connection lifetime | Idle disconnect (a connection closes when its last tag is destroyed); backoff (a fixed retry delay) | Fewer connection states |

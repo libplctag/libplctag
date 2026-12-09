@@ -1,0 +1,51 @@
+# Completed Fixes
+
+Fixes applied to the `simplified_implementation` codebase and its MVP documents, with the date each was completed. Open work is in [MVP_TODO.md](MVP_TODO.md).
+
+## The lock held across a thread start
+
+**Completed:** 2026-12-09
+
+**Where:** `MVP_architecture.md` A3, A24.
+
+A3 said the lock is never held across a thread start, while A24 starts both threads under it. Starting a thread does not wait for the new thread, so A24 was right; A3 now lists only join, poll, callbacks and sleep, and says why a start is safe.
+
+## `conn_fail()` left bytes in `tx` and `rx`
+
+**Completed:** 2026-12-09
+
+**Where:** `MVP_architecture.md` A12; test U16.
+
+After a reconnect, the rest of a half-sent request would have been sent on the new socket, and a half-received reply parsed as the start of the next frame. `conn_fail()` now clears both buffers: every byte zeroed, `len` 0.
+
+## Error codes for unsupported attribute values
+
+**Completed:** 2026-12-09
+
+**Where:** `MVP_architecture.md` A28; `MVP_requirements.md` M1, M7, Attributes; `MVP.md`; test U9.
+
+M1 promised `PLCTAG_ERR_UNSUPPORTED` for another PLC type, but the one value parser returned `PLCTAG_ERR_BAD_PARAM` for any rejected value. A CHOICE value not in its list is now `PLCTAG_ERR_UNSUPPORTED`. `use_connected_msg` is removed from the attribute list, so any use of it is `PLCTAG_ERR_UNSUPPORTED`. `elem_size` is in the list as ignored: accepted, logged at WARN, not used.
+
+## Limits without values
+
+**Completed:** 2026-12-09
+
+**Where:** `MVP_architecture.md` Limits.
+
+`MVP_FRAME_MAX`, `MVP_REQUEST_TIMEOUT_MS` and `MVP_RETRY_MS` were named but had no values. All `MVP_*` limits now have values, in one header, `mvp_limits.h`; attribute limits are in `attr_list.h`.
+
+## CIP status mapping and golden vectors unspecified
+
+**Completed:** 2026-12-09
+
+**Where:** `MVP_architecture.md` A14; tests U12, U13.
+
+The CIP status to error mapping is one table in `cip.c`, taken from the old `error_codes.c`. U12's golden vectors come from the `release` branch library, built in a separate directory under `~/tmp`.
+
+## The lock initialized after its first use
+
+**Completed:** 2026-12-09
+
+**Where:** `MVP_architecture.md` A24, A26, A27.
+
+A24 initialized `lib.mu` at the first start, but create takes `lib.mu` before it can start the library, and a POSIX error-checking mutex has no portable static initializer. `lib.mu` is now a plain mutex initialized at compile time (`PTHREAD_MUTEX_INITIALIZER`, `SRWLOCK_INIT`), and a thread-local flag in `mutex_lock()` catches a second take on the same thread. This replaces `PTHREAD_MUTEX_ERRORCHECK` and the Windows owner ID.

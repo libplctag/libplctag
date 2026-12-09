@@ -295,7 +295,7 @@ breaks the API guarantees.
 
 **Added:** 2026-12-08
 
-**Where:** `simplified_libplctag_requirements.md` Attributes table.  `cpu` (use `plc`), `debug_level` (use
+**Where:** `backup/simplified_libplctag_requirements.md` Attributes table.  `cpu` (use `plc`), `debug_level` (use
 `debug`), `share_session` (use `connection_group_id`), `raw_tag_type_bytes.length` (use
 `plc_tag_get_attribute_size()`).
 

@@ -1,8 +1,8 @@
 # libplctag MVP Architecture
 
-Requirements: [MVP_requirements.md](MVP_requirements.md). Tests: [MVP_tests.md](MVP_tests.md). Code follows [coding_guidelines.md](../src/external_docs/coding_guidelines.md).
+Requirements: [MVP_requirements.md](MVP_requirements.md). Tests: [MVP_tests.md](MVP_tests.md). Code follows [MVP_coding_guidelines.md](MVP_coding_guidelines.md).
 
-Target: about 1000 tags on about 10 connections. Performance is not a goal. Each choice is the one with the least code that is easiest to write correctly and test: one lock, linked lists with pointers, linear scans, one request in flight per connection, a fixed poll tick. Between CPU time and memory, spend CPU time: keep the attribute string as given and derive values from it each time they are needed (A28). Errors are prevented by construction where possible: a state is derived from fields that already exist rather than stored beside them, each kind of change has one funnel function, and what varies by kind sits behind a function pointer instead of a `switch`. Facets are numbered `A1` and up; [MVP_tests.md](MVP_tests.md) maps each one to its tests.
+Target: about 1000 tags on about 10 connections. Performance is not a goal. Each choice is the one with the least code that is easiest to write correctly and test: one lock, linked lists with pointers, linear scans, one request in flight per connection, a fixed poll tick. Between CPU time and memory, spend CPU time: keep the attribute string as given and derive values from it each time they are needed (A28). Errors are prevented by construction where possible: a state or a count is derived from fields that already exist rather than stored beside them, no tag pointer is kept across an unlock (so tags need no reference counts), each kind of change has one funnel function, and what varies by kind sits behind a function pointer instead of a `switch`. Facets are numbered `A1` and up; [MVP_tests.md](MVP_tests.md) maps each one to its tests.
 
 ## Threads
 
@@ -10,15 +10,15 @@ Target: about 1000 tags on about 10 connections. Performance is not a goal. Each
 - IO thread: connections, sockets, requests and replies, timeouts.
 - Callback thread: runs callbacks, with the lock released.
 
-A1. Each thread has a thread-local name, `"app"` by default; the IO and callback threads set `"io"` and `"cb"` at start. Calls that can block return `PLCTAG_ERR_NOT_ALLOWED` on a library thread (R9). Log lines show the name (A30).
+A1. Each thread has a thread-local name, `"app"` by default; the IO and callback threads set `"io"` and `"cb"` at start. Calls that can block return `PLCTAG_ERR_NOT_ALLOWED` on a library thread (R9). Log lines show the name (A30). `check_timeout(timeout)` is the one timeout check, used by create, read and write: a negative timeout is `PLCTAG_ERR_BAD_PARAM`; a positive one on a library thread is `PLCTAG_ERR_NOT_ALLOWED`.
 
 ## The lock
 
 A2. One mutex `lib.mu` and one condition variable `lib.cv` guard all library state: the library state, the tag and connection lists, every tag and connection field, the callback ring, every counter. No other locks. The only atomic is the log level (A30).
 
-A3. The lock is held only while touching memory. It is never held across `poll()`, a callback, a thread start or join, or a sleep, and never taken twice. `cond_wait` releases it. Sockets are non-blocking, so `connect()`, `send()` and `recv()` run under it. Log lines go to stderr under it. One lock, never nested and never held while waiting on another thread, cannot deadlock (R3).
+A3. The lock is held only while touching memory. It is never held across `poll()`, a callback, a thread join, or a sleep. Starting a thread does not wait for the new thread, so A24 starts both threads under the lock, and never taken twice. `cond_wait` releases it. Sockets are non-blocking, so `connect()`, `send()` and `recv()` run under it. Log lines go to stderr under it, so a stderr reader that stops reading stops the library (Ceilings). One lock, never nested and never held while waiting on another thread, cannot deadlock (R3).
 
-A4. Every change that someone may wait for is followed by `cond_broadcast(lib.cv)`: an operation ends (`op_end()`, A32), a tag is destroyed or freed, the callback thread pops an entry or returns from a callback, the library state changes. Waiters check their condition again after each wake.
+A4. Every change that someone may wait for is followed by `cond_broadcast(lib.cv)`: an operation ends (`op_end()`, A32), a tag is destroyed, the callback thread pops an entry or returns from a callback, the library state changes. Waiters check their condition again after each wake.
 
 A31. Code that runs under the lock is written inside `critical_block()`, so what is locked is visible in the source. The block runs only if the lock was taken; an optional `else` runs if taking it failed.
 
@@ -53,26 +53,24 @@ extern int32_t plc_tag_abort(int32_t tag_id)
 }
 ```
 
-A33. Functions named `*_locked` run with the lock held and never take or release it, except through `cond_wait` in the wait helpers (A19). Early returns inside them cannot leak the lock. API functions never call API functions: code that two of them share is a `_locked` function, so no path takes the lock twice. The lock is not recursive: a recursive lock would hide a double take, and `cond_wait` releases only one level of it, so a wait nested in a second hold would keep the lock and hang. `api_find_locked(id)` is the one way an API call gets a tag: `NULL` unless the library is `RUNNING` and the ID is a live tag.
+A33. Functions named `*_locked` run with the lock held and never take or release it, except through `cond_wait` in the wait helpers (A19). Early returns inside them cannot leak the lock. API functions never call API functions: code that two of them share is a `_locked` function, so no path takes the lock twice. The lock is not recursive: a recursive lock would hide a double take, and `cond_wait` releases only one level of it, so a wait nested in a second hold would keep the lock and hang. `find(id)` is the one way to get a tag. It needs no check of the library state: tags are linked only while `RUNNING`, and shutdown empties the list in the same lock hold in which it leaves `RUNNING`.
 
 ## Tags
 
 ```c
 typedef struct tag_t {
     struct tag_t *next;          /* lib.tags */
-    struct conn_t *conn;         /* NULL once destroyed: only create attaches, only destroy detaches */
+    struct conn_t *conn;         /* set once by create; never changes */
     const tag_op_t *op;          /* the operation in progress (A32); NULL when none */
     bytes_t *attrs;              /* the attribute string, as given (A28, A29) */
     bytes_t *data;               /* the app's view; NULL until the create succeeds */
     bytes_t *write_buf;          /* the commit: data as it was at plc_tag_write() */
+    bytes_t *type;               /* from the create read; sent back in writes */
     tag_callback_t fn;           /* NULL: no events (A15) */
     void *userdata;
     uint64_t op_id;              /* the current or last operation, unique (A32) */
     int32_t id;
-    int32_t refs;
     int32_t last_rc;             /* result of the last operation */
-    uint8_t type_bytes[4];       /* from the create read; sent back in writes */
-    uint8_t type_len;
     bool events_lost;
 } tag_t;
 ```
@@ -84,13 +82,12 @@ A7. A tag's state is derived from fields it needs anyway; there is no state fiel
 | Operation in progress (create, read or write) | `t->op != NULL` |
 | Create failed, final | `t->op == NULL` and `t->data == NULL` |
 | Ready | `t->op == NULL` and `t->data != NULL` |
-| Destroyed | `t->conn == NULL` |
 
-`plc_tag_status()` is `t->op ? PLCTAG_STATUS_PENDING : t->last_rc`. A destroyed tag cannot come back: only create sets `conn`.
+`plc_tag_status()` is `t->op ? PLCTAG_STATUS_PENDING : t->last_rc`. A destroyed tag is unlinked and freed at once (A21), so there is no state for it. `data`, `write_buf` and `type` are allocated together by `create_op`'s `complete()`, so `data` stands for all three.
 
-A5. Tag list: one singly linked list `lib.tags`. `find(id)` walks it. Unlink walks it with a `tag_t **` so the head needs no special case. Destroyed tags are never on the list, so `find()` never returns one.
+A5. Tag list: one singly linked list `lib.tags`. `find(id)` walks it. Unlink walks it with a `tag_t **` so the head needs no special case. A destroyed tag is freed, so `find()` cannot return one.
 
-A6. References: every tag pointer kept across an unlock holds a reference. Holders: the tag list (1) and each API call waiting on the tag (1). `tag_hold()` and `tag_release()` are the only code that changes `refs`; `tag_release()` frees the tag at 0. The wait helpers (A19) take and drop their own reference, so a caller cannot forget it.
+A6. No tag pointer outlives an unlock. Code holding the lock may keep a `tag_t *` in a local variable. The three places that release it keep only numbers: the wait helper (A19) keeps the tag's ID and `op_id` and calls `find()` again after each wake; the IO thread's `poll()` (A16) and the callback call (A23) hold no tag at all. None of the three takes a `tag_t *` parameter. So a destroy can free a tag at once, and tags need no reference counts. The cost is one scan of the tag list per wake.
 
 A8. IDs: `lib.next_id` starts at a random positive value the first time the library starts in this load, and is never reset. A new ID is the next value, wrapping from `INT32_MAX` to 1, skipping any value `find()` returns (R13).
 
@@ -127,28 +124,23 @@ Every started operation therefore ends exactly once, with its completion event. 
 ```c
 typedef struct conn_t {
     struct conn_t *next;         /* lib.conns */
-    bytes_t *attrs;              /* copy of the attribute string of the create that made it (A28) */
     int64_t retry_at_ms;         /* no socket: when to connect again */
     int64_t deadline_ms;         /* 0: nothing outstanding */
     uint64_t out_op_id;          /* the operation whose request is out; 0: none */
     size_t step;                 /* setup steps done; CONN_STEP_COUNT: up (A12) */
-    size_t tx_len;
-    size_t tx_off;
-    size_t rx_len;
     sock_t sock;                 /* SOCK_INVALID: no connection */
-    int32_t refs;                /* tags using it */
     uint32_t session;
     uint32_t conn_id_ot;
     uint32_t conn_id_to;
     uint16_t seq;
-    uint8_t tx[MVP_FRAME_MAX];
-    uint8_t rx[MVP_FRAME_MAX];
+    frame_t tx;                  /* A29 */
+    frame_t rx;
 } conn_t;
 ```
 
-A10. Connection list: one singly linked list `lib.conns`. The key is the address and port from `gateway` plus the encoded `path`. `conn_matches(c, attrs)` derives both from `c->attrs` and from the new create's string into stack buffers and compares them, so `10.0.0.1` and `10.0.0.1:44818` match. Create finds or adds under the lock. The connection's own copy of the string outlives the tag that made it; the IO thread derives the address at each connect and the path at each Forward Open.
+A10. Connection list: one singly linked list `lib.conns`. A connection keeps no attribute string: its key, the address and port from `gateway` plus the encoded `path`, is the key of every tag on it. `conn_any_tag(c)` scans `lib.tags` for a tag whose `conn` is `c`. `conn_matches(c, attrs)` derives both keys, from that tag's `attrs` and from the new create's string, into stack buffers and compares them, so `10.0.0.1` and `10.0.0.1:44818` match. A connection with no tag matches nothing. Create finds or adds under the lock. The IO thread derives the address at each connect and the path at each Forward Open from `conn_any_tag(c)`.
 
-A11. Lifetime: `tag_attach_conn()` and `tag_detach_conn()` are the only code that sets `t->conn` and changes `c->refs`. Only the IO thread frees a connection: when `refs` is 0 it closes the socket (no Forward Close), unlinks and frees it. The IO thread keeps connection pointers across `poll()`; nothing else does.
+A11. Lifetime: a connection is in use while a tag on `lib.tags` points to it; nothing counts that. `t->conn` is set once, by create, and never changes. Only the IO thread frees a connection: at each pass, one with no tag is closed (no Forward Close), unlinked and freed. A connection is always linked in the same lock hold that links its first tag, so the IO thread never sees a new one before it has a tag. The IO thread keeps connection pointers across `poll()`; nothing else does.
 
 A12. Setup is a fixed sequence of steps, not a state enum:
 
@@ -166,14 +158,14 @@ static const conn_step_t conn_steps[] = {
 };
 ```
 
-`c->step` counts the steps done; the connection is up exactly when `c->step == CONN_STEP_COUNT`. A step's `finish()` returning OK adds 1 to `step` and clears `deadline_ms`; any error goes to `conn_fail()`. `conn_fail()` is the one failure path: close the socket, `step = 0`, `deadline_ms = 0`, `out_op_id = 0`, `retry_at_ms = now + MVP_RETRY_MS`. Its causes: a connect or socket error, a close, a deadline passed (`MVP_REQUEST_TIMEOUT_MS`), a Forward Open rejection, any frame that is malformed or not the one expected (M10). A tag whose request was out still has its operation in progress, so it is sent again after the reconnect with no special code.
+`c->step` counts the steps done; the connection is up exactly when `c->step == CONN_STEP_COUNT`. A step's `finish()` returning OK adds 1 to `step` and clears `deadline_ms`; any error goes to `conn_fail()`. `conn_fail()` is the one failure path: close the socket, clear `tx` and `rx` (zero their bytes, `len = 0`) so nothing from the old socket is sent or parsed on the next one, `step = 0`, `deadline_ms = 0`, `out_op_id = 0`, `retry_at_ms = now + MVP_RETRY_MS`. Its causes: a connect or socket error, a close, a deadline passed (`MVP_REQUEST_TIMEOUT_MS`), a Forward Open rejection, any frame that is malformed or not the one expected (M10). A tag whose request was out still has its operation in progress, so it is sent again after the reconnect with no special code.
 
 A13. One request in flight per connection. When the connection is up and nothing is outstanding, `send_next_op()` picks, among tags with this connection and an operation in progress, the one with the smallest `op_id`, so tags are sent in the order their operations started (M6). It calls `t->op->encode()` into `tx`, then sets `out_op_id = t->op_id`, the sequence number and `deadline_ms`. An encode error (a write too large, M4) ends that operation with `op_end(t, rc)` and nothing is sent.
 
 A14. Reply matching: `inflight` does not exist. The tag says what it wants (an operation in progress); the connection says what is on the wire (`out_op_id`). A reply must carry `conn_id_to` and the expected sequence number, or `conn_fail()`. Then `out_op_id` and `deadline_ms` are cleared, and the tag with an operation in progress and `op_id` equal to the old `out_op_id` is found by a scan. No match (the operation was aborted, timed out, or its tag destroyed) drops the reply: abort and destroy never touch the connection, and an ended operation's ID never returns. A match ends the operation:
 
 ```
-rc = the CIP status mapped to an error; partial transfer (0x06) ──► PLCTAG_ERR_TOO_LARGE
+rc = the CIP status mapped to an error by one table in cip.c, taken from backup/.../ab/error_codes.c; partial transfer (0x06) ──► PLCTAG_ERR_TOO_LARGE
 rc == OK ──► rc = t->op->complete(t, &reply)
 op_end(t, rc)
 ```
@@ -202,16 +194,16 @@ A16. Loop:
 
 ```
 critical_block(&lib.mu) {
-    while(!lib.stop) {
+    while(lib.state == RUNNING) {
         now = time_ms()
         for each connection (walk with conn_t **):
-            refs == 0                              ──► close, unlink, free; continue
+            conn_any_tag(c) == NULL                ──► close, unlink, free; continue
             deadline_ms and now > deadline_ms      ──► conn_fail()
             no socket and now < retry_at_ms        ──► continue
             deadline_ms                            ──► continue        /* something outstanding */
             step < CONN_STEP_COUNT                 ──► conn_steps[step].start(c)
             else                                   ──► send_next_op(c)
-        fill pollfd from the connections with a socket: POLLIN, plus POLLOUT while connecting or tx is pending
+        fill pollfd from the connections with a socket: POLLIN, plus POLLOUT while connecting or `tx.len > 0`
         cond-free unlock; sock_poll(fds, n, MVP_TICK_MS); relock      /* n == 0: sleep MVP_TICK_MS */
         for each fd with events: step 0 finishes on POLLOUT; send the rest of tx; recv into rx;
             for each whole frame in rx: step < CONN_STEP_COUNT ? conn_steps[step].finish(c, frame) : reply (A14)
@@ -226,19 +218,33 @@ There is no wake socket and no timer structure. A new operation waits at most `M
 
 A28. Attribute strings are kept as given and never parsed into storage.
 
-- A tag keeps its attribute string exactly as given, as a `bytes_t` (A29). A connection keeps a copy of the string of the create that made it.
-- Nothing derived from them is stored. The tag name, `elem_count`, gateway address and port, and route path are derived again each time they are needed (each request, connect, Forward Open, connection match, attribute get). Only what the PLC reports (`type_bytes`, the data size) is stored.
-- One fixed table, in `attr.c`, defines every attribute the MVP knows. Code names attributes by `attr_id_t`, so a misspelled attribute is a compile error, not a silent default.
+- A tag keeps its attribute string exactly as given, as a `bytes_t` (A29). A connection keeps none; it uses the string of any of its tags (A10).
+- Nothing derived from them is stored. The tag name, `elem_count`, gateway address and port, and route path are derived again each time they are needed (each request, connect, Forward Open, connection match, attribute get). Only what the PLC reports (`type`, the data size) is stored.
+- One list, `attr_list.h`, defines every attribute the MVP knows, one `ATTR()` row each. It is expanded twice: into the `attr_id_t` enum in `attr.h` and into the `attr_defs[]` table in `attr.c`, so the IDs and the table cannot drift apart. This X-macro is the one exception to the guidelines' "no metaprogramming": it is the smallest generator that keeps one source for the list. `attr_list.h` has no `#pragma once`, because it is included once per expansion.
+- Code names attributes by `attr_id_t`, so a misspelled attribute is a compile error, not a silent default.
+- Every attribute limit (range, length, accepted choices, default) is in its `attr_list.h` row, and nowhere else.
 
 ```c
+/* attr_list.h: the only list of attributes.  No #pragma once: included once per expansion. */
+/*   id           name         type    choices           min  max    def  flags */
+ATTR(PROTOCOL,    "protocol",  CHOICE, protocol_choices, 0,   0,     0,   ATTR_IN_STRING | ATTR_REQUIRED)
+ATTR(PLC,         "plc",       CHOICE, plc_choices,      0,   0,     0,   ATTR_IN_STRING | ATTR_REQUIRED)
+ATTR(GATEWAY,     "gateway",   STR,    NULL,             7,   21,    0,   ATTR_IN_STRING | ATTR_REQUIRED)
+ATTR(ELEM_COUNT,  "elemcount", INT,    NULL,             1,   65535, 1,   ATTR_IN_STRING | ATTR_READABLE)
+ATTR(ELEM_SIZE,   "elemsize",  INT,    NULL,             0,   0,     0,   ATTR_IN_STRING | ATTR_IGNORED | ATTR_READABLE)
+ATTR(DEBUG,       "debug",     INT,    NULL,             0,   5,     0,   ATTR_IN_STRING | ATTR_READABLE | ATTR_RUNTIME | ATTR_LIBRARY)
+/* ... one row per attribute in MVP_requirements.md */
+
+/* attr.h */
 typedef enum {
     ATTR_NONE = -1,
-    ATTR_PROTOCOL, ATTR_PLC, ATTR_GATEWAY, ATTR_PATH, ATTR_NAME,
-    ATTR_ELEM_COUNT, ATTR_ELEM_SIZE, ATTR_SIZE, ATTR_USE_CONNECTED_MSG, ATTR_DEBUG,
-    ATTR_VERSION_MAJOR, ATTR_VERSION_MINOR, ATTR_VERSION_PATCH,
+#define ATTR(id, name, type, choices, min, max, def, flags) ATTR_##id,
+#include "attr_list.h"
+#undef ATTR
     ATTR_COUNT
 } attr_id_t;
 
+/* attr.c */
 typedef enum { ATTR_TYPE_INT, ATTR_TYPE_STR, ATTR_TYPE_CHOICE } attr_type_t;
 
 #define ATTR_IN_STRING (1u << 0)     /* may appear in a tag string */
@@ -246,6 +252,7 @@ typedef enum { ATTR_TYPE_INT, ATTR_TYPE_STR, ATTR_TYPE_CHOICE } attr_type_t;
 #define ATTR_READABLE  (1u << 2)     /* plc_tag_get_int_attribute() */
 #define ATTR_RUNTIME   (1u << 3)     /* plc_tag_set_int_attribute() */
 #define ATTR_LIBRARY   (1u << 4)     /* ID 0, not a tag */
+#define ATTR_IGNORED   (1u << 5)     /* accepted in a tag string for compatibility; logged at WARN, value not used */
 
 typedef struct {
     const char *name;                /* canonical: ASCII lowercase, no '_' */
@@ -257,13 +264,12 @@ typedef struct {
 } attr_def_t;
 
 static const char *const protocol_choices[] = { "ab_eip", "ab-eip", NULL };
+static const char *const plc_choices[] = { "controllogix", "compactlogix", "clgx", "lgx", "contrologix", "logix", NULL };
 
 static const attr_def_t attr_defs[ATTR_COUNT] = {
-    [ATTR_PROTOCOL]   = { "protocol",  protocol_choices, 0, 0, 0, ATTR_TYPE_CHOICE, ATTR_IN_STRING | ATTR_REQUIRED },
-    [ATTR_GATEWAY]    = { "gateway",   NULL, 7, 21, 0, ATTR_TYPE_STR, ATTR_IN_STRING | ATTR_REQUIRED },
-    [ATTR_ELEM_COUNT] = { "elemcount", NULL, 1, 65535, 1, ATTR_TYPE_INT, ATTR_IN_STRING | ATTR_READABLE },
-    [ATTR_DEBUG]      = { "debug",     NULL, 0, 5, 0, ATTR_TYPE_INT, ATTR_IN_STRING | ATTR_READABLE | ATTR_RUNTIME | ATTR_LIBRARY },
-    /* ... one row per attribute in MVP_requirements.md */
+#define ATTR(id, name, type, choices, min, max, def, flags) [ATTR_##id] = { name, choices, min, max, def, ATTR_TYPE_##type, flags },
+#include "attr_list.h"
+#undef ATTR
 };
 ```
 
@@ -273,11 +279,12 @@ Functions, all in `attr.c`, pure: no lock, no allocation, no state.
 - `attr_parse(def, value, &int_out, &str_out)` is the one value parser:
   - INT: optional `-`, then decimal digits only, overflow checked before each multiply, then the range;
   - STR: the length range;
-  - CHOICE: one of `choices`, ignoring case; the result is its index.
+  - CHOICE: one of `choices`, ignoring case; the result is its index. Any other value is `PLCTAG_ERR_UNSUPPORTED`: the attribute is valid, the thing it names is not in the MVP (M1).
   - Anything else is `PLCTAG_ERR_BAD_PARAM` (M10).
 - `attr_check(attrs)` runs at the start of create and walks the string once:
   - every pair has a non-empty name, `=` and a non-empty value;
   - the name is known and `ATTR_IN_STRING` (else `PLCTAG_ERR_UNSUPPORTED`, M7);
+  - an `ATTR_IGNORED` name is logged at WARN and skipped; its value is never used, so it is not parsed;
   - `attr_parse()` accepts the value;
   - every `ATTR_REQUIRED` name is present.
   - Values with their own syntax are then checked by their parser into stack buffers: gateway (M2), path (M3), tag name.
@@ -309,7 +316,19 @@ typedef struct {
   - Views into a `bytes_t`, `rx`, `tx` or an attribute string, with bounds-checked readers and writers that carry their error to the end of a chain.
   - Used by `cip.c` for every encode and parse, and by `attr.c` for names and values.
   - Never stored in a struct (its contract): a slice lives in one function.
-- Fixed buffers whose size never changes stay fixed arrays (`rx`, `tx`, the ring, `type_bytes`) and are read and written through slices.
+- Frame buffers: `frame_t`, in `bytes.h`, for a connection's `tx` and `rx`. A counted array of fixed size:
+
+  ```c
+  typedef struct {
+      size_t len;                      /* bytes held, at most MVP_FRAME_MAX */
+      uint8_t data[MVP_FRAME_MAX];
+  } frame_t;
+  ```
+
+  - `frame_space(f)` is a slice over the free tail, for `recv()` and the encoders; `frame_add(f, n)` adds the `n` bytes just written there, and fails if they do not fit.
+  - `frame_consume(f, n)` drops `n` bytes from the front and moves the rest down: after `send()` took them, or after a whole frame was handled. No offset field is needed.
+  - A frame's length lives only in the `frame_t`.
+- The ring stays a fixed array with `head` and `count` (A15).
 
 ## Protocol code
 
@@ -320,19 +339,22 @@ A17. `cip.c` holds pure functions with no lock and no state: encode RegisterSess
 A18. Create:
 
 ```
-timeout < 0 ──► BAD_PARAM; timeout > 0 on a library thread ──► NOT_ALLOWED
+check_timeout(timeout) (A1)
 attr_check(attrs) (no lock, A28): M1 to M3, M7, M10
-prepare (no lock): t = mem_alloc, t->attrs = bytes_from_str(attrs); any failure ──► free what was made, NO_MEM
-critical_block:
-    STOPPED ──► start (A24); STARTING ──► cond_wait until it ends; SHUTTING_DOWN ──► NOT_ALLOWED
+prepare (no lock): t = mem_alloc; t->attrs = bytes_from_str(attrs); c_new = mem_alloc
+    any failure ──► free what was made; NO_MEM
+critical_block:                                   /* each ──► sets the result and breaks out */
+    STOPPED ──► start (A24); failure ──► its error
+    SHUTTING_DOWN ──► NOT_ALLOWED
     tag count (A9) == MVP_MAX_TAGS ──► NO_RESOURCES
-    c = find or add the connection (a new one was prepared before the lock)
-    publish: refs = 1; id (A8); tag_attach_conn(t, c); link; op_start(t, &create_op)
-    timeout 0 ──► t->fn = fn, t->userdata = userdata; return id      /* async: every event */
-    rc = wait_op_locked(t, timeout)                                  /* A19; sync: fn stays NULL, no events */
-    rc == OK ──► t->fn = fn, t->userdata = userdata; push CREATED(OK); return id
-    t->conn ──► destroy_locked(t)                                    /* failed or timed out: no callback ever runs */
-    return rc
+    c = the connection that conn_matches(); none ──► link c_new; c = c_new; c_new = NULL
+    publish: id (A8); t->conn = c; link t; op_start(t, &create_op); my_op_id = t->op_id; t = NULL
+    timeout 0 ──► find(id): fn, userdata set; id       /* async: every event */
+    rc = wait_op_locked(id, my_op_id, timeout)         /* A19; sync: fn stays NULL, no events */
+    tag = find(id); tag == NULL ──► ABORT              /* destroyed meanwhile */
+    rc != OK ──► destroy_locked(tag); rc               /* failed or timed out: no callback ever runs */
+    tag: fn, userdata set; push CREATED(OK); id
+after the block: free t and c_new if still set (not published)
 ```
 
 Steps that can fail (checks, allocations) run before anything is linked; linking cannot fail, so there is no rollback. A failed sync create never sets `fn`, so its callback is never called (create row).
@@ -340,46 +362,54 @@ Steps that can fail (checks, allocations) run before anything is linked; linking
 A19. Read and write:
 
 ```
-timeout < 0 ──► BAD_PARAM; timeout > 0 on a library thread ──► NOT_ALLOWED
+check_timeout(timeout) (A1)
 critical_block:
-    t = api_find_locked(id) ──► NOT_FOUND
+    t = find(id) ──► NOT_FOUND
     t->op ──► BUSY
     !t->data ──► t->last_rc                          /* the create failed; final */
     write: copy data ──► write_buf                   /* the commit, R14 */
     op_start(t, &read_op or &write_op)               /* pushes READ_STARTED or WRITE_STARTED after the commit */
     timeout 0 ──► PENDING
-    rc = wait_op_locked(t, timeout)
+    rc = wait_op_locked(id, t->op_id, timeout)
 
-wait_op_locked(t, timeout):
-    my = t->op_id; tag_hold(t)
-    while(t->op and t->op_id == my): cond_wait until the deadline ── deadline ──► op_end(t, TIMEOUT)
-    rc = t->conn ? t->last_rc : PLCTAG_ERR_ABORT     /* destroyed meanwhile */
-    tag_release(t); return rc
+wait_op_locked(id, my_op_id, timeout):               /* numbers only, no tag pointer (A6) */
+    deadline = now + timeout
+    loop:
+        t = find(id)
+        t == NULL ──► return PLCTAG_ERR_ABORT                          /* destroyed meanwhile */
+        t->op == NULL or t->op_id != my_op_id ──► return t->last_rc     /* my operation ended */
+        now >= deadline ──► op_end(t, PLCTAG_ERR_TIMEOUT); return PLCTAG_ERR_TIMEOUT
+        cond_wait_ms(lib.cv, deadline - now)                            /* t is found again after the wake */
 ```
 
 If another thread starts and finishes a second operation on the tag before the waiter wakes, the waiter returns that later result.
 
-A20. Abort: `abort_locked(id)` is `t = api_find_locked(id)`, then `if(t->op) op_end(t, PLCTAG_ERR_ABORT)`. The operation ends with its own completion event carrying `PLCTAG_ERR_ABORT`. It completes under the lock (R10); the connection is not touched (A14).
+A20. Abort: `abort_locked(id)` is `t = find(id)`, then `if(t->op) op_end(t, PLCTAG_ERR_ABORT)`. The operation ends with its own completion event carrying `PLCTAG_ERR_ABORT`. It completes under the lock (R10); the connection is not touched (A14).
 
 A21. Destroy:
 
 ```
 destroy_locked(t):
     t->op ──► op_end(t, PLCTAG_ERR_ABORT)
-    unlink; tag_detach_conn(t)
-    push_destroyed(t); t->fn = NULL                  /* nothing can follow DESTROYED (R6) */
-    tag_release(t)                                   /* the list's reference */
+    unlink
+    push_destroyed(t)                                /* copies fn and userdata (A15) */
+    free attrs, data, write_buf, type and t          /* nothing can follow DESTROYED (R6): the tag is gone */
 
 plc_tag_destroy(id):
     critical_block:
-        t = api_find_locked(id); t ──► destroy_locked(t)
+        t = find(id); t ──► destroy_locked(t)
         not on the callback thread ──► while(ring_has(id) or cb_running == id) cond_wait
     t ? OK : NOT_FOUND
 ```
 
 The wait also covers shutdown getting there first: its `DESTROYED` for the ID is still queued.
 
-A22. Data access. `tag_read_bytes(id, offset, buf, n)` and `tag_write_bytes(id, offset, buf, n)` are the only code that touches `t->data`: `critical_block`, `api_find_locked()`, `bytes_check()`, copy. The typed getters and setters are short wrappers that convert byte order with `byte_slice` readers and writers, so bounds checking and R14 live in one place. `plc_tag_status()`, `plc_tag_get_size()` (`t->data ? t->data->len : 0`) and the attribute calls run entirely under the lock and keep no reference.
+The wait is on `lib.cv`, not the mutex: `cond_wait` releases the mutex, and the callback runs with it released. `cb_running` is how destroy knows a callback for the ID is in progress. Two consequences for the app (destroy row):
+
+- `userdata` may be freed in the `DESTROYED` callback, on any thread's destroy, or after destroy returns on a thread other than the callback thread. Destroy called from a callback returns before `DESTROYED` is delivered, so freeing `userdata` after that call would free it before its last use.
+- Destroy must not be called while holding an app lock that the callback takes. The callback would block on that lock, never return, and `cb_running` would never clear.
+
+A22. Data access. `tag_read_bytes(id, offset, buf, n)` and `tag_write_bytes(id, offset, buf, n)` are the only code that touches `t->data`: `critical_block`, `find()`, `bytes_check()`, copy. The typed getters and setters are short wrappers that convert byte order with `byte_slice` readers and writers, so bounds checking and R14 live in one place. `plc_tag_status()`, `plc_tag_get_size()` (`t->data ? t->data->len : 0`) and the attribute calls run entirely under the lock and keep no tag pointer.
 
 ## Callback thread
 
@@ -389,7 +419,7 @@ A23. Loop:
 thread name = "cb"
 critical_block(&lib.mu) {
     for(;;) {
-        while(count == 0 and !lib.stop) cond_wait
+        while(count == 0 and lib.state == RUNNING) cond_wait
         count == 0 ──► break
         e = pop
         cb_running = e.id; unlock; e.fn(e.id, e.event, e.status, e.userdata); relock; cb_running = 0
@@ -402,23 +432,24 @@ It exits only when the ring is empty, so every `DESTROYED` pushed by shutdown is
 
 ## Start and shutdown
 
-A24. Start, inside a create, under the lock: on the first start, initialize `lib.mu` (A27) and `lib.cv` (Linux and BSD need `CLOCK_MONOTONIC` set through a condattr) and the random `next_id`; neither is ever reset. `STARTING`; start the IO and callback threads (they block on the lock until it is released); then `RUNNING`, broadcast. If the second thread fails to start: `lib.stop = true`, broadcast, unlock, join the first, lock, `lib.stop = false`, `STOPPED`, broadcast, return `PLCTAG_ERR_THREAD_CREATE`. Only this failure path makes `STARTING` visible; creates that see it wait (A18), shutdown returns `PLCTAG_ERR_BUSY`.
+A24. Start, inside a create, under the lock, when the state is `STOPPED`: on the first start, initialize `lib.cv` (Linux and BSD need `CLOCK_MONOTONIC` set through a condattr) and the random `next_id`; neither is ever reset. Start the IO thread, then the callback thread; they block on the lock until the create releases it, and loop while the state is `RUNNING`. Both started: `RUNNING`, broadcast. The IO thread failed: the state stays `STOPPED`; return `PLCTAG_ERR_THREAD_CREATE`. The callback thread failed: stop the IO thread the way shutdown does (A25), with no tags to destroy: `SHUTTING_DOWN`, broadcast, unlock, join it, lock, `STOPPED`, broadcast; return `PLCTAG_ERR_THREAD_CREATE`. There is no `STARTING` state and no stop flag: the state is what the threads check, and a create or shutdown that arrives while a failed start is being undone sees `SHUTTING_DOWN` (LS5).
 
 A25. Shutdown:
 
 ```
 on a library thread ──► NOT_ALLOWED
 critical_block:
-    STOPPED ──► OK; STARTING or SHUTTING_DOWN ──► BUSY
+    STOPPED ──► OK; SHUTTING_DOWN ──► BUSY
     SHUTTING_DOWN
-    while(lib.tags) destroy_locked(lib.tags)       /* operations end with ABORT; waiters return ABORT */
-    lib.stop = true; broadcast
+    while(lib.tags) destroy_locked(lib.tags)       /* operations end with ABORT; waiters find nothing, return ABORT */
+    broadcast
 join the IO thread (closes and frees every connection)
 join the callback thread (drains the ring)
 critical_block:
-    while(tag_allocs > 0) cond_wait                /* waiters release their references */
-    lib.stop = false; STOPPED; broadcast
+    STOPPED; broadcast
 ```
+
+Tags are freed as they are destroyed and no thread keeps a tag pointer (A6), so shutdown has nothing to wait for besides the two joins.
 
 ## Logging
 
@@ -453,7 +484,7 @@ A26. No platform layer: the old `platform.h` is not used. The code calls the OS 
 
 | Need | Wrapper or name | POSIX (Linux, BSD, macOS) | Windows |
 |---|---|---|---|
-| Mutex, error-checking (A27) | `mutex_t`, `mutex_init()`, `mutex_lock()`, `mutex_unlock()` | `pthread_mutex_t` of type `PTHREAD_MUTEX_ERRORCHECK`, from `mutex_init()` at the first start; a second lock by the owner returns `EDEADLK` | `SRWLOCK` plus an owner thread ID: `mutex_lock()` returns an error when the caller is the owner, then acquires and records itself; `mutex_unlock()` clears the owner |
+| Mutex (A27) | `mutex_t`, `MUTEX_INIT`, `mutex_lock()`, `mutex_unlock()` | `pthread_mutex_t`, `PTHREAD_MUTEX_INITIALIZER` | `SRWLOCK`, `SRWLOCK_INIT` |
 | Condition variable | `cond_t`, `cond_init()`, `cond_wait_ms()`, `cond_broadcast()` | `pthread_cond_t`. Linux and BSD: `CLOCK_MONOTONIC` through a condattr, `pthread_cond_timedwait()`. macOS: `pthread_cond_timedwait_relative_np()` | `CONDITION_VARIABLE`, `SleepConditionVariableSRW()` |
 | Thread | `thread_t`, `thread_start()`, `thread_join()` | `pthread_create()`, `pthread_join()` | `CreateThread()`, `WaitForSingleObject()`, `CloseHandle()` |
 | Thread-local name (A1) | `#define THREAD_LOCAL` | `_Thread_local` | `__declspec(thread)` |
@@ -471,9 +502,11 @@ The memory and thread wrappers are also where tests hook in: debug builds count 
 | `lib.c` | API functions, library state, tags, IDs, operations (A32), ring, callback thread, start, shutdown |
 | `io.c` | IO thread, connections, setup steps, reply matching |
 | `cip.c` | Encode and parse (A17) |
-| `attr.c` | The attribute table and functions (A28) |
+| `attr_list.h` | The attribute list, with every attribute limit (A28) |
+| `mvp_limits.h` | Every `MVP_*` limit (Limits) |
+| `attr.h`, `attr.c` | `attr_id_t`; the attribute table and functions (A28) |
 | `debug.c`, `debug.h` | Logging (A30) |
-| `bytes.h` | `bytes_t` (A29) |
+| `bytes.h` | `bytes_t`, `frame_t` (A29) |
 | `src/utils/byte_slice.h` | Existing: `byte_slice_t` (A29) |
 | `native.h` | A26: the wrappers and `#define`s; `critical_block()` (A31) |
 
@@ -481,13 +514,36 @@ The memory and thread wrappers are also where tests hook in: debug builds count 
 
 ## Checks
 
-A27. The lock is error-checking in every build (A26). `mutex_lock()` by the thread that already holds it returns `PLCTAG_ERR_MUTEX_LOCK` instead of deadlocking, so `critical_block()`'s `else` runs and logs it. Debug builds also assert that this thread does not hold the lock in `sock_poll()`, the callback call, thread join and sleep. The stress tests run debug builds, so an A3 break fails a test instead of hiding until it deadlocks.
+A27. `lib.mu` is initialized at compile time (`MUTEX_INIT`, A26), so it is valid before any code runs and nothing races to create it; the old code needed a spinlock only because its mutexes were created at run time. Taking it twice on one thread is caught by a thread-local flag in the wrapper, the same on every platform and in every build:
+
+```c
+static THREAD_LOCAL bool lib_lock_held;    /* the library has one mutex (A2), so one flag */
+
+mutex_lock(m):   lib_lock_held ──► PLCTAG_ERR_MUTEX_LOCK; lock; lib_lock_held = true
+mutex_unlock(m): lib_lock_held = false; unlock
+```
+
+Each thread reads only its own flag, so there is no data race and nothing to initialize. `cond_wait` leaves the flag set: the thread holds the lock again when it returns. A second take returns `PLCTAG_ERR_MUTEX_LOCK` instead of deadlocking, so `critical_block()`'s `else` runs and logs it. `sock_poll()`, the callback call, thread join and sleep assert `!lib_lock_held`. The stress tests run debug builds, so an A3 break fails a test instead of hiding until it deadlocks. `lib.cv` needs runtime setup on Linux and BSD (`CLOCK_MONOTONIC` through a condattr); A24 does it under the already valid lock.
 
 A34. Every `if`, `else`, `for`, `while` and `do` body has braces. The `lint` target runs clang-tidy's `readability-braces-around-statements` with `.clang-tidy` at the repository root, warnings as errors, over the library sources. Statements from a macro expansion are not checked, so the `for` loops inside `critical_block()` pass; its own body and `else` are written with braces at the call site. `-Wall` turns on GCC's `-Wparentheses` and clang's `-Wdangling-else`, which catch an outer `else` binding to the macro's `if`.
 
+## Limits
+
+All in `mvp_limits.h`. Attribute limits are in `attr_list.h` (A28).
+
+| Name | Value | Why |
+|---|---|---|
+| `MVP_MAX_TAGS` | 1024 | M5 |
+| `MVP_RING_SIZE` | `2 * MVP_MAX_TAGS + 1024` | A15: 2 reserved per tag for `EVENTS_LOST` and `DESTROYED` |
+| `MVP_BYTES_MAX` | 65536 | A29: caps `bytes_alloc()` so its size arithmetic cannot overflow |
+| `MVP_FRAME_MAX` | 4002 | The Large Forward Open connection size |
+| `MVP_REQUEST_TIMEOUT_MS` | 5000 | A12: a request or setup step with no reply by then fails the connection |
+| `MVP_RETRY_MS` | 5000 | A12: delay before reconnecting |
+| `MVP_TICK_MS` | 10 | A16: `poll()` timeout |
+
 ## Ceilings
 
-Each is a deliberate simplification; the upgrade is the matching piece of [simplified_libplctag_architecture.md](simplified_libplctag_architecture.md).
+Each is a deliberate simplification; the upgrade is the matching piece of [simplified_libplctag_architecture.md](backup/simplified_libplctag_architecture.md).
 
 | Simplification | Ceiling | Upgrade |
 |---|---|---|
@@ -495,5 +551,6 @@ Each is a deliberate simplification; the upgrade is the matching piece of [simpl
 | Scans of tags and connections | O(tags) per API call, per IO pass and per reply | Lookup table, due-time queue |
 | One request in flight per connection, no packing | Throughput per connection is one round trip per tag | Packing, several requests in flight |
 | 10 ms tick, no wake socket | Up to 10 ms added to an operation on an idle connection | Wake socket |
-| Broadcast to all waiters | Every waiter wakes on every change | Per-tag wait buckets |
+| Broadcast to all waiters | Every waiter wakes on every change and scans the tag list again (A6) | Per-tag wait buckets |
+| Log lines written under the lock | A stderr reader that stops reading stops every library thread | Log queue written after the unlock |
 | No Forward Close | The PLC holds a closed connection until its own timeout | Forward Close at connection close |

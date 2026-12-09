@@ -24,33 +24,34 @@ S, W and X tests run on Linux, macOS and Windows.
 | ID | Checks | Steps | Pass when |
 |---|---|---|---|
 | U1 | IDs | Set `next_id`, allocate several; set it to `INT32_MAX`, allocate; link a tag with the next value, allocate; restart the library state machine. | IDs are positive and in sequence; `INT32_MAX` is followed by 1; the live value is skipped; the first start sets a non-zero value; a restart does not reset it. |
-| U2 | Tag state and `op_start()`, `op_end()` | For each of create, read and write: `op_start()`, then `op_end()` with OK and with an error. Create that fails; destroy a tag. | `op_start()` sets `op`, a new larger `op_id`, pushes the started event (none for create); `op_end()` sets `last_rc`, pushes exactly one completion event with the status, clears `op`. Derived state (A7): in progress, create failed (`data` NULL), ready, destroyed (`conn` NULL) as each step expects; status is PENDING only while `op` is set. |
-| U3 | References | Create a tag with `refs` 1, add 2, release 3 times; count `tag_allocs`. | Freed only on the third release (ASan sees no use before); `tag_allocs` back to 0. |
+| U2 | Tag state and `op_start()`, `op_end()` | For each of create, read and write: `op_start()`, then `op_end()` with OK and with an error. A create that fails. | `op_start()` sets `op`, a new larger `op_id`, pushes the started event (none for create); `op_end()` sets `last_rc`, pushes exactly one completion event with the status, clears `op`. Derived state (A7): in progress, create failed (`data` NULL), ready, as each step expects; status is PENDING only while `op` is set. |
+| U3 | `wait_op_locked()` by ID | Start a read; run the wait with a test hook in place of `cond_wait` that does one thing per wake: end the op OK; destroy the tag; end the op and start a new one; nothing, until the deadline. Under ASan. | Returns OK; `PLCTAG_ERR_ABORT` with the tag already freed and no ASan report; the first op's result while the new op stays in progress; `PLCTAG_ERR_TIMEOUT` with `READ_COMPLETED(PLCTAG_ERR_TIMEOUT)` pushed and `op` NULL. |
 | U4 | Tag list | Link 3 tags; unlink head, middle, tail in turn; `find()` each. | `find()` returns each linked tag and NULL for each unlinked one. |
 | U5 | Ring basics | Push events for 2 tags, pop all. Push for a tag with `fn` NULL. | Popped in push order; nothing stored for the `fn` NULL tag; no entry has `fn` NULL. |
 | U6 | Ring full | Fill the normal space; push one more; pop one; push again. | The extra push is dropped and sets `events_lost`; the next stores `EVENTS_LOST` then the event; with 1 free normal slot and `events_lost` set, the push is dropped. |
 | U7 | Ring reserve | Fill the normal space; for `MVP_MAX_TAGS` tags with `events_lost` set, `push_destroyed()`. | Every push succeeds; `count <= MVP_RING_SIZE`; all earlier entries intact. |
 | U8 | `ring_has()` | Push entries for IDs 5 and 6; pop one at a time. | `ring_has(5)` true until 5's last entry is popped, then false; 6 unaffected. |
-| U9 | Attribute parse | Table of strings: each M1 to M3 case, missing `plc`, other `plc`, missing `path`, `gateway` as a hostname or bad port, `path=1,256`, `use_connected_msg=0`, `allow_packing=1`, a name given twice, `Elem_Count`, `ELEMCOUNT`, `elem_size=4`; bad values (M10): `elem_count=abc`, `elem_count=0`, `elem_count=-1`, `elem_count=99999999999`, `elem_count=` (empty), `elem_count` (no `=`), `=5` (no name), `&&`, a name of 1000 bytes. | Each returns the code in M1 to M3, M7 and M10; the last duplicate wins; the name variants parse as `elem_count`; `elem_size` is ignored; no bad value is replaced by a default. |
-| U10 | Connection key | `conn_matches()` on strings with `gateway` `10.0.0.1`, `10.0.0.1:44818`, `10.0.0.1:44819`, paths `1,0` and `1,1`, and the attributes in different orders and spellings (`Gateway`, `GATE_WAY`). | The first two gateways match whatever the order and spelling; the other port and path do not. |
+| U9 | Attribute parse | Table of strings: each M1 to M3 case, missing `plc`, other `plc`, missing `path`, `gateway` as a hostname or bad port, `path=1,256`, `use_connected_msg=0`, `use_connected_msg=1`, `protocol=modbus_tcp`, `plc=plc5`, `allow_packing=1`, a name given twice, `Elem_Count`, `ELEMCOUNT`, `elem_size=4`; bad values (M10): `elem_count=abc`, `elem_count=0`, `elem_count=-1`, `elem_count=99999999999`, `elem_count=` (empty), `elem_count` (no `=`), `=5` (no name), `&&`, a name of 1000 bytes. | Each returns the code in M1 to M3, M7 and M10; the last duplicate wins; the name variants parse as `elem_count`; both `use_connected_msg` values, `modbus_tcp`, `plc5` and `allow_packing` give `PLCTAG_ERR_UNSUPPORTED`; `elem_size` is accepted, logs one WARN line, and is ignored; no bad value is replaced by a default. |
+| U10 | Connection key | `conn_matches()` between a connection whose one tag has `gateway` `10.0.0.1` and path `1,0`, and strings with `10.0.0.1:44818`, `10.0.0.1:44819`, path `1,1`, and the attributes in different orders and spellings (`Gateway`, `GATE_WAY`); then the same connection with no tag. | `10.0.0.1:44818` matches whatever the order and spelling; the other port and path do not; the connection with no tag matches nothing. |
 | U11 | Name encoding | `Tag`, `Odd`, `a.b.c`, `arr[1]`, `arr[1,2,3]`, `arr[300]`, `arr[70000]`, `Program:Main.Tag`. | Bytes equal the expected symbolic segments, padding, and 8, 16 and 32-bit element segments. |
-| U12 | Frames | Encode RegisterSession, Large Forward Open, Read and Write; parse captured replies; split `rx` holding half a header, half a body, and two frames. | Encoded bytes equal golden vectors captured from today's library; parsed fields are right; the splitter returns 0, 0 and 2 frames. |
-| U13 | `complete()` functions | `create_op`, `read_op`, `write_op` `complete()` with OK, partial (0x06) and a CIP error; read with the right and a wrong length. | Create OK sets `type_bytes`, `data`, `write_buf`; partial gives `PLCTAG_ERR_TOO_LARGE`; the error maps; wrong length gives `PLCTAG_ERR_BAD_REPLY` with `data` unchanged. |
+| U12 | Frames | Encode RegisterSession, Large Forward Open, Read and Write; parse captured replies; split `rx` holding half a header, half a body, and two frames. | Encoded bytes equal golden vectors captured from the `release` branch library, built in a separate directory under `~/tmp`; parsed fields are right; the splitter returns 0, 0 and 2 frames. |
+| U13 | `complete()` functions | `create_op`, `read_op`, `write_op` `complete()` with OK, partial (0x06) and a CIP error; read with the right and a wrong length. | Create OK sets `type`, `data`, `write_buf`; partial gives `PLCTAG_ERR_TOO_LARGE`; the error maps; wrong length gives `PLCTAG_ERR_BAD_REPLY` with `data` unchanged. Every status in the CIP status table maps to its error; a status not in it gives a generic error. |
 | U14 | Reply matching | Connection with `out_op_id` set: a reply with the right connection ID and `seq` and a tag whose `op_id` matches; the same after the tag's op was aborted; after abort and a new read on the same tag; a wrong `seq`. | The first ends the tag's op; the second and third change no tag and clear `out_op_id`; the new read stays in progress; the last calls `conn_fail()`. |
 | U15 | Send order | Tags on a connection with operations whose `op_id` are 7, 3, 9; one on another connection with 1; one with no operation; then an encode error on the picked tag. | The tag with 3 is picked; the encode error ends its op with that error and nothing is sent. |
-| U16 | `conn_fail()` and setup steps | Run `conn_steps` with good replies; fail at each step; fail with `out_op_id` set. | Up exactly when `step == CONN_STEP_COUNT`; each failure closes the socket, `step` 0, `deadline_ms` 0, `out_op_id` 0, `retry_at_ms = now + MVP_RETRY_MS`; the tag's op stays in progress and is sent again after the reconnect. |
+| U16 | `conn_fail()` and setup steps | Run `conn_steps` with good replies; fail at each step; fail with `out_op_id` set. | Up exactly when `step == CONN_STEP_COUNT`; each failure closes the socket, leaves `tx` and `rx` with `len` 0 and every byte zero, `step` 0, `deadline_ms` 0, `out_op_id` 0, `retry_at_ms = now + MVP_RETRY_MS`; the tag's op stays in progress and is sent again after the reconnect. |
 | U17 | `abort_locked()` | Abort an idle tag and a tag in each op. | Idle: nothing. In progress: the op's own completion event with `PLCTAG_ERR_ABORT`, never `ABORTED`; `op` NULL; connection untouched. An aborted create is final. |
-| U18 | `destroy_locked()` | Destroy: idle with `fn`, without `fn`, with an op in progress. | Unlinked; `conn` NULL and `conn->refs` - 1; an op in progress ends first with its completion event and `PLCTAG_ERR_ABORT`; then `DESTROYED` (only with `fn`); `fn` NULL after; a later push stores nothing. |
+| U18 | `destroy_locked()` | Destroy: idle with `fn`, without `fn`, with an op in progress; the only tag on a connection. | Unlinked and freed at once (`tag_allocs` - 1); an op in progress ends first with its completion event and `PLCTAG_ERR_ABORT`; then `DESTROYED` (only with `fn`) carrying the tag's `fn` and `userdata`; the connection is untouched, and `conn_any_tag()` returns NULL for it. |
 | U19 | Getters, setters, raw bytes | On a 16-byte tag, every width at offsets 0 and `16 - width`, and one past; raw bytes past the end and with NULL. | Values round-trip little-endian; out of bounds gives the error value or `PLCTAG_ERR_OUT_OF_BOUNDS`; NULL gives `PLCTAG_ERR_NULL_PTR`. |
 | U20 | `plc_tag_decode_error()`, `plc_tag_check_lib_version()` | Every defined code, `INT32_MIN`, `INT32_MAX`, 12345; a table of version triples. | Never NULL; version results follow the rule in the function row. |
 | U21 | Write too large | A WRITE whose request exceeds `tx`. | Completes with `PLCTAG_ERR_TOO_LARGE`; nothing sent. |
 | U22 | `attr_get_int()`, `attr_get_str()` and derivation | Strings with a name in several spellings (`elem_count`, `ElemCount`, `ELEM_COUNT`), a name given twice, a missing name, a value longer than the buffer; then encode a Read request from a tag string, twice, and from a copy of it. | Every spelling finds the value; the last of two wins; missing and too long return their errors; the three encodings are byte for byte equal; the tag's `attrs` still equals the string given to create. |
 | U23 | Malformed network input | Feed the frame splitter and every reply parser: each golden reply truncated at every byte; each length, count and item length field set to 0, 1 less, 1 more and 0xFFFF; a wrong connection ID and sequence number; 100000 random frames (fixed seed). Run under ASan and UBSan. | Every malformed input is rejected with an error; no sanitizer report; no read outside the buffer. |
 | U24 | `bytes_t` | `bytes_alloc()` of 0, 1, `MVP_BYTES_MAX` and one more; `bytes_from_str()`; `bytes_check()` with offset -1, n -1, offset `len` and n 0, offset 0 and n `len + 1`, offset and n near `INT32_MAX`, and a NULL `bytes_t`. | Sizes as asked and NULL past the maximum; a NUL after the data; `bytes_check()` true only for in-range accesses, with no overflow (UBSan). |
-| U25 | Attribute table | Walk `attr_defs`; `attr_find()` every name in its canonical, uppercase and `_` forms; `attr_parse()` each INT at `min - 1`, `min`, `max`, `max + 1`; then 1000 random tag strings (fixed seed) built from the table's names and good and bad values. | Every name canonical and unique; flags consistent (`ATTR_REQUIRED` and `ATTR_RUNTIME` imply `ATTR_IN_STRING` and `ATTR_READABLE`); INT `min <= def <= max`; CHOICE has choices; each form finds its ID; ranges hold at the edges; for every random string `attr_check()` passes, every `attr_get_*()` succeeds. |
+| U25 | Attribute table | Walk `attr_defs`; `attr_find()` every name in its canonical, uppercase and `_` forms; `attr_parse()` each INT at `min - 1`, `min`, `max`, `max + 1`; then 1000 random tag strings (fixed seed) built from the table's names and good and bad values. | `attr_defs` has `ATTR_COUNT` rows, each with a name; every name canonical and unique; flags consistent (`ATTR_REQUIRED` and `ATTR_RUNTIME` imply `ATTR_IN_STRING` and `ATTR_READABLE`); INT `min <= def <= max`; CHOICE has choices; an `ATTR_IGNORED` row is `ATTR_IN_STRING` and not `ATTR_REQUIRED`; each form finds its ID; ranges hold at the edges; for every random string `attr_check()` passes, every `attr_get_*()` succeeds. |
 | U26 | Logging | Log at each level with the level set to each of 0 to 5, from the app thread and the IO thread; a message of 10000 bytes; a message containing `%s%n`; `debug_set_level(6)` and `(-1)`. | Only levels at or below the setting print; each line has time, thread name, tag ID, level, file basename, function and line; the long line is cut and ends with `...`; `%s%n` prints literally; bad levels give `PLCTAG_ERR_OUT_OF_BOUNDS`. |
 | U27 | `critical_block()` and the lock | Release and debug builds: a block that runs `break`, one that runs `continue` inside a loop; take the lock inside a block on the same thread; nest under an `if` with braces and an `else`; a `cond_wait` inside a block. | The lock is free after each block; the nested take returns `PLCTAG_ERR_MUTEX_LOCK`, runs the `else`, and leaves the outer lock held; the outer `else` binds to the outer `if`; the wait releases and retakes the lock. |
 | U28 | Brace lint | Run the `lint` target on the library, and on a fixture with an unbraced `if`, `else`, `for`, `while` and `do`, and a braced `critical_block() {} else {}`. | The library passes; each unbraced statement in the fixture is an error; `critical_block()` is not flagged. |
+| U29 | `frame_t` | `frame_add()` of 0, of the free space, and of one more byte; `frame_consume()` of 0, part and all; a frame and a half added, the first frame consumed. | Adds that fit succeed and one past fails with `len` unchanged; after a consume the rest starts at `data[0]` with the right `len`; the half frame is intact. |
 
 ## System tests
 
@@ -93,10 +94,10 @@ S, W and X tests run on Linux, macOS and Windows.
 
 | ID | Checks | Steps | Pass when |
 |---|---|---|---|
-| W1 | Sharing, close | Server on port 44818. Tags with `gateway=127.0.0.1` and `gateway=127.0.0.1:44818` on path `1,0`; one on path `1,1`. Destroy all; wait 100 ms. | 2 connections, the first two tags share one; after the destroys the list is empty. |
+| W1 | Sharing, close | Server on port 44818. Tags with `gateway=127.0.0.1` and `gateway=127.0.0.1:44818` on path `1,0`; one on path `1,1`. Destroy all; wait 100 ms. Create one tag, destroy it, and create a matching one before the next IO pass. | 2 connections, the first two tags share one; after the destroys the list is empty; the last create gets a working connection, and within 100 ms only one connection is left. |
 | W2 | Reclaim | Run S12 to S18 in one process, destroy everything, wait for `DESTROYED`s; then shutdown. | `tag_allocs` 0 and the derived tag count 0 before shutdown; ASan reports no leak after it. |
 | W3 | Start, stop | Create; read `lib.state`; shutdown; read it; create again. | `RUNNING`, then `STOPPED`, then `RUNNING`; `next_id` not reset. |
-| W4 | Start failure | Debug hook makes the second thread start fail once; create; create again. | First `PLCTAG_ERR_THREAD_CREATE` and state `STOPPED`; second OK. |
+| W4 | Start failure | Debug hook makes the IO thread's start fail once; create; create again. Then the hook makes the callback thread's start fail once, and holds the join for 200 ms while thread B creates and calls shutdown; create again. | First `PLCTAG_ERR_THREAD_CREATE`, state `STOPPED`, second create OK. Then `PLCTAG_ERR_THREAD_CREATE`; during the join B's create returns `PLCTAG_ERR_NOT_ALLOWED` and its shutdown `PLCTAG_ERR_BUSY`; state `STOPPED` after; the last create OK. |
 
 ## Stress tests
 
@@ -106,6 +107,7 @@ S, W and X tests run on Linux, macOS and Windows.
 | X2 | Storm with callbacks | X1 with callbacks that call status, getters, read timeout 0, abort, and destroy their own tag. | As X1. |
 | X3 | Shutdown storm | X1 plus a thread calling shutdown every 2 s while others keep creating; at one point two threads call shutdown together. | As X1; each shutdown returns OK or `PLCTAG_ERR_BUSY`; never both started a shutdown (W counter). |
 | X4 | Capacity | 10 servers, 100 tags each, each tag in an async read loop, 10 minutes. | No read error; resident memory at the end within 5% of the value at 1 minute. |
+| X5 | `userdata` lifetime | ASan build. Tag A's callback, on `READ_COMPLETED`, reads its `userdata` in a loop for 500 ms; thread B destroys A 100 ms into that callback and frees the `userdata` as soon as destroy returns. Tag C's callback destroys tag D; D's `DESTROYED` callback frees D's `userdata`. | B's destroy returns after A's callback has returned (more than 400 ms); no ASan report. |
 
 ## Coverage
 
@@ -142,7 +144,7 @@ S, W and X tests run on Linux, macOS and Windows.
 | `plc_tag_decode_error()`, `plc_tag_check_lib_version()` | U20, S21 |
 | Debug level functions | S21, S23 |
 | Create | S1, S3, S4, S5, S6, S8, S20, S25 |
-| Destroy | U18, S16, S17 |
+| Destroy | U18, S16, S17, X5 |
 | Shutdown | S19, S20, X3 |
 | Abort | U17, S11 |
 | Read | S1, S9, S10, U13 |
@@ -153,17 +155,17 @@ S, W and X tests run on Linux, macOS and Windows.
 | Raw bytes | U19, S14 |
 | Attribute get and set | S23 |
 | Events | S11, S12, S18 |
-| A1 | S15 |
+| A1 | S4, S15 |
 | A2 | X1 (TSan) |
 | A3 | X1, X2, X3 (A27 checks) |
 | A4 | S16, X1 |
 | A5 | U4 |
-| A6 | U3, W2 |
+| A6 | U3, U18, X1, X2 |
 | A7 | U2, S16 |
 | A8 | U1 |
 | A9 | U7, S7 |
 | A10 | U10, W1 |
-| A11 | U18, W1 |
+| A11 | U10, U18, W1 |
 | A12 | U16, S25, S26, S27, S28, S30 |
 | A13 | U15, S29 |
 | A14 | U14, S11 |
@@ -173,7 +175,7 @@ S, W and X tests run on Linux, macOS and Windows.
 | A18 | S1, S3, S8, S20 |
 | A19 | S9, S10 |
 | A20 | U17, S11 |
-| A21 | U18, S16 |
+| A21 | U18, S16, X5 |
 | A22 | S14 |
 | A23 | S12, S15 |
 | A24 | W3, W4 |
@@ -181,7 +183,7 @@ S, W and X tests run on Linux, macOS and Windows.
 | A26 | All S, W and X tests on Linux, macOS and Windows |
 | A27 | U27, X1, X2, X3 |
 | A28 | U9, U10, U22, U25, W1, S23 |
-| A29 | U19, U23, U24 |
+| A29 | U19, U23, U24, U29 |
 | A30 | U26 |
 | A31 | U27, X1 |
 | A32 | U2, U13, U17, S11 |
