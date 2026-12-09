@@ -2,6 +2,14 @@
 
 Fixes applied to the `simplified_implementation` codebase and its MVP documents, with the date each was completed. Open work is in [MVP_TODO.md](MVP_TODO.md).
 
+## `frame_t` too small for a full reply
+
+**Completed:** 2026-12-09
+
+**Where:** `MVP_architecture.md` Limits; `src/libplctag/protocols/cip/cip_limits.h`; test U12.
+
+`MVP_FRAME_MAX` (4002) was both the Forward Open connection size and the size of `tx` and `rx`. A frame carries 46 bytes of EtherNet/IP header, CPF items and sequence number around the connected data, so a full-size reply would not have fit in `rx`. The connection size is now `CIP_CONN_SIZE` (4000, as the release library asks), and `MVP_FRAME_MAX` is `CIP_FRAME_OVERHEAD + CIP_CONN_SIZE` (4046).
+
 ## The lock held across a thread start
 
 **Completed:** 2026-12-09

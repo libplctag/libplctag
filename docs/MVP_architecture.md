@@ -333,7 +333,7 @@ typedef struct {
 
 ## Protocol code
 
-A17. `cip.c` holds pure functions with no lock and no state: encode RegisterSession, Large Forward Open, Read Tag (0x4C) and Write Tag (0x4D) inside SendUnitData; parse the gateway; encode a tag name into a symbolic path, straight into the request; encode a numeric route path; `cip_attr_check()` (A28); split a frame from `rx`. `cip_parse_reply()` returns a `cip_reply_t` holding only checked values (status, extended status, and a slice of the data already bounds-checked), so nothing after it touches raw bytes or checks them again. Every read and write of wire data goes through `byte_slice_t` (A29). Formats as today's code in `backup/src/libplctag/protocols/ab/`.
+A17. `cip.c` holds pure functions with no lock and no state: encode RegisterSession, Large Forward Open, Read Tag (0x4C) and Write Tag (0x4D) inside SendUnitData; parse the gateway; encode a tag name into a symbolic path, straight into the request; encode a numeric route path; `cip_attr_check()` (A28); split a frame from `rx`. `cip_parse_reply()` returns a `cip_reply_t` holding only checked values (reply service, status, extended status, and for a successful read the type and data slices, already bounds-checked), so nothing after it touches raw bytes or checks them again. It checks every field of the frame against the request: command, length, session, status, item count, item types and lengths, `conn_id_to`, sequence number, reply service. Any mismatch is `PLCTAG_ERR_BAD_REPLY`, which fails the connection. The status table has the read and write statuses of `error_codes.c`; its Forward Open codes are left out, because a Forward Open rejection fails the connection whatever its code (A12), and the parser logs the code. Every read and write of wire data goes through `byte_slice_t` (A29). Formats as today's code in `backup/src/libplctag/protocols/ab/`.
 
 ## API calls
 
@@ -538,7 +538,8 @@ A34. Every `if`, `else`, `for`, `while` and `do` body has braces. The `lint` tar
 |---|---|---|---|
 | `MVP_MAX_TAGS` | 1024 | `src/libplctag/lib/mvp_limits.h` | M5 |
 | `MVP_RING_SIZE` | `2 * MVP_MAX_TAGS + 1024` | `src/libplctag/lib/mvp_limits.h` | A15: 2 reserved per tag for `EVENTS_LOST` and `DESTROYED` |
-| `MVP_FRAME_MAX` | 4002 | `src/libplctag/protocols/cip/cip_limits.h` | The Large Forward Open connection size. Tag data must fit in one reply (M4), so this also bounds every tag's data; it needs no limit of its own |
+| `CIP_CONN_SIZE` | 4000 | `src/libplctag/protocols/cip/cip_limits.h` | The connection size asked for in the Large Forward Open, as the release library asks. Tag data must fit in one reply (M4), so this also bounds every tag's data; it needs no limit of its own |
+| `MVP_FRAME_MAX` | `CIP_FRAME_OVERHEAD + CIP_CONN_SIZE` = 4046 | `src/libplctag/protocols/cip/cip_limits.h` | The size of `tx` and `rx`: the connected data plus the 46 bytes of EtherNet/IP header, CPF items and sequence number around it |
 | `MVP_REQUEST_TIMEOUT_MS` | 5000 | `src/libplctag/protocols/cip/cip_limits.h` | A12: a request or setup step with no reply by then fails the connection |
 | `MVP_RETRY_MS` | 5000 | `src/libplctag/protocols/cip/cip_limits.h` | A12: delay before reconnecting |
 | `MVP_TICK_MS` | 10 | `src/libplctag/protocols/cip/cip_limits.h` | A16: `poll()` timeout of the IO thread |

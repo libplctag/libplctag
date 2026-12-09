@@ -74,6 +74,9 @@
 
 static void test_u9_attr_check(void);
 static void test_u11_name_encoding(void);
+static void test_u12_frames(void);
+static void test_u22_encoding(void);
+static void test_u23_malformed(void);
 static void test_u22_attr_get(void);
 static void test_u24_bytes(void);
 static void test_u25_attr_table(void);
@@ -84,6 +87,9 @@ static void test_u29_frame(void);
 static plctag_error_code_t u9_check(const char *attrs);
 static uint32_t u25_rand(void);
 static size_t u25_spell(char *out, size_t out_size, attr_id_t id, uint32_t form);
+static size_t golden_load(const char *name, uint8_t *buf, size_t max);
+static bool same_bytes(byte_slice_t used, const uint8_t *expected, size_t n);
+static plctag_error_code_t u23_parse(size_t i, uint8_t *data, size_t len);
 static FILE *log_capture_start(void);
 static size_t log_capture_lines(FILE *f, char lines[][TEST_LINE_MAX], size_t max_lines);
 THREAD_FUNC(log_from_io_thread);
@@ -94,7 +100,10 @@ extern int main(void)
 {
     test_u9_attr_check();
     test_u11_name_encoding();
+    test_u12_frames();
     test_u22_attr_get();
+    test_u22_encoding();
+    test_u23_malformed();
     test_u24_bytes();
     test_u25_attr_table();
     test_u26_logging();
@@ -686,6 +695,283 @@ static void test_u25_attr_table(void)
 
     /* both outcomes were exercised */
     CHECK(passed > 100 && passed < 1000);
+}
+
+/* the golden vectors (src/tests/unit/golden/README.md): one packet per file, as hex bytes */
+static size_t golden_load(const char *name, uint8_t *buf, size_t max)
+{
+    char path[1024];
+    FILE *f = NULL;
+    unsigned int byte = 0;
+    size_t n = 0;
+
+    snprintf(path, sizeof(path), "%s/%s.hex", MVP_GOLDEN_DIR, name);
+    f = fopen(path, "r");
+    CHECK(f);
+    while(n < max && fscanf(f, "%2x", &byte) == 1) { buf[n++] = (uint8_t)byte; }
+    fclose(f);
+
+    CHECK(n > 0);
+
+    return n;
+}
+
+
+static bool same_bytes(byte_slice_t used, const uint8_t *expected, size_t n)
+{
+    return !byte_slice_has_error(used) && (size_t)byte_slice_len(used) == n && memcmp(byte_slice_get_data(used), expected, n) == 0;
+}
+
+
+/* the values in the captured packets */
+#define G_SESSION (0x2fc5ea66u)
+#define G_CONTEXT (0xe186d29cull)
+#define G_CONN_ID_TO (0xe3e3b020u)
+#define G_CONN_ID_OT (0xb0a336f1u)
+#define G_SERIAL (0xb73b)
+#define G_READ_SESSION (0xe351e5ddu)
+#define G_READ_CONN_ID_OT (0xddb1c0ceu)
+#define G_READ_CONN_ID_TO (0x9af62465u)
+#define G_TAG "protocol=ab_eip&gateway=127.0.0.1:45125&path=1,0&plc=controllogix&name=TestDINT"
+
+
+/* U12: frames */
+static void test_u12_frames(void)
+{
+    static uint8_t golden[MVP_FRAME_MAX];
+    static uint8_t buf[MVP_FRAME_MAX];
+    static uint8_t big[CIP_CONN_SIZE];
+    static const uint8_t dint_type[] = {0xc4, 0x00};
+    static const uint8_t dint_1234[] = {0xd2, 0x04, 0x00, 0x00};
+    static const uint8_t odd_route_tail[] = {0xa3, 0x04, 0x01, 0x00, 0x02, 0x00, 0x20, 0x02, 0x24, 0x01};
+    byte_slice_t space = byte_slice_make(buf, (int32_t)sizeof(buf));
+    byte_slice_t used;
+    byte_slice_t frame;
+    cip_reply_t reply;
+    uint32_t session = 0;
+    uint32_t conn_id_ot = 0;
+    size_t n = 0;
+    size_t n2 = 0;
+    size_t frames = 0;
+
+    /* RegisterSession */
+    n = golden_load("01_register_session_request", golden, sizeof(golden));
+    CHECK(same_bytes(byte_slice_used(space, cip_encode_register(space)), golden, n));
+    n = golden_load("01_register_session_reply", golden, sizeof(golden));
+    CHECK(cip_parse_register_reply(byte_slice_make(golden, (int32_t)n), &session) == PLCTAG_STATUS_OK);
+    CHECK(session == G_SESSION);
+
+    /* Large Forward Open */
+    n = golden_load("02_forward_open_request", golden, sizeof(golden));
+    used = byte_slice_used(space, cip_encode_forward_open(space, G_SESSION, G_CONTEXT, G_CONN_ID_TO, G_SERIAL, G_TAG));
+    CHECK(same_bytes(used, golden, n));
+    n = golden_load("02_forward_open_reply", golden, sizeof(golden));
+    CHECK(cip_parse_forward_open_reply(byte_slice_make(golden, (int32_t)n), G_SESSION, G_CONN_ID_TO, &conn_id_ot)
+          == PLCTAG_STATUS_OK);
+    CHECK(conn_id_ot == G_CONN_ID_OT);
+    CHECK(cip_parse_forward_open_reply(byte_slice_make(golden, (int32_t)n), G_SESSION + 1, G_CONN_ID_TO, &conn_id_ot)
+          == PLCTAG_ERR_BAD_REPLY);
+    CHECK(cip_parse_forward_open_reply(byte_slice_make(golden, (int32_t)n), G_SESSION, G_CONN_ID_TO + 1, &conn_id_ot)
+          == PLCTAG_ERR_BAD_REPLY);
+    CHECK(conn_id_ot == 0);
+
+    /* a rejection: general status 0x01, extended 0x0100 */
+    memcpy(buf, golden, 40);
+    buf[2] = 22;
+    buf[3] = 0;
+    buf[38] = 6;
+    buf[39] = 0;
+    memcpy(buf + 40, (const uint8_t[]){0xdb, 0x00, 0x01, 0x01, 0x00, 0x01}, 6);
+    CHECK(cip_parse_forward_open_reply(byte_slice_make(buf, 46), G_SESSION, G_CONN_ID_TO, &conn_id_ot) == PLCTAG_ERR_REMOTE_ERR);
+
+    /* an odd route path gets a pad byte before the Message Router path */
+    used = byte_slice_used(space, cip_encode_forward_open(space, 1, 0, 2, 3, "path=1,0,2"));
+    CHECK(!byte_slice_has_error(used));
+    CHECK(memcmp(byte_slice_get_data(used) + byte_slice_len(used) - sizeof(odd_route_tail), odd_route_tail,
+                 sizeof(odd_route_tail)) == 0);
+
+    /* Write Tag */
+    n = golden_load("05_write_tag_request", golden, sizeof(golden));
+    used = byte_slice_used(space, cip_encode_write(space, G_SESSION, G_CONN_ID_OT, 3, G_TAG, byte_slice_make((uint8_t *)dint_type, 2),
+                                                   byte_slice_make((uint8_t *)dint_1234, 4)));
+    CHECK(same_bytes(used, golden, n));
+    n = golden_load("05_write_tag_reply", golden, sizeof(golden));
+    CHECK(cip_parse_reply(byte_slice_make(golden, (int32_t)n), G_SESSION, G_CONN_ID_TO, 3, &reply) == PLCTAG_STATUS_OK);
+    CHECK(reply.service == (CIP_SERVICE_WRITE | CIP_SERVICE_REPLY) && reply.status == 0 && cip_status_to_error(&reply) == PLCTAG_STATUS_OK);
+
+    /* a write that does not fit in the connection (M4) */
+    used = cip_encode_write(space, 1, 2, 3, G_TAG, byte_slice_make((uint8_t *)dint_type, 2), byte_slice_make(big, (int32_t)sizeof(big)));
+    CHECK(byte_slice_get_error(used) == PLCTAG_ERR_TOO_LARGE);
+
+    /* Read Tag */
+    n = golden_load("07_read_tag_request", golden, sizeof(golden));
+    used = byte_slice_used(space, cip_encode_read(space, G_READ_SESSION, G_READ_CONN_ID_OT, 1, G_TAG));
+    CHECK(same_bytes(used, golden, n));
+    n = golden_load("07_read_tag_reply", golden, sizeof(golden));
+    CHECK(cip_parse_reply(byte_slice_make(golden, (int32_t)n), G_READ_SESSION, G_READ_CONN_ID_TO, 1, &reply) == PLCTAG_STATUS_OK);
+    CHECK(reply.service == (CIP_SERVICE_READ | CIP_SERVICE_REPLY) && reply.status == 0);
+    CHECK(same_bytes(reply.type, dint_type, 2));
+    CHECK(same_bytes(reply.data, (const uint8_t[]){0, 0, 0, 0}, 4));
+
+    /* the splitter: half a header, half a body, then two frames */
+    n2 = golden_load("05_write_tag_reply", golden + n, sizeof(golden) - n);
+    CHECK(cip_frame_split(byte_slice_make(golden, 12), &frame) == PLCTAG_STATUS_PENDING);
+    CHECK(cip_frame_split(byte_slice_make(golden, 30), &frame) == PLCTAG_STATUS_PENDING);
+    used = byte_slice_make(golden, (int32_t)(n + n2));
+    while(cip_frame_split(used, &frame) == PLCTAG_STATUS_OK) {
+        frames++;
+        used = byte_slice_skip(used, byte_slice_len(frame));
+    }
+    CHECK(frames == 2 && byte_slice_len(used) == 0);
+    memcpy(buf, golden, 24);
+    buf[2] = 0xff;
+    buf[3] = 0xff;
+    CHECK(cip_frame_split(byte_slice_make(buf, 24), &frame) == PLCTAG_ERR_TOO_LARGE);
+
+    /* the status table */
+    reply.ext_status = 0;
+    reply.status = 0x04;
+    CHECK(cip_status_to_error(&reply) == PLCTAG_ERR_NOT_FOUND);
+    reply.status = CIP_STATUS_PARTIAL;
+    CHECK(cip_status_to_error(&reply) == PLCTAG_ERR_TOO_LARGE);
+    reply.status = 0xff;
+    reply.ext_status = 0x2105;
+    CHECK(cip_status_to_error(&reply) == PLCTAG_ERR_OUT_OF_BOUNDS);
+    reply.ext_status = 0x1234;
+    CHECK(cip_status_to_error(&reply) == PLCTAG_ERR_REMOTE_ERR);
+    reply.status = 0x01;
+    CHECK(cip_status_to_error(&reply) == PLCTAG_ERR_REMOTE_ERR);
+}
+
+
+/* U22, encoding: derived again from the string each time, and the string is not changed */
+static void test_u22_encoding(void)
+{
+    static uint8_t a[MVP_FRAME_MAX];
+    static uint8_t b[MVP_FRAME_MAX];
+    static uint8_t c[MVP_FRAME_MAX];
+    bytes_t *copy = bytes_from_str(G_TAG);
+    byte_slice_t sa = byte_slice_make(a, (int32_t)sizeof(a));
+    byte_slice_t sb = byte_slice_make(b, (int32_t)sizeof(b));
+    byte_slice_t sc = byte_slice_make(c, (int32_t)sizeof(c));
+
+    CHECK(copy);
+    sa = byte_slice_used(sa, cip_encode_read(sa, 1, 2, 3, G_TAG));
+    sb = byte_slice_used(sb, cip_encode_read(sb, 1, 2, 3, G_TAG));
+    sc = byte_slice_used(sc, cip_encode_read(sc, 1, 2, 3, (const char *)copy->data));
+    CHECK(!byte_slice_has_error(sa) && byte_slice_len(sa) > 0);
+    CHECK(same_bytes(sb, a, (size_t)byte_slice_len(sa)));
+    CHECK(same_bytes(sc, a, (size_t)byte_slice_len(sa)));
+    CHECK(copy->len == strlen(G_TAG) && memcmp(copy->data, G_TAG, copy->len) == 0);
+    bytes_free(copy);
+}
+
+
+/* U23: malformed network input */
+typedef struct {
+    const char *file;
+    size_t u16_fields[6]; /* offsets of length, count and sequence fields; 0 ends the list */
+    size_t u8_fields[2];  /* offsets of size bytes; 0 ends the list */
+} u23_reply_t;
+
+static const u23_reply_t u23_replies[] = {
+    {"01_register_session_reply", {2}, {0}},
+    {"02_forward_open_reply", {2, 30, 34, 38}, {43, 68}},
+    {"05_write_tag_reply", {2, 30, 34, 42, 44}, {49}},
+    {"07_read_tag_reply", {2, 30, 34, 42, 44}, {49}},
+};
+
+
+/* the parser for golden reply i, with the values of its capture */
+static plctag_error_code_t u23_parse(size_t i, uint8_t *data, size_t len)
+{
+    byte_slice_t frame = byte_slice_make(data, (int32_t)len);
+    uint32_t out = 0;
+    cip_reply_t reply;
+
+    if(i == 0) { return cip_parse_register_reply(frame, &out); }
+
+    if(i == 1) { return cip_parse_forward_open_reply(frame, G_SESSION, G_CONN_ID_TO, &out); }
+
+    if(i == 2) { return cip_parse_reply(frame, G_SESSION, G_CONN_ID_TO, 3, &reply); }
+
+    return cip_parse_reply(frame, G_READ_SESSION, G_READ_CONN_ID_TO, 1, &reply);
+}
+
+
+static void test_u23_malformed(void)
+{
+    static uint8_t golden[MVP_FRAME_MAX];
+    static uint8_t buf[MVP_FRAME_MAX];
+    byte_slice_t frame;
+    size_t n = 0;
+    size_t len = 0;
+
+    for(size_t i = 0; i < sizeof(u23_replies) / sizeof(u23_replies[0]); i++) {
+        n = golden_load(u23_replies[i].file, golden, sizeof(golden));
+        memcpy(buf, golden, n);
+        CHECK(u23_parse(i, buf, n) == PLCTAG_STATUS_OK);
+
+        /* truncated at every byte */
+        for(size_t cut = 0; cut < n; cut++) {
+            CHECK(u23_parse(i, buf, cut) != PLCTAG_STATUS_OK);
+            CHECK(cip_frame_split(byte_slice_make(buf, (int32_t)cut), &frame) == PLCTAG_STATUS_PENDING);
+        }
+
+        /* each length, count and sequence field at 0, one less, one more and all ones */
+        for(size_t f = 0; f < 6 && u23_replies[i].u16_fields[f]; f++) {
+            size_t at = u23_replies[i].u16_fields[f];
+            uint16_t v = (uint16_t)(golden[at] | (golden[at + 1] << 8));
+            uint16_t tries[4] = {0, (uint16_t)(v - 1), (uint16_t)(v + 1), 0xffff};
+
+            for(size_t t = 0; t < 4; t++) {
+                if(tries[t] == v) { continue; }
+                memcpy(buf, golden, n);
+                buf[at] = (uint8_t)(tries[t] & 0xff);
+                buf[at + 1] = (uint8_t)(tries[t] >> 8);
+                CHECK(u23_parse(i, buf, n) != PLCTAG_STATUS_OK);
+            }
+        }
+
+        for(size_t f = 0; f < 2 && u23_replies[i].u8_fields[f]; f++) {
+            size_t at = u23_replies[i].u8_fields[f];
+            uint8_t v = golden[at];
+            uint8_t tries[4] = {0, (uint8_t)(v - 1), (uint8_t)(v + 1), 0xff};
+
+            for(size_t t = 0; t < 4; t++) {
+                if(tries[t] == v) { continue; }
+                memcpy(buf, golden, n);
+                buf[at] = tries[t];
+                CHECK(u23_parse(i, buf, n) != PLCTAG_STATUS_OK);
+            }
+        }
+    }
+
+    /* a wrong connection ID or sequence number */
+    n = golden_load("07_read_tag_reply", golden, sizeof(golden));
+    CHECK(cip_parse_reply(byte_slice_make(golden, (int32_t)n), G_READ_SESSION, G_READ_CONN_ID_TO + 1, 1, &(cip_reply_t){0})
+          == PLCTAG_ERR_BAD_REPLY);
+    CHECK(cip_parse_reply(byte_slice_make(golden, (int32_t)n), G_READ_SESSION, G_READ_CONN_ID_TO, 2, &(cip_reply_t){0})
+          == PLCTAG_ERR_BAD_REPLY);
+
+    /* 100000 random frames, half with a real command and a consistent length so they reach the parsers' bodies */
+    for(size_t r = 0; r < 100000; r++) {
+        static const uint8_t commands[] = {0x65, 0x6f, 0x70};
+
+        len = u25_rand() % 128;
+        for(size_t k = 0; k < len; k++) { buf[k] = (uint8_t)u25_rand(); }
+
+        if(len >= 24 && (u25_rand() & 1)) {
+            buf[0] = commands[u25_rand() % 3];
+            buf[1] = 0;
+            buf[2] = (uint8_t)(len - 24);
+            buf[3] = 0;
+            memset(buf + 8, 0, 4);
+        }
+
+        (void)cip_frame_split(byte_slice_make(buf, (int32_t)len), &frame);
+        for(size_t i = 0; i < sizeof(u23_replies) / sizeof(u23_replies[0]); i++) { CHECK(u23_parse(i, buf, len) != PLCTAG_STATUS_OK); }
+    }
 }
 
 static FILE *log_capture_start(void)

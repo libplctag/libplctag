@@ -48,6 +48,28 @@
 /* EtherNet/IP's TCP port, used when the gateway gives none (M2) */
 #define CIP_DEFAULT_PORT (44818)
 
+#define CIP_SERVICE_READ (0x4C)
+#define CIP_SERVICE_WRITE (0x4D)
+
+/* a reply's service is the request's with this bit set */
+#define CIP_SERVICE_REPLY (0x80)
+
+/* general status 0x06: the data did not fit in the reply (M4) */
+#define CIP_STATUS_PARTIAL (0x06)
+
+
+/*
+ * A reply to a Read or Write Tag with every field checked against the frame and the request.  type and data
+ * are set only for a read reply with status 0; they are slices into the frame and live no longer than it.
+ */
+typedef struct {
+    byte_slice_t type;   /* the CIP type: 2 bytes, or 4 for a structure (0xA0, 0xA1) */
+    byte_slice_t data;   /* the values after the type */
+    uint16_t ext_status; /* the first extended status word, or 0 */
+    uint8_t service;     /* CIP_SERVICE_READ or CIP_SERVICE_WRITE, with CIP_SERVICE_REPLY */
+    uint8_t status;      /* the general status */
+} cip_reply_t;
+
 
 /* "a.b.c.d" or "a.b.c.d:port", port 1 to 65535; anything else is PLCTAG_ERR_BAD_GATEWAY (M2) */
 extern plctag_error_code_t cip_gateway_parse(byte_slice_t gateway, uint32_t *ipv4, uint16_t *port);
@@ -60,3 +82,28 @@ extern byte_slice_t cip_encode_tag_name(byte_slice_t out, byte_slice_t name);
 
 /* the gateway, path and name of a string that passed attr_check(), each run through its parser */
 extern plctag_error_code_t cip_attr_check(const char *attrs);
+
+/* RegisterSession */
+extern byte_slice_t cip_encode_register(byte_slice_t out);
+extern plctag_error_code_t cip_parse_register_reply(byte_slice_t frame, uint32_t *session);
+
+/* Large Forward Open in SendRRData, to the route path in attrs; conn_id_to is ours, the one replies carry */
+extern byte_slice_t cip_encode_forward_open(byte_slice_t out, uint32_t session, uint64_t context, uint32_t conn_id_to,
+                                            uint16_t conn_serial, const char *attrs);
+extern plctag_error_code_t cip_parse_forward_open_reply(byte_slice_t frame, uint32_t session, uint32_t conn_id_to,
+                                                        uint32_t *conn_id_ot);
+
+/* Read Tag and Write Tag in SendUnitData, for the name and elem_count in attrs; conn_id_ot is the PLC's */
+extern byte_slice_t cip_encode_read(byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq, const char *attrs);
+extern byte_slice_t cip_encode_write(byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq, const char *attrs,
+                                     byte_slice_t type, byte_slice_t data);
+
+/* the first whole frame in rx; PLCTAG_STATUS_PENDING until it has arrived, PLCTAG_ERR_TOO_LARGE if it cannot fit */
+extern plctag_error_code_t cip_frame_split(byte_slice_t rx, byte_slice_t *frame);
+
+/* a SendUnitData reply that must carry this session, our connection ID and the request's sequence number */
+extern plctag_error_code_t cip_parse_reply(byte_slice_t frame, uint32_t session, uint32_t conn_id_to, uint16_t seq,
+                                           cip_reply_t *reply);
+
+/* the reply's status as a library error: PLCTAG_STATUS_OK for 0, PLCTAG_ERR_TOO_LARGE for a partial reply */
+extern plctag_error_code_t cip_status_to_error(const cip_reply_t *reply);

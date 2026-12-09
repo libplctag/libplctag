@@ -36,11 +36,17 @@
 /*
  * Limits of the generic CIP code (docs/MVP_architecture.md, Limits).  The library-wide limits are in
  * libplctag/lib/mvp_limits.h.  Tag data needs no limit of its own: it must fit in one
- * reply (M4), so MVP_FRAME_MAX bounds it.
+ * reply (M4), so CIP_CONN_SIZE bounds it.
  */
 
-/* the Large Forward Open connection size: the largest request or reply on a connection */
-#define MVP_FRAME_MAX (4002)
+/* the connection size asked for in the Large Forward Open: the largest CIP request or reply on a connection */
+#define CIP_CONN_SIZE (4000)
+
+/* SendUnitData around the CIP data: EIP header 24, CPF interface, timeout and count 8, address item 8, data item 4, sequence 2 */
+#define CIP_FRAME_OVERHEAD (46)
+
+/* the largest EtherNet/IP frame sent or received; the size of a connection's tx and rx */
+#define MVP_FRAME_MAX (CIP_FRAME_OVERHEAD + CIP_CONN_SIZE)
 
 /* a request or setup step with no reply by then fails the connection (A12) */
 #define MVP_REQUEST_TIMEOUT_MS (5000)

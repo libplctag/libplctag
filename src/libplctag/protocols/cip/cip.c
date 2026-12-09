@@ -33,8 +33,13 @@
  ***************************************************************************/
 
 /*
- * CIP encoding (docs/MVP_architecture.md A17): the gateway, route path and tag name parsers.  Each reads its
- * input through a byte_slice_t cursor and writes through another.
+ * CIP encoding (docs/MVP_architecture.md A17): the gateway, route path and tag name parsers; RegisterSession,
+ * Large Forward Open, Read Tag and Write Tag requests; the frame splitter and the reply parsers; the status table.
+ * Each reads its input through a byte_slice_t cursor and writes through another.  Formats as the release library
+ * sends them (src/tests/unit/golden/).
+ *
+ * The parsers check every field against the frame and the request.  Any malformed frame is PLCTAG_ERR_BAD_REPLY,
+ * which fails the connection (A12); only a well-formed reply's CIP status is passed on (A14).
  *
  * Tag name grammar (MVP_requirements.md, name):
  *     name   ::= symbol ( '.' symbol | '[' index ( ',' index ){0,2} ']' )*
@@ -43,6 +48,7 @@
  */
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -65,6 +71,95 @@
 /* a symbolic segment's length is one byte */
 #define CIP_SYMBOL_MAX (255)
 
+/* a request path's size is one byte, counted in 16-bit words */
+#define CIP_PATH_MAX_BYTES (255 * 2)
+
+#define EIP_HEADER_SIZE (24)
+#define EIP_REGISTER_SESSION (0x65)
+#define EIP_SEND_RR_DATA (0x6F)
+#define EIP_SEND_UNIT_DATA (0x70)
+#define EIP_PROTOCOL_VERSION (1)
+
+/* the CPF timeout field, as the release library sends it in both SendRRData and SendUnitData */
+#define CPF_TIMEOUT (1)
+#define CPF_ITEM_COUNT (2)
+#define CPF_ITEM_NULL (0x00)
+#define CPF_ITEM_CONNECTED_ADDRESS (0xA1)
+#define CPF_ITEM_CONNECTED_DATA (0xB1)
+#define CPF_ITEM_UNCONNECTED_DATA (0xB2)
+
+/* the connected data item holds the sequence number and the CIP request, at most the connection size */
+#define CIP_REQUEST_MAX (CIP_CONN_SIZE - 2)
+
+#define CIP_SERVICE_FORWARD_OPEN_LARGE (0x5B)
+
+/* Forward Open values, as the release library sends them (golden vector 02) */
+#define FO_PRIORITY_TICK (0x0A)
+#define FO_TIMEOUT_TICKS (0x0E)
+#define FO_VENDOR_ID (0xF33D)
+#define FO_ORIGINATOR_SERIAL (0x21504345)
+#define FO_TIMEOUT_MULTIPLIER (3)
+#define FO_RPI_US (1000000)
+#define FO_CONN_PARAMS (0x42000000u | CIP_CONN_SIZE) /* point to point, low priority, variable, large size */
+#define FO_TRANSPORT_CLASS_3 (0xA3)
+
+
+typedef struct {
+    int32_t status;     /* general status */
+    int32_t ext_status; /* first extended status word; -1 matches any */
+    plctag_error_code_t rc;
+    const char *desc;
+} cip_status_t;
+
+
+/* the Connection Manager, class 6 instance 1, and the Message Router, class 2 instance 1 */
+static const uint8_t cm_path[] = {0x20, 0x06, 0x24, 0x01};
+static const uint8_t mr_path[] = {0x20, 0x02, 0x24, 0x01};
+
+/* from backup/src/libplctag/protocols/ab/error_codes.c, without the Forward Open codes: a rejection fails the connection */
+static const cip_status_t cip_statuses[] = {
+    {0x02, -1, PLCTAG_ERR_NO_RESOURCES, "Resource unavailable"},
+    {0x03, -1, PLCTAG_ERR_BAD_PARAM, "Parameter value invalid"},
+    {0x04, -1, PLCTAG_ERR_NOT_FOUND, "Path could not be deciphered or tag does not exist"},
+    {0x05, -1, PLCTAG_ERR_BAD_PARAM, "Path destination error"},
+    {0x06, -1, PLCTAG_ERR_TOO_LARGE, "Data requested would not fit in the reply"},
+    {0x07, -1, PLCTAG_ERR_BAD_CONNECTION, "Connection lost"},
+    {0x08, -1, PLCTAG_ERR_UNSUPPORTED, "Unsupported service"},
+    {0x09, -1, PLCTAG_ERR_BAD_DATA, "Error in data segment"},
+    {0x0A, -1, PLCTAG_ERR_BAD_STATUS, "Attribute list error"},
+    {0x0B, -1, PLCTAG_ERR_DUPLICATE, "Already in requested mode or state"},
+    {0x0C, -1, PLCTAG_ERR_BAD_STATUS, "Object state error"},
+    {0x0D, -1, PLCTAG_ERR_DUPLICATE, "Object already exists"},
+    {0x0E, -1, PLCTAG_ERR_NOT_ALLOWED, "Attribute not settable"},
+    {0x0F, -1, PLCTAG_ERR_NOT_ALLOWED, "Permission denied"},
+    {0x10, -1, PLCTAG_ERR_BAD_STATUS, "Device state error"},
+    {0x11, -1, PLCTAG_ERR_TOO_LARGE, "Reply data too large"},
+    {0x12, -1, PLCTAG_ERR_NOT_ALLOWED, "Fragmentation of a primitive value"},
+    {0x13, -1, PLCTAG_ERR_TOO_SMALL, "Not enough data"},
+    {0x14, -1, PLCTAG_ERR_UNSUPPORTED, "Attribute not supported"},
+    {0x15, -1, PLCTAG_ERR_TOO_LARGE, "Too much data"},
+    {0x16, -1, PLCTAG_ERR_NOT_FOUND, "Object does not exist"},
+    {0x17, -1, PLCTAG_ERR_NOT_ALLOWED, "Service fragmentation sequence not in progress"},
+    {0x18, -1, PLCTAG_ERR_NO_DATA, "No stored attribute data"},
+    {0x19, -1, PLCTAG_ERR_REMOTE_ERR, "Store operation failure"},
+    {0x1A, -1, PLCTAG_ERR_TOO_LARGE, "Routing failure, request too large"},
+    {0x1B, -1, PLCTAG_ERR_TOO_LARGE, "Routing failure, reply too large"},
+    {0x1C, -1, PLCTAG_ERR_NO_DATA, "Missing attribute list entry data"},
+    {0x1D, -1, PLCTAG_ERR_BAD_DATA, "Invalid attribute value list"},
+    {0x1E, -1, PLCTAG_ERR_PARTIAL, "One or more bundled requests failed"},
+    {0x20, -1, PLCTAG_ERR_BAD_PARAM, "Invalid parameter"},
+    {0x21, -1, PLCTAG_ERR_DUPLICATE, "Write-once value already written"},
+    {0x22, -1, PLCTAG_ERR_BAD_REPLY, "Invalid reply received"},
+    {0x25, -1, PLCTAG_ERR_BAD_PARAM, "Key failure in path"},
+    {0x26, -1, PLCTAG_ERR_BAD_PARAM, "Path size does not match the path"},
+    {0x27, -1, PLCTAG_ERR_BAD_PARAM, "Unexpected attribute in list"},
+    {0x28, -1, PLCTAG_ERR_BAD_PARAM, "Invalid member ID"},
+    {0x29, -1, PLCTAG_ERR_NOT_ALLOWED, "Member not writable"},
+    {0xFF, 0x2104, PLCTAG_ERR_OUT_OF_BOUNDS, "Address is out of range"},
+    {0xFF, 0x2105, PLCTAG_ERR_OUT_OF_BOUNDS, "Access beyond the end of the data object"},
+    {0xFF, 0x2107, PLCTAG_ERR_BAD_PARAM, "Data type invalid or not supported"},
+};
+
 
 static byte_slice_t encode_symbol(byte_slice_t out, byte_slice_t *name);
 static byte_slice_t encode_indices(byte_slice_t out, byte_slice_t *name);
@@ -75,6 +170,14 @@ static bool starts_with(byte_slice_t in, uint8_t c);
 static int32_t symbol_length(byte_slice_t in);
 static bool is_alpha(uint8_t c);
 static bool is_digit(uint8_t c);
+static byte_slice_t encode_eip_header(byte_slice_t out, uint16_t command, uint16_t len, uint32_t session, uint64_t context);
+static byte_slice_t encode_unit_data(byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq, byte_slice_t cip);
+static byte_slice_t encode_name_path(byte_slice_t out, byte_slice_t name);
+static byte_slice_t parse_eip_header(byte_slice_t in, uint16_t command, uint32_t *session);
+static byte_slice_t parse_cip_status(byte_slice_t in, uint8_t *service, uint8_t *status, uint16_t *ext_status);
+static byte_slice_t expect_u16(byte_slice_t in, uint16_t expected);
+static byte_slice_t expect_u32(byte_slice_t in, uint32_t expected);
+static int32_t type_size(uint8_t first);
 
 
 extern plctag_error_code_t cip_gateway_parse(byte_slice_t gateway, uint32_t *ipv4, uint16_t *port)
@@ -130,6 +233,8 @@ extern byte_slice_t cip_encode_route_path(byte_slice_t out, byte_slice_t path)
 
 extern byte_slice_t cip_encode_tag_name(byte_slice_t out, byte_slice_t name)
 {
+    byte_slice_t start = out;
+
     out = encode_symbol(out, &name);
 
     while(!byte_slice_has_error(out) && byte_slice_len(name) > 0) {
@@ -142,6 +247,8 @@ extern byte_slice_t cip_encode_tag_name(byte_slice_t out, byte_slice_t name)
             out = byte_slice_fail(out, PLCTAG_ERR_BAD_PARAM);
         }
     }
+
+    if(byte_slice_len(byte_slice_used(start, out)) > CIP_PATH_MAX_BYTES) { return byte_slice_fail(out, PLCTAG_ERR_BAD_PARAM); }
 
     return out;
 }
@@ -186,6 +293,288 @@ extern plctag_error_code_t cip_attr_check(const char *attrs)
     return PLCTAG_STATUS_OK;
 }
 
+
+extern byte_slice_t cip_encode_register(byte_slice_t out)
+{
+    out = encode_eip_header(out, EIP_REGISTER_SESSION, 4, 0, 0);
+    out = byte_slice_write_u16_le(out, EIP_PROTOCOL_VERSION);
+    return byte_slice_write_u16_le(out, 0); /* options */
+}
+
+
+extern plctag_error_code_t cip_parse_register_reply(byte_slice_t frame, uint32_t *session)
+{
+    uint32_t got_session = 0;
+
+    *session = 0;
+
+    frame = parse_eip_header(frame, EIP_REGISTER_SESSION, &got_session);
+    frame = expect_u16(frame, EIP_PROTOCOL_VERSION);
+    frame = byte_slice_skip(frame, 2); /* options */
+    frame = byte_slice_end(frame);
+
+    if(byte_slice_has_error(frame) || got_session == 0) {
+        pdebug(DEBUG_WARN, 0, "Malformed RegisterSession reply.");
+        return PLCTAG_ERR_BAD_REPLY;
+    }
+
+    *session = got_session;
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+extern byte_slice_t cip_encode_forward_open(byte_slice_t out, uint32_t session, uint64_t context, uint32_t conn_id_to,
+                                            uint16_t conn_serial, const char *attrs)
+{
+    uint8_t cip_buf[CIP_REQUEST_MAX];
+    uint8_t route_buf[CIP_PATH_MAX_BYTES];
+    byte_slice_t cip = byte_slice_make(cip_buf, (int32_t)sizeof(cip_buf));
+    byte_slice_t route = byte_slice_make(route_buf, (int32_t)sizeof(route_buf));
+    byte_slice_t path;
+    int32_t route_len = 0;
+    plctag_error_code_t rc = PLCTAG_STATUS_OK;
+
+    rc = attr_get_str(attrs, ATTR_PATH, &path);
+    if(rc != PLCTAG_STATUS_OK) { return byte_slice_fail(out, rc); }
+
+    route = byte_slice_used(route, cip_encode_route_path(route, path));
+    if(byte_slice_has_error(route)) { return byte_slice_fail(out, byte_slice_get_error(route)); }
+
+    /* the connection path is in 16-bit words, so an odd route gets a pad byte */
+    route_len = byte_slice_len(route);
+
+    cip = byte_slice_write_u8(cip, CIP_SERVICE_FORWARD_OPEN_LARGE);
+    cip = byte_slice_write_u8(cip, (uint8_t)(sizeof(cm_path) / 2));
+    cip = byte_slice_write_bytes(cip, cm_path, (int32_t)sizeof(cm_path));
+    cip = byte_slice_write_u8(cip, FO_PRIORITY_TICK);
+    cip = byte_slice_write_u8(cip, FO_TIMEOUT_TICKS);
+    cip = byte_slice_write_u32_le(cip, 0); /* O->T connection ID: the PLC chooses it */
+    cip = byte_slice_write_u32_le(cip, conn_id_to);
+    cip = byte_slice_write_u16_le(cip, conn_serial);
+    cip = byte_slice_write_u16_le(cip, FO_VENDOR_ID);
+    cip = byte_slice_write_u32_le(cip, FO_ORIGINATOR_SERIAL);
+    cip = byte_slice_write_u8(cip, FO_TIMEOUT_MULTIPLIER);
+    cip = byte_slice_write_u8(cip, 0); /* 3 reserved bytes */
+    cip = byte_slice_write_u16_le(cip, 0);
+    cip = byte_slice_write_u32_le(cip, FO_RPI_US);
+    cip = byte_slice_write_u32_le(cip, FO_CONN_PARAMS);
+    cip = byte_slice_write_u32_le(cip, FO_RPI_US);
+    cip = byte_slice_write_u32_le(cip, FO_CONN_PARAMS);
+    cip = byte_slice_write_u8(cip, FO_TRANSPORT_CLASS_3);
+    cip = byte_slice_write_u8(cip, (uint8_t)((route_len + (route_len & 1) + (int32_t)sizeof(mr_path)) / 2));
+    cip = byte_slice_write_bytes(cip, byte_slice_get_data(route), route_len);
+    if(route_len & 1) { cip = byte_slice_write_u8(cip, 0); }
+    cip = byte_slice_write_bytes(cip, mr_path, (int32_t)sizeof(mr_path));
+
+    cip = byte_slice_used(byte_slice_make(cip_buf, (int32_t)sizeof(cip_buf)), cip);
+    if(byte_slice_has_error(cip)) { return byte_slice_fail(out, byte_slice_get_error(cip)); }
+
+    /* interface handle, timeout, item count, null address item, unconnected data item */
+    out = encode_eip_header(out, EIP_SEND_RR_DATA, (uint16_t)(16 + byte_slice_len(cip)), session, context);
+    out = byte_slice_write_u32_le(out, 0);
+    out = byte_slice_write_u16_le(out, CPF_TIMEOUT);
+    out = byte_slice_write_u16_le(out, CPF_ITEM_COUNT);
+    out = byte_slice_write_u16_le(out, CPF_ITEM_NULL);
+    out = byte_slice_write_u16_le(out, 0);
+    out = byte_slice_write_u16_le(out, CPF_ITEM_UNCONNECTED_DATA);
+    out = byte_slice_write_u16_le(out, (uint16_t)byte_slice_len(cip));
+
+    return byte_slice_write_bytes(out, byte_slice_get_data(cip), byte_slice_len(cip));
+}
+
+
+extern plctag_error_code_t cip_parse_forward_open_reply(byte_slice_t frame, uint32_t session, uint32_t conn_id_to,
+                                                        uint32_t *conn_id_ot)
+{
+    uint32_t got_session = 0;
+    uint32_t got_id_ot = 0;
+    uint16_t ext_status = 0;
+    uint8_t service = 0;
+    uint8_t status = 0;
+    uint8_t app_words = 0;
+
+    *conn_id_ot = 0;
+
+    frame = parse_eip_header(frame, EIP_SEND_RR_DATA, &got_session);
+    frame = byte_slice_skip(frame, 6); /* interface handle, timeout */
+    frame = expect_u16(frame, CPF_ITEM_COUNT);
+    frame = expect_u16(frame, CPF_ITEM_NULL);
+    frame = expect_u16(frame, 0);
+    frame = expect_u16(frame, CPF_ITEM_UNCONNECTED_DATA);
+    frame = expect_u16(frame, (uint16_t)(byte_slice_len(frame) - 2));
+    frame = parse_cip_status(frame, &service, &status, &ext_status);
+
+    if(byte_slice_has_error(frame) || got_session != session || service != (CIP_SERVICE_FORWARD_OPEN_LARGE | CIP_SERVICE_REPLY)) {
+        pdebug(DEBUG_WARN, 0, "Malformed Forward Open reply.");
+        return PLCTAG_ERR_BAD_REPLY;
+    }
+
+    if(status != 0) {
+        pdebug(DEBUG_WARN, 0, "Forward Open rejected with status 0x%02x, extended status 0x%04x.", (unsigned)status,
+               (unsigned)ext_status);
+        return PLCTAG_ERR_REMOTE_ERR;
+    }
+
+    frame = byte_slice_read_u32_le(frame, &got_id_ot);
+    frame = expect_u32(frame, conn_id_to);
+    frame = byte_slice_skip(frame, 2 + 2 + 4 + 4 + 4); /* serial, vendor, originator serial, both actual RPIs */
+    frame = byte_slice_read_u8(frame, &app_words);
+    frame = byte_slice_skip(frame, 1); /* reserved */
+    frame = byte_slice_skip(frame, (int32_t)app_words * 2);
+    frame = byte_slice_end(frame);
+
+    if(byte_slice_has_error(frame)) {
+        pdebug(DEBUG_WARN, 0, "Malformed Forward Open reply.");
+        return PLCTAG_ERR_BAD_REPLY;
+    }
+
+    *conn_id_ot = got_id_ot;
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+extern byte_slice_t cip_encode_read(byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq, const char *attrs)
+{
+    uint8_t cip_buf[CIP_REQUEST_MAX];
+    byte_slice_t start = byte_slice_make(cip_buf, (int32_t)sizeof(cip_buf));
+    byte_slice_t cip = start;
+    byte_slice_t name;
+    int64_t elem_count = 0;
+    plctag_error_code_t rc = PLCTAG_STATUS_OK;
+
+    rc = attr_get_str(attrs, ATTR_NAME, &name);
+    if(rc != PLCTAG_STATUS_OK) { return byte_slice_fail(out, rc); }
+
+    rc = attr_get_int(attrs, ATTR_ELEM_COUNT, &elem_count);
+    if(rc != PLCTAG_STATUS_OK) { return byte_slice_fail(out, rc); }
+
+    cip = byte_slice_write_u8(cip, CIP_SERVICE_READ);
+    cip = encode_name_path(cip, name);
+    cip = byte_slice_write_u16_le(cip, (uint16_t)elem_count);
+
+    return encode_unit_data(out, session, conn_id_ot, seq, byte_slice_used(start, cip));
+}
+
+
+extern byte_slice_t cip_encode_write(byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq, const char *attrs,
+                                     byte_slice_t type, byte_slice_t data)
+{
+    uint8_t cip_buf[CIP_REQUEST_MAX];
+    byte_slice_t start = byte_slice_make(cip_buf, (int32_t)sizeof(cip_buf));
+    byte_slice_t cip = start;
+    byte_slice_t name;
+    int64_t elem_count = 0;
+    plctag_error_code_t rc = PLCTAG_STATUS_OK;
+
+    rc = attr_get_str(attrs, ATTR_NAME, &name);
+    if(rc != PLCTAG_STATUS_OK) { return byte_slice_fail(out, rc); }
+
+    rc = attr_get_int(attrs, ATTR_ELEM_COUNT, &elem_count);
+    if(rc != PLCTAG_STATUS_OK) { return byte_slice_fail(out, rc); }
+
+    cip = byte_slice_write_u8(cip, CIP_SERVICE_WRITE);
+    cip = encode_name_path(cip, name);
+    cip = byte_slice_write_bytes(cip, byte_slice_get_data(type), byte_slice_len(type));
+    cip = byte_slice_write_u16_le(cip, (uint16_t)elem_count);
+    cip = byte_slice_write_bytes(cip, byte_slice_get_data(data), byte_slice_len(data));
+
+    return encode_unit_data(out, session, conn_id_ot, seq, byte_slice_used(start, cip));
+}
+
+
+extern plctag_error_code_t cip_frame_split(byte_slice_t rx, byte_slice_t *frame)
+{
+    uint16_t len = 0;
+    int32_t total = 0;
+
+    *frame = byte_slice_make(NULL, 0);
+
+    if(byte_slice_len(rx) < EIP_HEADER_SIZE) { return PLCTAG_STATUS_PENDING; }
+
+    byte_slice_read_u16_le(byte_slice_skip(rx, 2), &len);
+    total = EIP_HEADER_SIZE + (int32_t)len;
+
+    if(total > MVP_FRAME_MAX) {
+        pdebug(DEBUG_WARN, 0, "Frame of %d bytes is larger than %d.", (int)total, (int)MVP_FRAME_MAX);
+        return PLCTAG_ERR_TOO_LARGE;
+    }
+
+    if(byte_slice_len(rx) < total) { return PLCTAG_STATUS_PENDING; }
+
+    byte_slice_take(rx, total, frame);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+extern plctag_error_code_t cip_parse_reply(byte_slice_t frame, uint32_t session, uint32_t conn_id_to, uint16_t seq,
+                                           cip_reply_t *reply)
+{
+    uint32_t got_session = 0;
+    uint8_t first = 0;
+
+    memset(reply, 0, sizeof(*reply));
+
+    frame = parse_eip_header(frame, EIP_SEND_UNIT_DATA, &got_session);
+    frame = byte_slice_skip(frame, 6); /* interface handle, timeout */
+    frame = expect_u16(frame, CPF_ITEM_COUNT);
+    frame = expect_u16(frame, CPF_ITEM_CONNECTED_ADDRESS);
+    frame = expect_u16(frame, 4);
+    frame = expect_u32(frame, conn_id_to);
+    frame = expect_u16(frame, CPF_ITEM_CONNECTED_DATA);
+    frame = expect_u16(frame, (uint16_t)(byte_slice_len(frame) - 2));
+    frame = expect_u16(frame, seq);
+    frame = parse_cip_status(frame, &reply->service, &reply->status, &reply->ext_status);
+
+    if(byte_slice_has_error(frame) || got_session != session
+       || (reply->service != (CIP_SERVICE_READ | CIP_SERVICE_REPLY) && reply->service != (CIP_SERVICE_WRITE | CIP_SERVICE_REPLY))) {
+        pdebug(DEBUG_WARN, 0, "Malformed reply.");
+        memset(reply, 0, sizeof(*reply));
+        return PLCTAG_ERR_BAD_REPLY;
+    }
+
+    /* an error reply may carry anything after its status; only a successful one is read further */
+    if(reply->status != 0) { return PLCTAG_STATUS_OK; }
+
+    if(reply->service == (CIP_SERVICE_WRITE | CIP_SERVICE_REPLY)) {
+        frame = byte_slice_end(frame);
+    } else {
+        byte_slice_read_u8(frame, &first);
+        frame = byte_slice_take(frame, type_size(first), &reply->type);
+        reply->data = frame;
+        if(type_size(first) == 0) { frame = byte_slice_fail(frame, PLCTAG_ERR_BAD_REPLY); }
+    }
+
+    if(byte_slice_has_error(frame)) {
+        pdebug(DEBUG_WARN, 0, "Malformed reply data.");
+        memset(reply, 0, sizeof(*reply));
+        return PLCTAG_ERR_BAD_REPLY;
+    }
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+extern plctag_error_code_t cip_status_to_error(const cip_reply_t *reply)
+{
+    if(reply->status == 0) { return PLCTAG_STATUS_OK; }
+
+    for(size_t i = 0; i < sizeof(cip_statuses) / sizeof(cip_statuses[0]); i++) {
+        const cip_status_t *entry = &cip_statuses[i];
+
+        if(entry->status == reply->status && (entry->ext_status == -1 || entry->ext_status == reply->ext_status)) {
+            pdebug(DEBUG_DETAIL, 0, "CIP status 0x%02x, extended 0x%04x: %s.", (unsigned)reply->status,
+                   (unsigned)reply->ext_status, entry->desc);
+            return entry->rc;
+        }
+    }
+
+    pdebug(DEBUG_DETAIL, 0, "Unknown CIP status 0x%02x, extended 0x%04x.", (unsigned)reply->status, (unsigned)reply->ext_status);
+
+    return PLCTAG_ERR_REMOTE_ERR;
+}
 
 /* 0x91, length, the characters, a pad byte if the length is odd */
 static byte_slice_t encode_symbol(byte_slice_t out, byte_slice_t *name)
@@ -314,3 +703,123 @@ static bool is_alpha(uint8_t c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && 
 
 
 static bool is_digit(uint8_t c) { return c >= '0' && c <= '9'; }
+
+
+/* command, length, session, status 0, sender context, options 0 */
+static byte_slice_t encode_eip_header(byte_slice_t out, uint16_t command, uint16_t len, uint32_t session, uint64_t context)
+{
+    out = byte_slice_write_u16_le(out, command);
+    out = byte_slice_write_u16_le(out, len);
+    out = byte_slice_write_u32_le(out, session);
+    out = byte_slice_write_u32_le(out, 0);
+    out = byte_slice_write_u64_le(out, context);
+    return byte_slice_write_u32_le(out, 0);
+}
+
+
+/* SendUnitData around a CIP request; a request too large for the connection is PLCTAG_ERR_TOO_LARGE (M4) */
+static byte_slice_t encode_unit_data(byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq, byte_slice_t cip)
+{
+    int32_t cip_len = byte_slice_len(cip);
+
+    if(byte_slice_get_error(cip) == PLCTAG_ERR_TOO_SMALL) { return byte_slice_fail(out, PLCTAG_ERR_TOO_LARGE); }
+
+    if(byte_slice_has_error(cip)) { return byte_slice_fail(out, byte_slice_get_error(cip)); }
+
+    out = encode_eip_header(out, EIP_SEND_UNIT_DATA, (uint16_t)(CIP_FRAME_OVERHEAD - EIP_HEADER_SIZE + cip_len), session, 0);
+    out = byte_slice_write_u32_le(out, 0); /* interface handle */
+    out = byte_slice_write_u16_le(out, CPF_TIMEOUT);
+    out = byte_slice_write_u16_le(out, CPF_ITEM_COUNT);
+    out = byte_slice_write_u16_le(out, CPF_ITEM_CONNECTED_ADDRESS);
+    out = byte_slice_write_u16_le(out, 4);
+    out = byte_slice_write_u32_le(out, conn_id_ot);
+    out = byte_slice_write_u16_le(out, CPF_ITEM_CONNECTED_DATA);
+    out = byte_slice_write_u16_le(out, (uint16_t)(2 + cip_len));
+    out = byte_slice_write_u16_le(out, seq);
+
+    return byte_slice_write_bytes(out, byte_slice_get_data(cip), cip_len);
+}
+
+
+/* the request path: its size in words, then the encoded name */
+static byte_slice_t encode_name_path(byte_slice_t out, byte_slice_t name)
+{
+    uint8_t buf[CIP_PATH_MAX_BYTES];
+    byte_slice_t start = byte_slice_make(buf, (int32_t)sizeof(buf));
+    byte_slice_t path = byte_slice_used(start, cip_encode_tag_name(start, name));
+
+    if(byte_slice_has_error(path)) { return byte_slice_fail(out, byte_slice_get_error(path)); }
+
+    out = byte_slice_write_u8(out, (uint8_t)(byte_slice_len(path) / 2));
+    return byte_slice_write_bytes(out, byte_slice_get_data(path), byte_slice_len(path));
+}
+
+
+/* the header of a reply to command, with status 0 and a length equal to what follows it */
+static byte_slice_t parse_eip_header(byte_slice_t in, uint16_t command, uint32_t *session)
+{
+    uint16_t len = 0;
+
+    in = expect_u16(in, command);
+    in = byte_slice_read_u16_le(in, &len);
+    in = byte_slice_read_u32_le(in, session);
+    in = expect_u32(in, 0);       /* status */
+    in = byte_slice_skip(in, 12); /* sender context, options */
+
+    if(!byte_slice_has_error(in) && len != byte_slice_len(in)) { return byte_slice_fail(in, PLCTAG_ERR_BAD_REPLY); }
+
+    return in;
+}
+
+
+/* reply service, reserved, general status, extended status size in words, the extended status words */
+static byte_slice_t parse_cip_status(byte_slice_t in, uint8_t *service, uint8_t *status, uint16_t *ext_status)
+{
+    uint8_t ext_words = 0;
+
+    in = byte_slice_read_u8(in, service);
+    in = byte_slice_skip(in, 1);
+    in = byte_slice_read_u8(in, status);
+    in = byte_slice_read_u8(in, &ext_words);
+
+    *ext_status = 0;
+    if(ext_words > 0) {
+        in = byte_slice_read_u16_le(in, ext_status);
+        in = byte_slice_skip(in, ((int32_t)ext_words - 1) * 2);
+    }
+
+    return in;
+}
+
+
+static byte_slice_t expect_u16(byte_slice_t in, uint16_t expected)
+{
+    uint16_t got = 0;
+
+    in = byte_slice_read_u16_le(in, &got);
+    if(!byte_slice_has_error(in) && got != expected) { return byte_slice_fail(in, PLCTAG_ERR_BAD_REPLY); }
+
+    return in;
+}
+
+
+static byte_slice_t expect_u32(byte_slice_t in, uint32_t expected)
+{
+    uint32_t got = 0;
+
+    in = byte_slice_read_u32_le(in, &got);
+    if(!byte_slice_has_error(in) && got != expected) { return byte_slice_fail(in, PLCTAG_ERR_BAD_REPLY); }
+
+    return in;
+}
+
+
+/* bytes in the type of a read reply: 2 for an elementary type, 4 for a structure with its handle; 0 if unknown */
+static int32_t type_size(uint8_t first)
+{
+    if(first == 0xA0 || first == 0xA1) { return 4; }
+
+    if(first >= 0xC0 && first <= 0xDF) { return 2; }
+
+    return 0;
+}

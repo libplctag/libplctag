@@ -7,7 +7,7 @@ How to build the MVP described in [MVP_requirements.md](MVP_requirements.md) and
 - Bottom-up. Each phase adds files that depend only on earlier phases, and ends with its tests passing. Nothing is written ahead of the phase that tests it.
 - Pure code first (no threads, no sockets), so most logic is proven by unit tests before any thread runs.
 - One unit test program, `mvp_unit.c`, grows with each phase; it `#include`s the `.c` files under test.
-- Each phase ends with a gate: its tests pass on macOS natively and on Linux (Lima VM), the `lint` target is clean, the build has no warnings, and the ASan and UBSan build of the unit tests is clean. The user commits at each gate.
+- Each phase ends with a gate: its tests pass on macOS natively, the `lint` target is clean, the build has no warnings, and the ASan and UBSan build of the unit tests is clean. On Linux, the Lima VM runs a smoke test with `ASAN_OPTIONS=detect_stack_use_after_return=0`: that check costs about 50 µs per call there, which makes the unit tests take minutes. The full suite, with the check on, runs on a Linux host. The user commits at each gate.
 - The old code in `backup/` and the `ab_server` encoders are sources of formats and ideas only. Nothing is copied in unless it already meets the guidelines; everything else is rewritten.
 
 ## Phase 0: Preparation
@@ -52,7 +52,7 @@ Gate: every U9 string gives its documented code; 1000 random strings pass U25. U
 
 Source of ideas: `src/tools/ab_server/eip.c`, `cpf.c` and `cip.c` already encode and decode the EIP, CPF and CIP headers with `byte_slice_t`. Read them for structure and field layouts. Copy a piece only when it is already as simple as possible and fits the MVP: pure (no sockets, globals or server state), returning `plctag_error_code_t`, following [MVP_coding_guidelines.md](MVP_coding_guidelines.md), and logging only through `debug.h` (never `ab_server`'s `log.h`). Anything that does not meet that is rewritten.
 
-Gate: encodings equal the golden vectors byte for byte; U23's 100000 malformed frames are all rejected with no sanitizer report.
+Gate: encodings equal the golden vectors byte for byte; U23's 100000 malformed frames are all rejected with no sanitizer report. The fragmented read vectors (`03`, `04`, `06`) are not used: the MVP sends Read Tag (0x4C).
 
 ## Phase 4: Tag core, no threads
 

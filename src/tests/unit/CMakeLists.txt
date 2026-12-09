@@ -210,6 +210,7 @@ target_include_directories(mvp_unit PRIVATE
 )
 
 target_link_libraries(mvp_unit PRIVATE ${EXTRA_LINKER_LIBS})
+target_compile_definitions(mvp_unit PRIVATE MVP_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden")
 
 # test_tag_schedule: the protocol handlers' sorted active-tag list.  Pure computation.
 add_executable(test_byte_slice test_byte_slice.c)
