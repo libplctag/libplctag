@@ -35,7 +35,7 @@ The MVP implements the subset below. Requirement IDs match the full requirements
 - LS5. What calls do in each state:
 
 | Call | `STOPPED` | `RUNNING` | `SHUTTING_DOWN` |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | create | starts the library | creates | `PLCTAG_ERR_NOT_ALLOWED` |
 | `plc_tag_shutdown()` | `PLCTAG_STATUS_OK`, does nothing | shuts down | `PLCTAG_ERR_BUSY` |
 | calls with a tag ID | `PLCTAG_ERR_NOT_FOUND` | as specified | `PLCTAG_ERR_NOT_FOUND` |
@@ -57,7 +57,7 @@ The MVP implements the subset below. Requirement IDs match the full requirements
 ## API Functions
 
 | Function | Guarantees | Requires |
-|---|---|---|
+| --- | --- | --- |
 | `plc_tag_decode_error()` | Returns a static string for any value, never NULL. Works in any library state. | Do not free or change the string. |
 | `plc_tag_check_lib_version()` | `PLCTAG_STATUS_OK` when the major version is equal, the minor version is not greater than the library's, and, if the minor versions are equal, the patch is not greater. Otherwise `PLCTAG_ERR_UNSUPPORTED`. Works in any library state. | |
 | `plc_tag_set_debug_level()`, `plc_tag_get_debug_level()` | Set and get the global log level, 0 to 5. The same value as the library attribute `debug`. Work in any library state and never start the library. | |
@@ -77,7 +77,7 @@ The MVP implements the subset below. Requirement IDs match the full requirements
 ## Attributes
 
 | Attribute | Set | Guarantees |
-|---|---|---|
+| --- | --- | --- |
 | **Library (ID 0)** | | |
 | `debug` | runtime | The global log level, 0 to 5. Same as `plc_tag_set_debug_level()`. |
 | `version_major`, `version_minor`, `version_patch` | read-only | The library's version. |

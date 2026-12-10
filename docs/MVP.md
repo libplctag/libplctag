@@ -15,7 +15,7 @@ The first build implements a minimal subset of the requirements. Every API funct
 ## Out
 
 | Area | Left out | Why |
-|---|---|---|
+| --- | --- | --- |
 | Special tags | `@connection`, `@raw`, `@tags`, `@udt/N`, `@identity`, `@version`, `@debug` and other system tags | `@connection` exposes the connection rather than fitting the tag model; the rest are special cases of protocol code |
 | PLC families | Micro800, PLC5, SLC, MicroLogix, LGX_PCCC, Omron, Modbus | One protocol path |
 | `plc` | Required, so no read of the Identity object | No connected or unconnected decision |

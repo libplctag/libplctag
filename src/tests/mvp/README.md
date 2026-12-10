@@ -54,7 +54,7 @@ cmake --build ../mvpbuild --target lint
 From the build directory:
 
 | Tests | Command |
-|---|---|
+| --- | --- |
 | U (unit) | `ctest -R unit` |
 | S, W, X without the 10-minute X4 | `ctest -R "unit\|mvp_" -LE long` |
 | X4 alone | `ctest -R mvp_stress_X4 -V` |

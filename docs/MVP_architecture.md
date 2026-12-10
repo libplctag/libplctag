@@ -79,7 +79,7 @@ typedef struct tag_t {
 A7. A tag's state is derived from fields it needs anyway; there is no state field to keep in step with them.
 
 | State | Derived from |
-|---|---|
+| --- | --- |
 | Operation in progress (create, read or write) | `t->op != NULL` |
 | Create failed, final | `t->op == NULL` and `t->data == NULL` |
 | Ready | `t->op == NULL` and `t->data != NULL` |
@@ -495,7 +495,7 @@ extern plctag_error_code_t debug_set_level(int32_t level);   /* 0 to 5, else PLC
 A26. No platform layer: the old `platform.h` is not used. The code calls the OS directly. Where Linux, BSD, macOS and Windows differ, it uses an inline `#ifdef _WIN32` when the difference is in one or two places, and otherwise a small `static inline` wrapper or a `#define` in `native.h`. Each wrapper is a few lines.
 
 | Need | Wrapper or name | POSIX (Linux, BSD, macOS) | Windows |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | Mutex (A27) | `mutex_t`, `MUTEX_INIT`, `mutex_lock()`, `mutex_unlock()` | `pthread_mutex_t`, `PTHREAD_MUTEX_INITIALIZER` | `SRWLOCK`, `SRWLOCK_INIT` |
 | Condition variable | `cond_t`, `cond_init()`, `cond_wait_ms()`, `cond_broadcast()` | `pthread_cond_t`. Linux and BSD: `CLOCK_MONOTONIC` through a condattr, `pthread_cond_timedwait()`. macOS: `pthread_cond_timedwait_relative_np()` | `CONDITION_VARIABLE`, `SleepConditionVariableSRW()` |
 | Thread | `thread_t`, `thread_start()`, `thread_join()` | `pthread_create()`, `pthread_join()` | `CreateThread()`, `WaitForSingleObject()`, `CloseHandle()` |
@@ -512,7 +512,7 @@ The memory and thread wrappers are also where tests hook in: `mem_live_count` co
 Generic CIP code is in `src/libplctag/protocols/cip/`; code for one CIP dialect goes in `protocols/ab/` or `protocols/omron/`, and the MVP has none. Files without a directory are in `src/libplctag/lib/`.
 
 | File | Contents |
-|---|---|
+| --- | --- |
 | `lib.c` | API functions, library state, tags, IDs, `op_start()` and `op_end()` (A32), ring, callback thread, start, shutdown. No protocol code |
 | `tag.h` | `tag_t`, `tag_op_t`, `tag_ops_t` (A7, A32) |
 | `src/libplctag/protocols/cip/cip_ops.h`, `cip_ops.c` | `cip_tag_ops`: the CIP create, read and write operations (A32) |
@@ -548,7 +548,7 @@ A34. Every `if`, `else`, `for`, `while` and `do` body has braces. The `lint` tar
 ## Limits
 
 | Name | Value | Where | Why |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `MVP_MAX_TAGS` | 1024 | `src/libplctag/lib/mvp_limits.h` | M5 |
 | `MVP_RING_SIZE` | `2 * MVP_MAX_TAGS + 1024` | `src/libplctag/lib/mvp_limits.h` | A15: 2 reserved per tag for `EVENTS_LOST` and `DESTROYED` |
 | `CIP_CONN_SIZE` | 4000 | `src/libplctag/protocols/cip/cip_limits.h` | The connection size asked for in the Large Forward Open, as the release library asks. Tag data must fit in one reply (M4), so this also bounds every tag's data; it needs no limit of its own |
@@ -565,7 +565,7 @@ Per-attribute limits (ranges, lengths, choices, defaults) are in `attr_list.h` (
 Each is a deliberate simplification; the upgrade is the matching piece of [simplified_libplctag_architecture.md](backup/simplified_libplctag_architecture.md).
 
 | Simplification | Ceiling | Upgrade |
-|---|---|---|
+| --- | --- | --- |
 | One lock | Getter-heavy app threads compete with the IO thread | Tag data lock |
 | Scans of tags and connections | O(tags) per API call, per IO pass and per reply | Lookup table, due-time queue |
 | One request in flight per connection, no packing | Throughput per connection is one round trip per tag | Packing, several requests in flight |

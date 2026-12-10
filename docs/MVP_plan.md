@@ -13,7 +13,7 @@ How to build the MVP described in [MVP_requirements.md](MVP_requirements.md) and
 ## Phase 0: Preparation
 
 | Step | Work |
-|---|---|
+| --- | --- |
 | 0.1 | Build the `release` branch library in a separate directory under `~/tmp`. Capture the RegisterSession, Large Forward Open, Read Tag and Write Tag requests and `ab_server`'s replies as golden vectors for U12 (MVP_TODO). |
 | 0.2 | `libplctag.h`: add `PLCTAG_EVENT_EVENTS_LOST`. `PLCTAG_EVENT_ABORTED` stays defined but is never sent. |
 | 0.3 | CMake: an MVP source list for `src/libplctag/lib/` (`lib.c`, `io.c`, `cip.c`, `attr.c`, `debug.c`), the `mvp_unit` test target, and an ASan/UBSan and a TSan configuration. Keep the existing guard that skips the library while `lib/` has no `.c` file. |
@@ -24,7 +24,7 @@ Gate: configure and build pass with no library sources; `ab_server` runs every f
 ## Phase 1: Foundations
 
 | File | Contents | Tests |
-|---|---|---|
+| --- | --- | --- |
 | `mvp_limits.h`, `protocols/cip/cip_limits.h` | The `MVP_*` limits (Limits) | |
 | `src/utils/native.h`, `native.c` | Mutex with the thread-local `lib_lock_held` flag, condition variable, thread, `THREAD_LOCAL`, `mem_alloc()`/`mem_free()` with the debug allocation count, `time_ms()`, socket names, `LINE_ID`, `critical_block()` (A26, A27, A31) | U27 |
 | `src/utils/bytes.h` | `bytes_t` (A29) | U24 |
@@ -37,7 +37,7 @@ Gate: U24, U26, U27, U29 pass on both platforms; U28 (clang-tidy) passes on macO
 ## Phase 2: Attributes
 
 | File | Contents | Tests |
-|---|---|---|
+| --- | --- | --- |
 | `attr_list.h` | One row per attribute in the Attributes table, with every limit, the `plc` choices, and `elem_size` as `ATTR_IGNORED` | U25 |
 | `attr.h`, `attr.c` | `ATTR_STRING_MAX`, `attr_find()`, `attr_parse()`, `attr_check()`, `attr_get_int()`, `attr_get_str()` (A28) | U9, U22, U25 |
 | `src/libplctag/protocols/cip/cip.h`, `cip.c` | The gateway parser, the route path and tag name encoders, `cip_attr_check()` (A17, A28) | U9, U11 |
@@ -47,7 +47,7 @@ Gate: every U9 string gives its documented code; 1000 random strings pass U25. U
 ## Phase 3: Protocol encoding
 
 | File | Contents | Tests |
-|---|---|---|
+| --- | --- | --- |
 | `src/libplctag/protocols/cip/cip.h`, `cip.c` | Encode RegisterSession, Large Forward Open, Read Tag, Write Tag in SendUnitData, using the Phase 2 name and path encoders; split frames; `cip_parse_reply()` into a checked `cip_reply_t`; the CIP status table from `backup/.../ab/error_codes.c` (A14, A17) | U12, U22 (encoding), U23 |
 
 Source of ideas: `src/tools/ab_server/eip.c`, `cpf.c` and `cip.c` already encode and decode the EIP, CPF and CIP headers with `byte_slice_t`. Read them for structure and field layouts. Copy a piece only when it is already as simple as possible and fits the MVP: pure (no sockets, globals or server state), returning `plctag_error_code_t`, following [MVP_coding_guidelines.md](MVP_coding_guidelines.md), and logging only through `debug.h` (never `ab_server`'s `log.h`). Anything that does not meet that is rewritten.
@@ -59,7 +59,7 @@ Gate: encodings equal the golden vectors byte for byte; U23's 100000 malformed f
 `lib.c`, first part: everything that runs under the lock and needs no IO thread.
 
 | Piece | Facets | Tests |
-|---|---|---|
+| --- | --- | --- |
 | `lib` state, tag list, `find()`, IDs | A5, A8, A33 | U1, U4 |
 | `lib/tag.h`; derived tag state; `op_start()`, `op_end()`; the three operations in `protocols/cip/cip_ops.c`, `encode()` excepted | A7, A32 | U2 |
 | Callback ring: `push()`, `push_destroyed()`, `ring_has()`, derived tag count | A9, A15 | U5, U6, U7, U8 |
@@ -78,7 +78,7 @@ The library target stayed off until Phase 6 completed the public API; the unit t
 `src/libplctag/protocols/cip/io.c`, driven step by step by the unit tests. The tests use real sockets on loopback: the test plays the PLC, accepting the connection and answering with the golden replies. No fake socket layer is needed.
 
 | Piece | Facets | Tests |
-|---|---|---|
+| --- | --- | --- |
 | Connection list, `conn_any_tag()`, `conn_matches()`, freeing unused connections | A10, A11 | U10 |
 | Setup steps, `conn_fail()` | A12 | U16 |
 | `send_next_op()`, the operations' `encode()`, encode errors | A13, M4 | U15, U21 |
@@ -93,7 +93,7 @@ Gate: all U tests pass under ASan and UBSan.
 ## Phase 6: Threads and the public API
 
 | Piece | Facets | Tests |
-|---|---|---|
+| --- | --- | --- |
 | IO thread around the Phase 5 pass, with `sock_poll()` | A16 | S1 |
 | Callback thread | A23 | S12, S15 |
 | Start, shutdown, library state | A24, A25, LS1 to LS5 | W3, W4, S19, S20, S21 |
@@ -120,7 +120,7 @@ Gate: all pass on macOS and Linux.
 ## Phase 8: Stress and platforms
 
 | Work | Tests |
-|---|---|
+| --- | --- |
 | Stress programs with a watchdog, run under ASan and UBSan, then TSan | X1, X2, X3, X5 |
 | Capacity run: 10 servers, 1000 tags, 10 minutes | X4 |
 | Windows build and the S, W and X tests on Windows | A26 |
@@ -137,7 +137,7 @@ Done:
 ## Phase 9: Existing tests, tools and examples
 
 | Work | Result |
-|---|---|
+| --- | --- |
 | Triage the 71 kept test programs in `src/tests/`: each that uses only MVP functions and attributes runs against the MVP; each that needs something out of scope stays guarded in CMake, with a comment naming what it needs | A list in [MVP_TODO.md](MVP_TODO.md) of tests that wait for out-of-scope features |
 | `tag_rw2`, `list_tags_cip` and the 7 examples: build the ones the MVP supports; guard the rest | Same |
 | Document the build and test commands next to the CMake files | Closes the MVP_TODO item |
@@ -150,7 +150,7 @@ Done:
 - Every old program builds against the MVP. With all of them on, the old simulator runner passed 116 of 533 cases; nearly every failure is a feature the MVP leaves out.
 - On: test_cip_ops, test_create_shutdown_race, test_parallel_write, test_shutdown_restart, test_write_before_read, thread_stress, tag_rw2, the `simple` and `async` examples, and the unit tests test_cpp_api, test_tag_name_bounds, test_eip_forward_open_peer_close and the two export checks. Their ctest entries are `mvp_old_*` (`src/tests/mvp/CMakeLists.txt`), run through `run_mvp_tests.py --old`.
 - Off: the rest, each with a comment naming what it needs; the list is in [MVP_TODO.md](MVP_TODO.md). `LIBPLCTAG_MVP_OLD_TARGETS` is gone.
-- Build and test commands: `src/tests/mvp/README.md`. Markdown lint: MD040 fixed; MD060 open.
+- Build and test commands: `src/tests/mvp/README.md`. Markdown lint: MD040 and MD060 fixed.
 - The sender context in reply headers is now checked (completed_fixes.md). `tag_rw2 --type=string` looping on an error length is in MVP_TODO.md.
 
 ## Order of risk

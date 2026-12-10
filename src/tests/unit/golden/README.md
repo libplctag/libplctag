@@ -5,7 +5,7 @@ Requests and replies captured from the `release` branch library (v2.7.3) talking
 request's order; each request has a matching reply.
 
 | Files | Packet |
-|---|---|
+| --- | --- |
 | `01_register_session_*` | RegisterSession |
 | `02_forward_open_*` | Large Forward Open (0x5B) in SendRRData |
 | `03`, `04`, `06` `_read_tag_frag_*` | Read Tag Fragmented (0x52), offset 0, in SendUnitData: the create read, the read before the write, the read after it |

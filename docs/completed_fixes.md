@@ -2,6 +2,14 @@
 
 Fixes applied to the `simplified_implementation` codebase and its MVP documents, with the date each was completed. Open work is in [MVP_TODO.md](MVP_TODO.md).
 
+## `.claude/AGENTS.md` pointed at the old guidelines
+
+**Completed:** 2026-12-10
+
+**Where:** `.claude/AGENTS.md`.
+
+Both links now name [MVP_coding_guidelines.md](MVP_coding_guidelines.md) instead of `src/external_docs/coding_guidelines.md`.
+
 ## Sender context not checked
 
 **Completed:** 2026-12-10
@@ -24,7 +32,15 @@ The macOS toolchain, the ASan and UBSan build, the TSan build, the MinGW cross-b
 
 **Where:** `MVP_architecture.md`.
 
-The eight pseudo-code fences are now `text` (MD040). MD060 is still open in [MVP_TODO.md](MVP_TODO.md).
+The eight pseudo-code fences are now `text` (MD040).
+
+## Table pipe spacing in the MVP documents
+
+**Completed:** 2026-12-10
+
+**Where:** the `MVP_*.md` documents, `completed_fixes.md`, `src/tests/mvp/README.md`, `src/tests/unit/golden/README.md`.
+
+MD060 wants each table in one spacing style. The content rows had one space around each pipe ("compact"), but the delimiter rows had none (`|---|`, "tight"), so every table was flagged. The 27 delimiter rows are now `| --- |`.
 
 ## `plc_tag_destroy(0)` waited forever
 

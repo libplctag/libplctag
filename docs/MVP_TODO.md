@@ -2,18 +2,6 @@
 
 Open work for the MVP on `simplified_implementation`. Each entry has the date it was added. When an item is done, it moves to [completed_fixes.md](completed_fixes.md) with the date it was completed. The old code's list is `ephemeral_docs/TODO.md`.
 
-## Markdown lint in the MVP documents
-
-**Added:** 2026-12-09
-
-`MVP_architecture.md`: several tables are flagged for pipe spacing (MD060). Cosmetic. The MD040 fences are fixed; MD060 needs markdownlint to see which tables, and it is not installed here.
-
-## `.claude/AGENTS.md` points at the old guidelines
-
-**Added:** 2026-12-09
-
-`.claude/AGENTS.md` names `src/external_docs/coding_guidelines.md`. On this branch the rules are [MVP_coding_guidelines.md](MVP_coding_guidelines.md); decide whether AGENTS.md should point there.
-
 ## Split the CIP calls out of `lib.c` for Modbus
 
 **Added:** 2026-12-09
@@ -27,7 +15,7 @@ Open work for the MVP on `simplified_implementation`. Each entry has the date it
 Phase 9 triage. Each program below stays off in CMake (`src/tests/CMakeLists.txt`, `src/tools/CMakeLists.txt`, `src/examples/CMakeLists.txt`, `src/tests/unit/CMakeLists.txt`) with a comment naming what it needs. Many need only an attribute the MVP leaves out, such as `cpu` (the old spelling of `plc`) or `elem_type`; dropping it from their tag strings may bring them back.
 
 | Needs | Programs |
-|---|---|
+| --- | --- |
 | `@connection` | test_conn_stats, test_connection_tag, test_connection_tag_late_join, test_idle_peer_close, test_reconnect_cycles, test_request_churn |
 | `@identity` | get_identity, identity_shared |
 | `@raw` | test_raw_cip |

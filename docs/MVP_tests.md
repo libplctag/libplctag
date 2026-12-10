@@ -7,7 +7,7 @@ Every requirement (R, LS, M, function rows) and every design facet (A) has at le
 ## Kinds
 
 | Prefix | Kind | How it runs |
-|---|---|---|
+| --- | --- | --- |
 | U | Unit | One program `mvp_unit.c` that `#include`s `lib.c`, `io.c` and `cip.c` and calls their static functions directly. No threads, no network. Exits non-zero on the first failure. |
 | S | System | One program, `mvp_system <test> <port> [<port>]`, with one function per test, using only the public API, against `ab_server` on 127.0.0.1. Exits 0 on pass. A runner script starts each `ab_server` the test names, with its flags, and stops it after. A test that starts or stops a server mid-test prints `@start <n>` or `@stop <n>` and waits for the runner's `ok` on stdin; `@stop` kills the server. |
 | W | White-box system | As S, but `#include`s the library sources to read `lib` (connection list, counters, state). |
@@ -22,7 +22,7 @@ S, W and X tests run on Linux, macOS and Windows.
 ## Unit tests
 
 | ID | Checks | Steps | Pass when |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | U1 | IDs | Set `next_id`, allocate several; set it to `INT32_MAX`, allocate; link a tag with the next value, allocate; restart the library state machine. | IDs are positive and in sequence; `INT32_MAX` is followed by 1; the live value is skipped; the first start sets a non-zero value; a restart does not reset it. |
 | U2 | Tag state and `op_start()`, `op_end()` | For each of create, read and write: `op_start()`, then `op_end()` with OK and with an error. A create that fails. | `op_start()` sets `op`, a new larger `op_id`, pushes the started event (none for create); `op_end()` sets `last_rc`, pushes exactly one completion event with the status, clears `op`. Derived state (A7): in progress, create failed (`data` NULL), ready, as each step expects; status is PENDING only while `op` is set. |
 | U3 | `wait_op_locked()` by ID | Start a read; run the wait with a test hook in place of `cond_wait` that does one thing per wake: end the op OK; destroy the tag; end the op and start a new one; nothing, until the deadline. Under ASan. | Returns OK; `PLCTAG_ERR_ABORT` with the tag already freed and no ASan report; the first op's result while the new op stays in progress; `PLCTAG_ERR_TIMEOUT` with `READ_COMPLETED(PLCTAG_ERR_TIMEOUT)` pushed and `op` NULL. |
@@ -56,7 +56,7 @@ S, W and X tests run on Linux, macOS and Windows.
 ## System tests
 
 | ID | Checks | Server flags | Steps | Pass when |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | S1 | Sync create, read | | Create `TestDINT`, timeout 5000; status; size; read, timeout 5000. | ID > 0; status OK; size 4; read OK. |
 | S2 | All types round trip | | For each `Test<type>`: set a value, write (sync); create a second tag on it, read, get. | Each value read back equals the one written. |
 | S3 | Async create | `--delay-ms=200` | Create, timeout 0; at once: status, size, read, write; wait for `CREATED`. | Status PENDING, size 0, read and write BUSY; `CREATED(OK)` arrives; then status OK and size 4. |
@@ -93,7 +93,7 @@ S, W and X tests run on Linux, macOS and Windows.
 ## White-box system tests
 
 | ID | Checks | Steps | Pass when |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | W1 | Sharing, close | Server on port 44818. Tags with `gateway=127.0.0.1` and `gateway=127.0.0.1:44818` on path `1,0`; one on path `1,1`. Destroy all; wait 100 ms. Create one tag, destroy it, and create a matching one before the next IO pass. | 2 connections, the first two tags share one; after the destroys the list is empty; the last create gets a working connection, and within 100 ms only one connection is left. |
 | W2 | Reclaim | Run S12 to S18 in one process, destroy everything, wait for `DESTROYED`s; then shutdown. | `tag_allocs` 0 and the derived tag count 0 before shutdown; ASan reports no leak after it. |
 | W3 | Start, stop | Create; read `lib.state`; shutdown; read it; create again. | `RUNNING`, then `STOPPED`, then `RUNNING`; `next_id` not reset. |
@@ -102,7 +102,7 @@ S, W and X tests run on Linux, macOS and Windows.
 ## Stress tests
 
 | ID | Checks | Steps | Pass when |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | X1 | API storm | Server `--delay-ms=5 --close-every=50`. 8 threads, 60 s, random calls (create async, read and write with timeout 0 or 50, getters, setters, abort, status, destroy) on IDs drawn from a shared array that includes destroyed IDs and random integers. Then shutdown. Watchdog 180 s. | No sanitizer report, no A27 assertion, finishes in time, `tag_allocs` 0. |
 | X2 | Storm with callbacks | X1 with callbacks that call status, getters, read timeout 0, abort, and destroy their own tag. | As X1. |
 | X3 | Shutdown storm | X1 plus a thread calling shutdown every 2 s while others keep creating. Then, with the library running and each thread join held 200 ms (W4's hook), two threads call shutdown together. | As X1; each shutdown returns OK or `PLCTAG_ERR_BUSY`; of the two together, one returns OK and one `PLCTAG_ERR_BUSY`, so never both started a shutdown. |
@@ -112,7 +112,7 @@ S, W and X tests run on Linux, macOS and Windows.
 ## Coverage
 
 | Item | Tests |
-|---|---|
+| --- | --- |
 | R1 | X1, X2, X3 |
 | R2 | S21, X1, X3 |
 | R3 | X1, X2, X3 |
