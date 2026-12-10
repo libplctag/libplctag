@@ -59,7 +59,8 @@
 #include <libplctag/lib/libplctag.h>
 
 
-#ifdef _WIN32
+/* MinGW gcc ignores __declspec(thread) and would share the variable; it has _Thread_local */
+#ifdef _MSC_VER
 #    define THREAD_LOCAL __declspec(thread)
 #else
 #    define THREAD_LOCAL _Thread_local

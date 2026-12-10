@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# Runs one MVP system test (docs/MVP_tests.md, S and W): starts each of the test's ab_servers on a free port,
+# Runs one MVP system test (docs/MVP_tests.md, S, W and X): starts each of the test's ab_servers on a free port,
 # runs "<program> <test> <port> [<port>...]", stops the servers.  Exits with the test's exit code.
 #
 # A test controls its servers by printing "@start <n>" or "@stop <n>" on stdout; the runner does it and
@@ -37,6 +37,10 @@ SERVERS = {
     "S27": [["--close-every=3"]],
     "S28": [["--link_offline=2"], ["--out_of_connections=2"]],
     "S31": [[], []],
+    "X1": [["--delay-ms=5", "--close-every=50"]],
+    "X2": [["--delay-ms=5", "--close-every=50"]],
+    "X3": [["--delay-ms=5", "--close-every=50"]],
+    "X4": [[] for _ in range(10)],
 }
 
 # tests that need a fixed port

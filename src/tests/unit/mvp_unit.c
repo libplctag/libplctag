@@ -37,16 +37,21 @@
  * failed check prints its file and line and exits non-zero.
  */
 
+#ifdef _WIN32
+#    include <winsock2.h>
+#    include <ws2tcpip.h>
+#else
+#    include <netinet/in.h>
+#    include <poll.h>
+#    include <sys/socket.h>
+#endif
+
 #include <float.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 /* the sources under test */
 #include <utils/native.c>
@@ -142,6 +147,12 @@ THREAD_FUNC(take_lock_and_signal);
 
 extern int main(void)
 {
+#ifdef _WIN32
+    WSADATA wsa;
+
+    CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0); /* U16 makes sockets outside the IO thread */
+#endif
+
     test_u1_ids();
     test_u2_ops();
     test_u3_wait();
@@ -1669,8 +1680,10 @@ static size_t plc_recv(sock_t fd, uint8_t *buf, size_t max)
     for(int32_t i = 0; i < 200; i++) {
         int64_t n = 0;
 
+        struct pollfd p = {fd, POLLIN, 0};
+
         io_pass();
-        n = (int64_t)recv(fd, buf + len, max - len, MSG_DONTWAIT);
+        if(io_poll(&p, 1, 0) > 0) { n = (int64_t)recv(fd, (char *)buf + len, SOCK_LEN(max - len), 0); }
         if(n > 0) { len += (size_t)n; }
         if(len >= 24 && len >= 24 + (size_t)(buf[2] | (buf[3] << 8))) { return len; }
     }
@@ -1693,7 +1706,7 @@ static void plc_reply(sock_t fd, const char *golden, conn_t *c)
         byte_slice_write_u16_le(byte_slice_make(buf + 44, 2), c->seq);
     }
 
-    CHECK(send(fd, buf, n, 0) == (int64_t)n);
+    CHECK(send(fd, (const char *)buf, SOCK_LEN(n), 0) == (int64_t)n);
 }
 
 
@@ -1704,7 +1717,7 @@ static sock_t plc_accept(sock_t listener)
         struct pollfd p = {listener, POLLIN, 0};
 
         io_pass();
-        if(poll(&p, 1, 0) > 0) { return accept(listener, NULL, NULL); }
+        if(io_poll(&p, 1, 0) > 0) { return accept(listener, NULL, NULL); }
     }
 
     return SOCK_INVALID;

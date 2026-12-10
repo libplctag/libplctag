@@ -35,10 +35,9 @@
  * The MVP white-box system tests (docs/MVP_tests.md, W1 to W4): as the S tests, against ab_server, but built
  * from the library sources so they can read the library's state.  Run as "mvp_white <test> <port>".
  *
- * ponytail: POSIX threads for the test's own threads; Windows comes with the Windows runs in Phase 8.
+ * The test's own threads come from utils/native.h, as the library's do.
  */
 
-#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -273,10 +272,10 @@ static void test_w3(void)
 
 /* W4: thread B runs during the 200 ms join of the failed start */
 static char w4_attrs[512];
-static volatile int32_t w4_create_rc = 0;
-static volatile int32_t w4_shutdown_rc = 0;
+static int32_t w4_create_rc = 0;
+static int32_t w4_shutdown_rc = 0;
 
-static void *w4_thread_b(void *arg)
+THREAD_FUNC(w4_thread_b)
 {
     (void)arg;
 
@@ -284,13 +283,13 @@ static void *w4_thread_b(void *arg)
     w4_create_rc = plc_tag_create(w4_attrs, 0);
     w4_shutdown_rc = plc_tag_shutdown();
 
-    return NULL;
+    THREAD_RETURN;
 }
 
 static void test_w4(void)
 {
     char gw[64];
-    pthread_t b;
+    thread_t b;
     int32_t id = 0;
 
     snprintf(gw, sizeof(gw), "127.0.0.1:%d", (int)port);
@@ -305,11 +304,11 @@ static void test_w4(void)
     CHECK(plc_tag_shutdown() == PLCTAG_STATUS_OK);
 
     /* the callback thread fails to start; the IO thread's join is held 200 ms */
+    CHECK(thread_start(&b, w4_thread_b, NULL) == PLCTAG_STATUS_OK); /* before the hook: B's start counts too */
     atomic_i32_store(&thread_start_fail_in, 2);
     atomic_i32_store(&thread_join_delay_ms, 200);
-    CHECK(pthread_create(&b, NULL, w4_thread_b, NULL) == 0);
     CHECK(plc_tag_create(w4_attrs, TIMEOUT) == PLCTAG_ERR_THREAD_CREATE);
-    pthread_join(b, NULL);
+    CHECK(thread_join(b) == PLCTAG_STATUS_OK);
     atomic_i32_store(&thread_join_delay_ms, 0);
 
     CHECK(w4_create_rc == PLCTAG_ERR_NOT_ALLOWED);

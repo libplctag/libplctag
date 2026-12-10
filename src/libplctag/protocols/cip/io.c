@@ -648,7 +648,7 @@ static plctag_error_code_t sock_setup(sock_t sock)
 #ifdef _WIN32
     u_long on = 1;
 
-    if(ioctlsocket(sock, FIONBIO, &on) != 0) { return PLCTAG_ERR_OPEN; }
+    if(ioctlsocket(sock, (long)FIONBIO, &on) != 0) { return PLCTAG_ERR_OPEN; }
 #else
     int32_t flags = fcntl(sock, F_GETFL, 0);
     int32_t on = 1;

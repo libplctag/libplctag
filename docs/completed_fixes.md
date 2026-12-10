@@ -2,6 +2,22 @@
 
 Fixes applied to the `simplified_implementation` codebase and its MVP documents, with the date each was completed. Open work is in [MVP_TODO.md](MVP_TODO.md).
 
+## `plc_tag_destroy(0)` waited forever
+
+**Completed:** 2026-12-09
+
+**Where:** `src/libplctag/lib/lib.c` `plc_tag_destroy()`; tests S21, X1.
+
+Destroy waits while the ID has undelivered events or its callback is running (`lib.cb_running == id`). `cb_running` is 0 when no callback runs, so a destroy of ID 0 never returned, even before the library started. The X1 storm found it. Every public call that takes a tag ID now returns at once for an ID of 0 or below (the attribute calls, for which 0 is the library, for an ID below 0), so destroy never reaches the wait with 0.
+
+## Thread-local variables shared under MinGW
+
+**Completed:** 2026-12-09
+
+**Where:** `src/utils/native.h` `THREAD_LOCAL`; `MVP_architecture.md` A26.
+
+MinGW gcc ignores `__declspec(thread)` with a warning, so `lib_lock_held` and `on_lib_thread` would have been one variable for all threads. `THREAD_LOCAL` is now `__declspec(thread)` only under MSVC and `_Thread_local` everywhere else, MinGW included.
+
 ## `frame_t` too small for a full reply
 
 **Completed:** 2026-12-09

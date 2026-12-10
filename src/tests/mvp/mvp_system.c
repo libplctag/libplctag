@@ -36,21 +36,31 @@
  * One program; run_mvp_tests.py starts ab_server with each test's flags and runs "mvp_system <test> <port> [<port>]".
  * A test starts or stops a server through the runner with server_cmd().  Exits 0 on pass.
  *
- * ponytail: POSIX threads; Windows comes with the Windows runs in Phase 8.
+ * Threads, the mutex, atomics and time come from utils/native.h, which plctag_static carries, so this builds on Windows.
  */
 
+#ifdef _WIN32
+#    include <io.h>
+#    define popen _popen
+#    define pclose _pclose
+#    define dup _dup
+#    define dup2 _dup2
+#    define close _close
+#    define fileno _fileno
+#else
+#    include <unistd.h>
+#endif
+
 #include <inttypes.h>
-#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <unistd.h>
 
 #include <libplctag/lib/libplctag.h>
 #include <libplctag/lib/version.h>
+#include <utils/native.h>
 
 
 #define CHECK(cond)                                                                    \
@@ -123,8 +133,6 @@ static rec_t rec_get(size_t i);
 static bool rec_wait(int32_t id, int32_t event, int64_t ms, int32_t *status);
 static rec_t rec_last(int32_t id);
 static size_t rec_count_id(int32_t id);
-static void sleep_ms(int64_t ms);
-static int64_t now_ms(void);
 static int32_t create_sync(const char *name);
 
 
@@ -146,7 +154,7 @@ static int32_t port = 0;
 static int32_t port2 = 0;
 static char attr_buf[512];
 
-static pthread_mutex_t rec_mu = PTHREAD_MUTEX_INITIALIZER;
+static mutex_t rec_mu = MUTEX_INIT;
 static rec_t recs[REC_MAX];
 static size_t rec_n = 0;
 
@@ -209,14 +217,14 @@ static void record(int32_t id, int32_t event, int32_t status, void *userdata)
 {
     (void)userdata;
 
-    pthread_mutex_lock(&rec_mu);
+    CHECK(mutex_lock(&rec_mu) == PLCTAG_STATUS_OK);
     if(rec_n < REC_MAX) {
         recs[rec_n].id = id;
         recs[rec_n].event = event;
         recs[rec_n].status = status;
         rec_n++;
     }
-    pthread_mutex_unlock(&rec_mu);
+    mutex_unlock(&rec_mu);
 }
 
 
@@ -224,9 +232,9 @@ static size_t rec_count(void)
 {
     size_t n = 0;
 
-    pthread_mutex_lock(&rec_mu);
+    CHECK(mutex_lock(&rec_mu) == PLCTAG_STATUS_OK);
     n = rec_n;
-    pthread_mutex_unlock(&rec_mu);
+    mutex_unlock(&rec_mu);
 
     return n;
 }
@@ -236,9 +244,9 @@ static rec_t rec_get(size_t i)
 {
     rec_t r = {0, 0, 0};
 
-    pthread_mutex_lock(&rec_mu);
+    CHECK(mutex_lock(&rec_mu) == PLCTAG_STATUS_OK);
     if(i < rec_n) { r = recs[i]; }
-    pthread_mutex_unlock(&rec_mu);
+    mutex_unlock(&rec_mu);
 
     return r;
 }
@@ -247,7 +255,7 @@ static rec_t rec_get(size_t i)
 /* waits up to ms for an event of id; its status through status */
 static bool rec_wait(int32_t id, int32_t event, int64_t ms, int32_t *status)
 {
-    int64_t end = now_ms() + ms;
+    int64_t end = time_ms() + ms;
 
     do {
         for(size_t i = 0; i < rec_count(); i++) {
@@ -260,7 +268,7 @@ static bool rec_wait(int32_t id, int32_t event, int64_t ms, int32_t *status)
         }
 
         sleep_ms(5);
-    } while(now_ms() < end);
+    } while(time_ms() < end);
 
     return false;
 }
@@ -289,24 +297,6 @@ static size_t rec_count_id(int32_t id)
     }
 
     return n;
-}
-
-
-static void sleep_ms(int64_t ms)
-{
-    struct timespec ts = {(time_t)(ms / 1000), (long)((ms % 1000) * 1000000)};
-
-    nanosleep(&ts, NULL);
-}
-
-
-static int64_t now_ms(void)
-{
-    struct timespec ts;
-
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 
@@ -444,8 +434,8 @@ static void test_s6(void) { CHECK(plc_tag_create(attrs("Big&elem_count=2000"), T
 
 /* S7, with callbacks: B's CREATED callback destroys C and creates while C's DESTROYED is still queued */
 static int32_t s7_c = 0;
-static volatile int32_t s7_rc = 0;
-static volatile bool s7_done = false;
+static atomic_i32_t s7_rc;
+static atomic_i32_t s7_done;
 
 static void s7_callback(int32_t id, int32_t event, int32_t status, void *userdata)
 {
@@ -453,10 +443,10 @@ static void s7_callback(int32_t id, int32_t event, int32_t status, void *userdat
     (void)status;
     (void)userdata;
 
-    if(event == PLCTAG_EVENT_CREATED && !s7_done) {
+    if(event == PLCTAG_EVENT_CREATED && !atomic_i32_load(&s7_done)) {
         CHECK(plc_tag_destroy(s7_c) == PLCTAG_STATUS_OK);
-        s7_rc = plc_tag_create(attrs("TestDINT"), 0);
-        s7_done = true;
+        atomic_i32_store(&s7_rc, plc_tag_create(attrs("TestDINT"), 0));
+        atomic_i32_store(&s7_done, true);
     }
 }
 
@@ -482,8 +472,8 @@ static void test_s7(void)
     CHECK(s7_c > 0);
     CHECK(plc_tag_create_ex(attrs("TestDINT"), s7_callback, NULL, 0) > 0);
 
-    for(int32_t i = 0; i < 1000 && !s7_done; i++) { sleep_ms(10); }
-    CHECK(s7_done && s7_rc == PLCTAG_ERR_NO_RESOURCES);
+    for(int32_t i = 0; i < 1000 && !atomic_i32_load(&s7_done); i++) { sleep_ms(10); }
+    CHECK(atomic_i32_load(&s7_done) && atomic_i32_load(&s7_rc) == PLCTAG_ERR_NO_RESOURCES);
 
     /* once C's DESTROYED is delivered, there is room */
     CHECK(rec_wait(s7_c, PLCTAG_EVENT_DESTROYED, TIMEOUT, NULL));
@@ -618,17 +608,17 @@ static void test_s13(void)
 
 
 /* S14: no tearing, for 30 s */
-static volatile bool s14_stop = false;
+static atomic_i32_t s14_stop;
 static int32_t s14_a = 0;
 static int32_t s14_b = 0;
 
-static void *s14_writer(void *arg)
+THREAD_FUNC(s14_writer)
 {
     uint8_t buf[40];
 
     (void)arg;
 
-    for(int32_t i = 0; !s14_stop; i++) {
+    for(int32_t i = 0; !atomic_i32_load(&s14_stop); i++) {
         for(size_t e = 0; e < 10; e++) {
             buf[e * 4] = (uint8_t)i;
             buf[e * 4 + 1] = (uint8_t)(i >> 8);
@@ -639,66 +629,66 @@ static void *s14_writer(void *arg)
         CHECK(plc_tag_write(s14_a, TIMEOUT) == PLCTAG_STATUS_OK);
     }
 
-    return NULL;
+    THREAD_RETURN;
 }
 
-static void *s14_reader(void *arg)
+THREAD_FUNC(s14_reader)
 {
     (void)arg;
 
-    while(!s14_stop) {
+    while(!atomic_i32_load(&s14_stop)) {
         CHECK(plc_tag_read(s14_b, TIMEOUT) == PLCTAG_STATUS_OK);
         for(int32_t e = 1; e < 10; e++) { CHECK(plc_tag_get_int32(s14_b, e * 4) == plc_tag_get_int32(s14_b, 0)); }
     }
 
-    return NULL;
+    THREAD_RETURN;
 }
 
-static void *s14_raw(void *arg)
+THREAD_FUNC(s14_raw)
 {
     uint8_t buf[40];
 
     (void)arg;
 
-    while(!s14_stop) {
+    while(!atomic_i32_load(&s14_stop)) {
         CHECK(plc_tag_get_raw_bytes(s14_a, 0, buf, 40) == PLCTAG_STATUS_OK);
         for(size_t e = 1; e < 10; e++) { CHECK(memcmp(buf, buf + e * 4, 4) == 0); }
     }
 
-    return NULL;
+    THREAD_RETURN;
 }
 
 static void test_s14(void)
 {
-    pthread_t threads[3];
+    thread_t threads[3];
 
     s14_a = create_sync("TestArr&elem_count=10");
     s14_b = create_sync("TestArr&elem_count=10");
 
-    CHECK(pthread_create(&threads[0], NULL, s14_writer, NULL) == 0);
-    CHECK(pthread_create(&threads[1], NULL, s14_reader, NULL) == 0);
-    CHECK(pthread_create(&threads[2], NULL, s14_raw, NULL) == 0);
+    CHECK(thread_start(&threads[0], s14_writer, NULL) == PLCTAG_STATUS_OK);
+    CHECK(thread_start(&threads[1], s14_reader, NULL) == PLCTAG_STATUS_OK);
+    CHECK(thread_start(&threads[2], s14_raw, NULL) == PLCTAG_STATUS_OK);
     sleep_ms(30000);
-    s14_stop = true;
+    atomic_i32_store(&s14_stop, true);
 
-    for(size_t i = 0; i < 3; i++) { pthread_join(threads[i], NULL); }
+    for(size_t i = 0; i < 3; i++) { CHECK(thread_join(threads[i]) == PLCTAG_STATUS_OK); }
 }
 
 
 /* S15: the first READ_COMPLETED callback calls the API */
-static volatile bool s15_in_callback = false;
-static volatile bool s15_done = false;
-static volatile bool s15_destroyed_after = false;
+static atomic_i32_t s15_in_callback;
+static atomic_i32_t s15_done;
+static atomic_i32_t s15_destroyed_after;
 
 static void s15_callback(int32_t id, int32_t event, int32_t status, void *userdata)
 {
-    if(event == PLCTAG_EVENT_DESTROYED) { s15_destroyed_after = s15_done && !s15_in_callback; }
+    if(event == PLCTAG_EVENT_DESTROYED) { atomic_i32_store(&s15_destroyed_after, atomic_i32_load(&s15_done) && !atomic_i32_load(&s15_in_callback)); }
 
     record(id, event, status, userdata);
 
-    if(event != PLCTAG_EVENT_READ_COMPLETED || s15_done) { return; }
+    if(event != PLCTAG_EVENT_READ_COMPLETED || atomic_i32_load(&s15_done)) { return; }
 
-    s15_in_callback = true;
+    atomic_i32_store(&s15_in_callback, true);
     CHECK(plc_tag_status(id) == PLCTAG_STATUS_OK);
     CHECK(plc_tag_get_int32(id, 0) == 77);
     CHECK(plc_tag_read(id, 0) == PLCTAG_STATUS_PENDING);
@@ -707,8 +697,8 @@ static void s15_callback(int32_t id, int32_t event, int32_t status, void *userda
     CHECK(plc_tag_shutdown() == PLCTAG_ERR_NOT_ALLOWED);
     CHECK(plc_tag_destroy(id) == PLCTAG_STATUS_OK);
     CHECK(plc_tag_status(id) == PLCTAG_ERR_NOT_FOUND);
-    s15_done = true;
-    s15_in_callback = false;
+    atomic_i32_store(&s15_done, true);
+    atomic_i32_store(&s15_in_callback, false);
 }
 
 static void test_s15(void)
@@ -723,7 +713,7 @@ static void test_s15(void)
     CHECK(id > 0);
     CHECK(plc_tag_read(id, 0) == PLCTAG_STATUS_PENDING);
     CHECK(rec_wait(id, PLCTAG_EVENT_DESTROYED, TIMEOUT, NULL));
-    CHECK(s15_done && s15_destroyed_after);
+    CHECK(atomic_i32_load(&s15_done) && atomic_i32_load(&s15_destroyed_after));
     CHECK(rec_last(id).event == PLCTAG_EVENT_DESTROYED);
     sleep_ms(200);
     CHECK(rec_last(id).event == PLCTAG_EVENT_DESTROYED);
@@ -731,10 +721,10 @@ static void test_s15(void)
 
 
 /* --delay-ms=2000 */
-static volatile bool s16_flag = false;
+static atomic_i32_t s16_flag;
 static int32_t s16_b_tag = 0;
-static volatile int32_t s16_b_rc = 0;
-static volatile int64_t s16_b_done_ms = 0;
+static int32_t s16_b_rc = 0;
+static int64_t s16_b_done_ms = 0;
 
 static void s16_callback(int32_t id, int32_t event, int32_t status, void *userdata)
 {
@@ -742,37 +732,37 @@ static void s16_callback(int32_t id, int32_t event, int32_t status, void *userda
     (void)status;
     (void)userdata;
 
-    if(event == PLCTAG_EVENT_DESTROYED) { s16_flag = true; }
+    if(event == PLCTAG_EVENT_DESTROYED) { atomic_i32_store(&s16_flag, true); }
 }
 
-static void *s16_reader(void *arg)
+THREAD_FUNC(s16_reader)
 {
     (void)arg;
 
     s16_b_rc = plc_tag_read(s16_b_tag, 10000);
-    s16_b_done_ms = now_ms();
+    s16_b_done_ms = time_ms();
 
-    return NULL;
+    THREAD_RETURN;
 }
 
 static void test_s16(void)
 {
     int32_t id = plc_tag_create_ex(attrs("TestDINT"), s16_callback, NULL, CREATE_TIMEOUT);
-    pthread_t b;
+    thread_t b;
     int64_t destroyed_ms = 0;
 
     CHECK(id > 0);
     CHECK(plc_tag_destroy(id) == PLCTAG_STATUS_OK);
-    CHECK(s16_flag);
+    CHECK(atomic_i32_load(&s16_flag));
     CHECK(plc_tag_status(id) == PLCTAG_ERR_NOT_FOUND);
     CHECK(plc_tag_destroy(id) == PLCTAG_ERR_NOT_FOUND);
 
     s16_b_tag = create_sync("TestDINT");
-    CHECK(pthread_create(&b, NULL, s16_reader, NULL) == 0);
+    CHECK(thread_start(&b, s16_reader, NULL) == PLCTAG_STATUS_OK);
     sleep_ms(200);
-    destroyed_ms = now_ms();
+    destroyed_ms = time_ms();
     CHECK(plc_tag_destroy(s16_b_tag) == PLCTAG_STATUS_OK);
-    pthread_join(b, NULL);
+    CHECK(thread_join(b) == PLCTAG_STATUS_OK);
     CHECK(s16_b_rc == PLCTAG_ERR_ABORT);
     CHECK(s16_b_done_ms - destroyed_ms < 500);
 }
@@ -792,13 +782,13 @@ static void test_s17(void)
 
 
 /* S18: the callback blocks on its first event, so the ring fills */
-static volatile bool s18_release = false;
+static atomic_i32_t s18_release;
 
 static void s18_callback(int32_t id, int32_t event, int32_t status, void *userdata)
 {
     record(id, event, status, userdata);
 
-    while(!s18_release) { sleep_ms(5); }
+    while(!atomic_i32_load(&s18_release)) { sleep_ms(5); }
 }
 
 static void test_s18(void)
@@ -815,7 +805,7 @@ static void test_s18(void)
         while(plc_tag_status(id) == PLCTAG_STATUS_PENDING) { sleep_ms(1); }
     }
 
-    s18_release = true;
+    atomic_i32_store(&s18_release, true);
     sleep_ms(500);
     CHECK(plc_tag_destroy(id) == PLCTAG_STATUS_OK);
 
@@ -840,15 +830,15 @@ static void test_s18(void)
 
 /* --delay-ms=2000 */
 static int32_t s19_b_tag = 0;
-static volatile int32_t s19_b_rc = 0;
+static int32_t s19_b_rc = 0;
 
-static void *s19_reader(void *arg)
+THREAD_FUNC(s19_reader)
 {
     (void)arg;
 
     s19_b_rc = plc_tag_read(s19_b_tag, 10000);
 
-    return NULL;
+    THREAD_RETURN;
 }
 
 static void test_s19(void)
@@ -856,7 +846,7 @@ static void test_s19(void)
     int32_t ids[3];
     int32_t max_id = 0;
     int32_t id = 0;
-    pthread_t b;
+    thread_t b;
 
     for(size_t i = 0; i < 3; i++) {
         ids[i] = plc_tag_create_ex(attrs("TestDINT"), record, NULL, 0);
@@ -867,10 +857,10 @@ static void test_s19(void)
     for(size_t i = 0; i < 3; i++) { CHECK(rec_wait(ids[i], PLCTAG_EVENT_CREATED, 10000, NULL)); }
 
     s19_b_tag = ids[0];
-    CHECK(pthread_create(&b, NULL, s19_reader, NULL) == 0);
+    CHECK(thread_start(&b, s19_reader, NULL) == PLCTAG_STATUS_OK);
     sleep_ms(200);
     CHECK(plc_tag_shutdown() == PLCTAG_STATUS_OK);
-    pthread_join(b, NULL);
+    CHECK(thread_join(b) == PLCTAG_STATUS_OK);
     CHECK(s19_b_rc == PLCTAG_ERR_ABORT);
 
     for(size_t i = 0; i < 3; i++) {
@@ -888,28 +878,28 @@ static void test_s19(void)
 
 
 /* --delay-ms=2000 */
-static volatile int32_t s20_b_rc = 0;
+static int32_t s20_b_rc = 0;
 
-static void *s20_creator(void *arg)
+THREAD_FUNC(s20_creator)
 {
     (void)arg;
 
     s20_b_rc = plc_tag_create_ex(attrs("TestDINT"), record, NULL, 10000);
 
-    return NULL;
+    THREAD_RETURN;
 }
 
 static void test_s20(void)
 {
     int32_t id = plc_tag_create_ex(attrs("TestDINT"), record, NULL, 0);
     int32_t status = 0;
-    pthread_t b;
+    thread_t b;
 
     CHECK(id > 0);
-    CHECK(pthread_create(&b, NULL, s20_creator, NULL) == 0);
+    CHECK(thread_start(&b, s20_creator, NULL) == PLCTAG_STATUS_OK);
     sleep_ms(200);
     CHECK(plc_tag_shutdown() == PLCTAG_STATUS_OK);
-    pthread_join(b, NULL);
+    CHECK(thread_join(b) == PLCTAG_STATUS_OK);
 
     CHECK(s20_b_rc == PLCTAG_ERR_ABORT);
     CHECK(rec_wait(id, PLCTAG_EVENT_CREATED, 0, &status) && status == PLCTAG_ERR_ABORT);
@@ -929,6 +919,11 @@ static void test_s21(void)
     CHECK(plc_tag_read(1, 0) == PLCTAG_ERR_NOT_FOUND);
     CHECK(plc_tag_write(1, 0) == PLCTAG_ERR_NOT_FOUND);
     CHECK(plc_tag_destroy(1) == PLCTAG_ERR_NOT_FOUND);
+    CHECK(plc_tag_destroy(0) == PLCTAG_ERR_NOT_FOUND); /* no callback running is cb_running 0; destroy(0) must not wait on it */
+    CHECK(plc_tag_status(-1) == PLCTAG_ERR_NOT_FOUND);
+    CHECK(plc_tag_get_int32(-1, 0) == INT32_MIN);
+    CHECK(plc_tag_get_int_attribute(-1, "version_major", -7) == -7); /* ID 0 is the library; below 0 is nothing */
+    CHECK(plc_tag_set_int_attribute(-1, "debug", 1) == PLCTAG_ERR_NOT_FOUND);
     CHECK(plc_tag_get_int32(1, 0) == INT32_MIN);
     CHECK(plc_tag_set_int32(1, 0, 5) == PLCTAG_ERR_NOT_FOUND);
     CHECK(plc_tag_decode_error(PLCTAG_ERR_NOT_FOUND) != NULL);
@@ -1043,7 +1038,7 @@ static void test_s24(void)
 /* the server starts 3 s after the create, refusing connections for its first second */
 static void test_s25(void)
 {
-    int64_t start = now_ms();
+    int64_t start = time_ms();
     int32_t id = plc_tag_create_ex(attrs("TestDINT"), record, NULL, 0);
     int32_t status = PLCTAG_STATUS_PENDING;
 
@@ -1052,7 +1047,7 @@ static void test_s25(void)
     sleep_ms(3000);
     server_cmd("start", 0);
 
-    CHECK(rec_wait(id, PLCTAG_EVENT_CREATED, start + 3000 + RETRY_MS + 2000 - now_ms(), &status));
+    CHECK(rec_wait(id, PLCTAG_EVENT_CREATED, start + 3000 + RETRY_MS + 2000 - time_ms(), &status));
     CHECK(status == PLCTAG_STATUS_OK);
 }
 
@@ -1111,43 +1106,43 @@ static void test_s29(void)
 
 
 static int32_t s30_id = 0;
-static volatile bool s30_stop = false;
-static volatile int32_t s30_reads = 0;
+static atomic_i32_t s30_stop;
+static atomic_i32_t s30_reads;
 
-static void *s30_reader(void *arg)
+THREAD_FUNC(s30_reader)
 {
     (void)arg;
 
-    while(!s30_stop) {
+    while(!atomic_i32_load(&s30_stop)) {
         CHECK(plc_tag_read(s30_id, 10000) == PLCTAG_STATUS_OK);
-        s30_reads++;
+        atomic_i32_add(&s30_reads, 1);
     }
 
-    return NULL;
+    THREAD_RETURN;
 }
 
 /* reads go on while the server is killed and, 2 s later, restarted; every read must succeed */
 static void test_s30(void)
 {
-    pthread_t reader;
+    thread_t reader;
     int32_t after = 0;
     int64_t end = 0;
 
     s30_id = create_sync("TestDINT");
-    CHECK(pthread_create(&reader, NULL, s30_reader, NULL) == 0);
+    CHECK(thread_start(&reader, s30_reader, NULL) == PLCTAG_STATUS_OK);
 
     sleep_ms(500);
     server_cmd("stop", 0);
     sleep_ms(2000);
     server_cmd("start", 0);
 
-    after = s30_reads;
-    end = now_ms() + 15000;
-    while(s30_reads < after + 10 && now_ms() < end) { sleep_ms(10); }
+    after = atomic_i32_load(&s30_reads);
+    end = time_ms() + 15000;
+    while(atomic_i32_load(&s30_reads) < after + 10 && time_ms() < end) { sleep_ms(10); }
 
-    s30_stop = true;
-    CHECK(pthread_join(reader, NULL) == 0);
-    CHECK(s30_reads >= after + 10);
+    atomic_i32_store(&s30_stop, true);
+    CHECK(thread_join(reader) == PLCTAG_STATUS_OK);
+    CHECK(atomic_i32_load(&s30_reads) >= after + 10);
 }
 
 

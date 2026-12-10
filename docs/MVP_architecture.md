@@ -92,6 +92,8 @@ A6. No tag pointer outlives an unlock. Code holding the lock may keep a `tag_t *
 
 A8. IDs: `lib.next_id` starts at a random positive value the first time the library starts in this load, and is never reset. A new ID is the next value, wrapping from `INT32_MAX` to 1, skipping any value `find()` returns (R13).
 
+Every public call that takes a tag ID checks it first, before the lock or any other work: an ID of 0 or below returns at once with the call's error value (`PLCTAG_ERR_NOT_FOUND`, or the getter's error value). The attribute calls use ID 0 for the library, so they return at once only for an ID below 0.
+
 A9. The tag count is derived, not kept: tags on the list plus `DESTROYED` entries in the ring. A create when it reaches `MVP_MAX_TAGS` returns `PLCTAG_ERR_NO_RESOURCES` (M5).
 
 ## Operations
@@ -497,7 +499,7 @@ A26. No platform layer: the old `platform.h` is not used. The code calls the OS 
 | Mutex (A27) | `mutex_t`, `MUTEX_INIT`, `mutex_lock()`, `mutex_unlock()` | `pthread_mutex_t`, `PTHREAD_MUTEX_INITIALIZER` | `SRWLOCK`, `SRWLOCK_INIT` |
 | Condition variable | `cond_t`, `cond_init()`, `cond_wait_ms()`, `cond_broadcast()` | `pthread_cond_t`. Linux and BSD: `CLOCK_MONOTONIC` through a condattr, `pthread_cond_timedwait()`. macOS: `pthread_cond_timedwait_relative_np()` | `CONDITION_VARIABLE`, `SleepConditionVariableSRW()` |
 | Thread | `thread_t`, `thread_start()`, `thread_join()` | `pthread_create()`, `pthread_join()` | `CreateThread()`, `WaitForSingleObject()`, `CloseHandle()` |
-| Thread-local name (A1) | `#define THREAD_LOCAL` | `_Thread_local` | `__declspec(thread)` |
+| Thread-local name (A1) | `#define THREAD_LOCAL` | `_Thread_local` | `__declspec(thread)` under MSVC; `_Thread_local` under MinGW, which ignores the `__declspec` |
 | Memory | `mem_alloc()` (zeroed), `mem_free()` | `calloc()`, `free()` | same |
 | Time | `time_ms()` | `clock_gettime(CLOCK_MONOTONIC)` | `GetTickCount64()` |
 | Line IDs for macros | `LINE_ID(base)` | token paste with `__LINE__` | same |

@@ -232,14 +232,26 @@ extern int32_t plc_tag_create_ex(const char *attrib_str, tag_callback_t fn, void
 }
 
 
-extern int32_t plc_tag_read(int32_t id, int32_t timeout) { return op_impl(id, timeout, false); }
+extern int32_t plc_tag_read(int32_t id, int32_t timeout)
+{
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return op_impl(id, timeout, false);
+}
 
 
-extern int32_t plc_tag_write(int32_t id, int32_t timeout) { return op_impl(id, timeout, true); }
+extern int32_t plc_tag_write(int32_t id, int32_t timeout)
+{
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return op_impl(id, timeout, true);
+}
 
 
 extern int32_t plc_tag_status(int32_t id)
 {
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
     tag_t *t = NULL;
 
@@ -260,6 +272,8 @@ extern int32_t plc_tag_status(int32_t id)
 
 extern int32_t plc_tag_abort(int32_t id)
 {
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
 
     critical_block(&lib.mu) {
@@ -275,6 +289,8 @@ extern int32_t plc_tag_abort(int32_t id)
 /* returns once DESTROYED has been delivered, except on the callback thread, which would wait on itself (A21) */
 extern int32_t plc_tag_destroy(int32_t id)
 {
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
     tag_t *t = NULL;
 
@@ -296,6 +312,8 @@ extern int32_t plc_tag_destroy(int32_t id)
 
 extern int32_t plc_tag_get_size(int32_t id)
 {
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
     tag_t *t = NULL;
 
@@ -364,6 +382,8 @@ extern int32_t plc_tag_shutdown(void)
 
 extern int32_t plc_tag_get_int_attribute(int32_t id, const char *attrib_name, int32_t default_value)
 {
+    if(id < 0) { return default_value; }
+
     int64_t value = 0;
 
     if(get_attr(id, attrib_name, &value) != PLCTAG_STATUS_OK || value < INT32_MIN || value > INT32_MAX) {
@@ -376,6 +396,8 @@ extern int32_t plc_tag_get_int_attribute(int32_t id, const char *attrib_name, in
 
 extern int64_t plc_tag_get_int64_attribute(int32_t id, const char *attrib_name, int64_t default_value)
 {
+    if(id < 0) { return default_value; }
+
     int64_t value = 0;
 
     return get_attr(id, attrib_name, &value) == PLCTAG_STATUS_OK ? value : default_value;
@@ -385,6 +407,8 @@ extern int64_t plc_tag_get_int64_attribute(int32_t id, const char *attrib_name, 
 /* only the library's debug level can be set */
 extern int32_t plc_tag_set_int_attribute(int32_t id, const char *attrib_name, int32_t new_value)
 {
+    if(id < 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
     attr_id_t attr = attrib_name ? attr_find(byte_slice_make((uint8_t *)(uintptr_t)attrib_name, (int32_t)strlen(attrib_name)))
                                  : ATTR_NONE;
@@ -408,6 +432,8 @@ extern int32_t plc_tag_set_int_attribute(int32_t id, const char *attrib_name, in
 extern int32_t plc_tag_create_from_tag(int32_t src_tag_id, const char *attrib_str, tag_callback_t fn, void *userdata,
                                        int32_t timeout)
 {
+    if(src_tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     (void)src_tag_id;
     (void)attrib_str;
     (void)fn;
@@ -418,6 +444,8 @@ extern int32_t plc_tag_create_from_tag(int32_t src_tag_id, const char *attrib_st
 
 extern int32_t plc_tag_register_callback(int32_t tag_id, void (*fn)(int32_t tag_id, int32_t event, int32_t status))
 {
+    if(tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     (void)tag_id;
     (void)fn;
     return PLCTAG_ERR_NOT_IMPLEMENTED;
@@ -425,6 +453,8 @@ extern int32_t plc_tag_register_callback(int32_t tag_id, void (*fn)(int32_t tag_
 
 extern int32_t plc_tag_register_callback_ex(int32_t tag_id, tag_callback_t fn, void *userdata)
 {
+    if(tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     (void)tag_id;
     (void)fn;
     (void)userdata;
@@ -433,6 +463,8 @@ extern int32_t plc_tag_register_callback_ex(int32_t tag_id, tag_callback_t fn, v
 
 extern int32_t plc_tag_unregister_callback(int32_t tag_id)
 {
+    if(tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     (void)tag_id;
     return PLCTAG_ERR_NOT_IMPLEMENTED;
 }
@@ -460,18 +492,24 @@ extern int32_t plc_tag_get_debug_module_level(plctag_debug_module_t module)
 
 extern int32_t plc_tag_lock(int32_t tag)
 {
+    if(tag <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     (void)tag;
     return PLCTAG_ERR_NOT_IMPLEMENTED;
 }
 
 extern int32_t plc_tag_unlock(int32_t tag)
 {
+    if(tag <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     (void)tag;
     return PLCTAG_ERR_NOT_IMPLEMENTED;
 }
 
 extern int32_t plc_tag_set_size(int32_t tag, int32_t new_size)
 {
+    if(tag <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     (void)tag;
     (void)new_size;
     return PLCTAG_ERR_NOT_IMPLEMENTED;
@@ -479,6 +517,8 @@ extern int32_t plc_tag_set_size(int32_t tag, int32_t new_size)
 
 extern int32_t plc_tag_get_bit(int32_t tag, int32_t offset_bit)
 {
+    if(tag <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     (void)tag;
     (void)offset_bit;
     return PLCTAG_ERR_NOT_IMPLEMENTED;
@@ -486,6 +526,8 @@ extern int32_t plc_tag_get_bit(int32_t tag, int32_t offset_bit)
 
 extern int32_t plc_tag_set_bit(int32_t tag, int32_t offset_bit, int32_t val)
 {
+    if(tag <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     (void)tag;
     (void)offset_bit;
     (void)val;
@@ -494,6 +536,8 @@ extern int32_t plc_tag_set_bit(int32_t tag, int32_t offset_bit, int32_t val)
 
 extern int32_t plc_tag_get_string(int32_t tag_id, int32_t string_start_offset, char *buffer, int32_t buffer_length)
 {
+    if(tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     (void)tag_id;
     (void)string_start_offset;
     (void)buffer;
@@ -503,6 +547,8 @@ extern int32_t plc_tag_get_string(int32_t tag_id, int32_t string_start_offset, c
 
 extern int32_t plc_tag_set_string(int32_t tag_id, int32_t string_start_offset, const char *string_val)
 {
+    if(tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     (void)tag_id;
     (void)string_start_offset;
     (void)string_val;
@@ -511,6 +557,8 @@ extern int32_t plc_tag_set_string(int32_t tag_id, int32_t string_start_offset, c
 
 extern int32_t plc_tag_get_string_length(int32_t tag_id, int32_t string_start_offset)
 {
+    if(tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     (void)tag_id;
     (void)string_start_offset;
     return PLCTAG_ERR_NOT_IMPLEMENTED;
@@ -518,6 +566,8 @@ extern int32_t plc_tag_get_string_length(int32_t tag_id, int32_t string_start_of
 
 extern int32_t plc_tag_get_string_capacity(int32_t tag_id, int32_t string_start_offset)
 {
+    if(tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     (void)tag_id;
     (void)string_start_offset;
     return PLCTAG_ERR_NOT_IMPLEMENTED;
@@ -525,6 +575,8 @@ extern int32_t plc_tag_get_string_capacity(int32_t tag_id, int32_t string_start_
 
 extern int32_t plc_tag_get_string_total_length(int32_t tag_id, int32_t string_start_offset)
 {
+    if(tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     (void)tag_id;
     (void)string_start_offset;
     return PLCTAG_ERR_NOT_IMPLEMENTED;
@@ -532,6 +584,8 @@ extern int32_t plc_tag_get_string_total_length(int32_t tag_id, int32_t string_st
 
 extern int32_t plc_tag_get_byte_array_attribute(int32_t tag, const char *attrib_name, uint8_t *buffer, int32_t buffer_length)
 {
+    if(tag <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     (void)tag;
     (void)attrib_name;
     (void)buffer;
@@ -541,6 +595,8 @@ extern int32_t plc_tag_get_byte_array_attribute(int32_t tag, const char *attrib_
 
 extern int32_t plc_tag_get_attribute_size(int32_t tag, const char *attrib_name)
 {
+    if(tag <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     (void)tag;
     (void)attrib_name;
     return PLCTAG_ERR_NOT_IMPLEMENTED;
@@ -553,6 +609,8 @@ extern int32_t plc_tag_get_attribute_size(int32_t tag, const char *attrib_name)
 
 extern uint64_t plc_tag_get_uint64(int32_t id, int32_t offset)
 {
+    if(id <= 0) { return UINT64_MAX; }
+
     uint64_t v = 0;
 
     return get_le(id, offset, 8, &v) == PLCTAG_STATUS_OK ? v : UINT64_MAX;
@@ -561,6 +619,8 @@ extern uint64_t plc_tag_get_uint64(int32_t id, int32_t offset)
 
 extern int64_t plc_tag_get_int64(int32_t id, int32_t offset)
 {
+    if(id <= 0) { return INT64_MIN; }
+
     uint64_t v = 0;
 
     return get_le(id, offset, 8, &v) == PLCTAG_STATUS_OK ? (int64_t)v : INT64_MIN;
@@ -569,6 +629,8 @@ extern int64_t plc_tag_get_int64(int32_t id, int32_t offset)
 
 extern uint32_t plc_tag_get_uint32(int32_t id, int32_t offset)
 {
+    if(id <= 0) { return UINT32_MAX; }
+
     uint64_t v = 0;
 
     return get_le(id, offset, 4, &v) == PLCTAG_STATUS_OK ? (uint32_t)v : UINT32_MAX;
@@ -577,6 +639,8 @@ extern uint32_t plc_tag_get_uint32(int32_t id, int32_t offset)
 
 extern int32_t plc_tag_get_int32(int32_t id, int32_t offset)
 {
+    if(id <= 0) { return INT32_MIN; }
+
     uint64_t v = 0;
 
     return get_le(id, offset, 4, &v) == PLCTAG_STATUS_OK ? (int32_t)(uint32_t)v : INT32_MIN;
@@ -585,6 +649,8 @@ extern int32_t plc_tag_get_int32(int32_t id, int32_t offset)
 
 extern uint16_t plc_tag_get_uint16(int32_t id, int32_t offset)
 {
+    if(id <= 0) { return UINT16_MAX; }
+
     uint64_t v = 0;
 
     return get_le(id, offset, 2, &v) == PLCTAG_STATUS_OK ? (uint16_t)v : UINT16_MAX;
@@ -593,6 +659,8 @@ extern uint16_t plc_tag_get_uint16(int32_t id, int32_t offset)
 
 extern int16_t plc_tag_get_int16(int32_t id, int32_t offset)
 {
+    if(id <= 0) { return INT16_MIN; }
+
     uint64_t v = 0;
 
     return get_le(id, offset, 2, &v) == PLCTAG_STATUS_OK ? (int16_t)(uint16_t)v : INT16_MIN;
@@ -601,6 +669,8 @@ extern int16_t plc_tag_get_int16(int32_t id, int32_t offset)
 
 extern uint8_t plc_tag_get_uint8(int32_t id, int32_t offset)
 {
+    if(id <= 0) { return UINT8_MAX; }
+
     uint64_t v = 0;
 
     return get_le(id, offset, 1, &v) == PLCTAG_STATUS_OK ? (uint8_t)v : UINT8_MAX;
@@ -609,6 +679,8 @@ extern uint8_t plc_tag_get_uint8(int32_t id, int32_t offset)
 
 extern int8_t plc_tag_get_int8(int32_t id, int32_t offset)
 {
+    if(id <= 0) { return INT8_MIN; }
+
     uint64_t v = 0;
 
     return get_le(id, offset, 1, &v) == PLCTAG_STATUS_OK ? (int8_t)(uint8_t)v : INT8_MIN;
@@ -618,6 +690,8 @@ extern int8_t plc_tag_get_int8(int32_t id, int32_t offset)
 /* the release library's error value for the float getters */
 extern double plc_tag_get_float64(int32_t id, int32_t offset)
 {
+    if(id <= 0) { return DBL_MIN; }
+
     uint64_t v = 0;
     double d = DBL_MIN;
 
@@ -629,6 +703,8 @@ extern double plc_tag_get_float64(int32_t id, int32_t offset)
 
 extern float plc_tag_get_float32(int32_t id, int32_t offset)
 {
+    if(id <= 0) { return FLT_MIN; }
+
     uint64_t v = 0;
     uint32_t bits = 0;
     float f = FLT_MIN;
@@ -642,32 +718,74 @@ extern float plc_tag_get_float32(int32_t id, int32_t offset)
 }
 
 
-extern int32_t plc_tag_set_uint64(int32_t id, int32_t offset, uint64_t val) { return set_le(id, offset, 8, val); }
+extern int32_t plc_tag_set_uint64(int32_t id, int32_t offset, uint64_t val)
+{
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return set_le(id, offset, 8, val);
+}
 
 
-extern int32_t plc_tag_set_int64(int32_t id, int32_t offset, int64_t val) { return set_le(id, offset, 8, (uint64_t)val); }
+extern int32_t plc_tag_set_int64(int32_t id, int32_t offset, int64_t val)
+{
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return set_le(id, offset, 8, (uint64_t)val);
+}
 
 
-extern int32_t plc_tag_set_uint32(int32_t id, int32_t offset, uint32_t val) { return set_le(id, offset, 4, val); }
+extern int32_t plc_tag_set_uint32(int32_t id, int32_t offset, uint32_t val)
+{
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return set_le(id, offset, 4, val);
+}
 
 
-extern int32_t plc_tag_set_int32(int32_t id, int32_t offset, int32_t val) { return set_le(id, offset, 4, (uint32_t)val); }
+extern int32_t plc_tag_set_int32(int32_t id, int32_t offset, int32_t val)
+{
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return set_le(id, offset, 4, (uint32_t)val);
+}
 
 
-extern int32_t plc_tag_set_uint16(int32_t id, int32_t offset, uint16_t val) { return set_le(id, offset, 2, val); }
+extern int32_t plc_tag_set_uint16(int32_t id, int32_t offset, uint16_t val)
+{
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return set_le(id, offset, 2, val);
+}
 
 
-extern int32_t plc_tag_set_int16(int32_t id, int32_t offset, int16_t val) { return set_le(id, offset, 2, (uint16_t)val); }
+extern int32_t plc_tag_set_int16(int32_t id, int32_t offset, int16_t val)
+{
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return set_le(id, offset, 2, (uint16_t)val);
+}
 
 
-extern int32_t plc_tag_set_uint8(int32_t id, int32_t offset, uint8_t val) { return set_le(id, offset, 1, val); }
+extern int32_t plc_tag_set_uint8(int32_t id, int32_t offset, uint8_t val)
+{
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return set_le(id, offset, 1, val);
+}
 
 
-extern int32_t plc_tag_set_int8(int32_t id, int32_t offset, int8_t val) { return set_le(id, offset, 1, (uint8_t)val); }
+extern int32_t plc_tag_set_int8(int32_t id, int32_t offset, int8_t val)
+{
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return set_le(id, offset, 1, (uint8_t)val);
+}
 
 
 extern int32_t plc_tag_set_float64(int32_t id, int32_t offset, double val)
 {
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     uint64_t bits = 0;
 
     memcpy(&bits, &val, sizeof(bits));
@@ -678,6 +796,8 @@ extern int32_t plc_tag_set_float64(int32_t id, int32_t offset, double val)
 
 extern int32_t plc_tag_set_float32(int32_t id, int32_t offset, float val)
 {
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     uint32_t bits = 0;
 
     memcpy(&bits, &val, sizeof(bits));
@@ -688,6 +808,8 @@ extern int32_t plc_tag_set_float32(int32_t id, int32_t offset, float val)
 
 extern int32_t plc_tag_get_raw_bytes(int32_t id, int32_t offset, uint8_t *buffer, int32_t buffer_length)
 {
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     if(!buffer) { return PLCTAG_ERR_NULL_PTR; }
 
     return tag_read_bytes(id, offset, buffer, buffer_length);
@@ -696,6 +818,8 @@ extern int32_t plc_tag_get_raw_bytes(int32_t id, int32_t offset, uint8_t *buffer
 
 extern int32_t plc_tag_set_raw_bytes(int32_t id, int32_t offset, uint8_t *buffer, int32_t buffer_length)
 {
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
     if(!buffer) { return PLCTAG_ERR_NULL_PTR; }
 
     return tag_write_bytes(id, offset, buffer, buffer_length);

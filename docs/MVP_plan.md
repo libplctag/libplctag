@@ -127,6 +127,13 @@ Gate: all pass on macOS and Linux.
 
 Gate: the full suite passes on macOS, Linux and Windows; TSan reports nothing.
 
+Done:
+
+- `src/tests/mvp/mvp_stress.c` holds X1 to X5; X4 has the ctest label `long` (`ctest -LE long` leaves it out).
+- The S and W programs use the `native.h` threads, mutex, atomics and time instead of POSIX threads, so all test programs build for Windows.
+- X1 found `plc_tag_destroy(0)` waiting forever; fixed (completed_fixes.md).
+- A MinGW cross-build found `THREAD_LOCAL` ignored under MinGW; fixed. Windows builds have been cross-compiled with MinGW only, not run; the Windows runs are open.
+
 ## Phase 9: Existing tests, tools and examples
 
 | Work | Result |
