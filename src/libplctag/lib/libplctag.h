@@ -327,15 +327,13 @@ LIB_EXPORT int32_t plc_tag_create_from_tag(int32_t src_tag_id, const char *attri
  * call this function before unloading the library or terminating. Most OSes cleanly
  * recover all system resources when a process terminates, so this may not be necessary.
  *
- * @warning THIS IS NOT THREAD SAFE! Do not call this if multiple threads are running
- *          against the library. Close all tags first with plc_tag_destroy() and ensure
- *          that nothing can call any library functions until this function returns.
+ * Safe from any thread at any time.  Destroys every tag (each gets DESTROYED as its last callback), stops the
+ * library threads and frees everything.  A later create starts the library again.
  *
- * @note Normally you do not need to call this function. This is only for certain
- *       wrappers or operating environments that prevent normal exit handlers from working.
+ * @return PLCTAG_STATUS_OK; PLCTAG_ERR_BUSY while another shutdown runs; PLCTAG_ERR_NOT_ALLOWED from a callback.
  */
 
-LIB_EXPORT void plc_tag_shutdown(void);
+LIB_EXPORT int32_t plc_tag_shutdown(void);
 
 
 /**

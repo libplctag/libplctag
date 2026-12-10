@@ -9,7 +9,7 @@ Every requirement (R, LS, M, function rows) and every design facet (A) has at le
 | Prefix | Kind | How it runs |
 |---|---|---|
 | U | Unit | One program `mvp_unit.c` that `#include`s `lib.c`, `io.c` and `cip.c` and calls their static functions directly. No threads, no network. Exits non-zero on the first failure. |
-| S | System | One small program per test, using only the public API, against `ab_server` on 127.0.0.1. Exits 0 on pass. A runner script starts `ab_server` with the flags the test names and stops it after. |
+| S | System | One program, `mvp_system <test> <port>`, with one function per test, using only the public API, against `ab_server` on 127.0.0.1. Exits 0 on pass. A runner script starts `ab_server` with the flags the test names and stops it after. |
 | W | White-box system | As S, but `#include`s the library sources to read `lib` (connection list, counters, state). |
 | X | Stress | Debug build (A27 checks on), once with ASan and UBSan, once with TSan. A watchdog fails the test if it has not finished in time, which is how a deadlock or livelock shows. |
 

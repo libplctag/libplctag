@@ -17,8 +17,13 @@ add_subdirectory("alloc_count")
 add_subdirectory("test_ab_server_framing")
 add_subdirectory("test_modbus_server_framing")
 
-# Everything below links the library; skipped until the MVP library has sources.
+# the MVP system tests link the MVP library
 if(TARGET plctag_static)
+    add_subdirectory("mvp")
+endif()
+
+# Everything below was written for the old library; off until MVP Phase 9.
+if(TARGET plctag_static AND LIBPLCTAG_MVP_OLD_TARGETS)
     add_subdirectory("stress_api_lock")
     add_subdirectory("stress_rc_mem")
     add_subdirectory("stress_test")

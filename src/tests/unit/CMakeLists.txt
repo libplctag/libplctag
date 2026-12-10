@@ -69,8 +69,8 @@ set(MOCK_DEFINITIONS
 
 # add_test(NAME unit_test_fo_classify COMMAND test_fo_classify)
 
-# ponytail: tests that link the library are skipped until the MVP library has sources.
-if(TARGET plctag_static)
+# ponytail: tests written for the old library; off until MVP Phase 9.
+if(TARGET plctag_static AND LIBPLCTAG_MVP_OLD_TARGETS)
 
 # test_cpp_api: the public header compiles as C++ and links against the C library.
 add_executable(test_cpp_api test_cpp_api.cpp)
@@ -315,7 +315,7 @@ target_include_directories(test_byte_slice PRIVATE
 # because the library's own socket shim is internal, so it is skipped on Windows.
 set(EXTRA_UNIT_TESTS "")
 
-if(NOT WIN32 AND TARGET plctag_static)
+if(NOT WIN32 AND TARGET plctag_static AND LIBPLCTAG_MVP_OLD_TARGETS)
     add_executable(test_eip_response_validation test_eip_response_validation.c)
 
     target_include_directories(test_eip_response_validation PRIVATE
@@ -457,7 +457,7 @@ endif()
 
 # Create a convenient `make unit_tests` target
 set(UNIT_TESTS_NEEDING_LIBRARY "")
-if(TARGET plctag_static)
+if(TARGET plctag_static AND LIBPLCTAG_MVP_OLD_TARGETS)
     set(UNIT_TESTS_NEEDING_LIBRARY test_cpp_api test_tag_name_bounds)
 endif()
 

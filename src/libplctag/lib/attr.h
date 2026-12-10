@@ -38,6 +38,7 @@
  * no lock, no allocation, no state.  Values are returned as slices into the string, which must outlive them.
  */
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include <libplctag/lib/libplctag.h>
@@ -68,3 +69,6 @@ extern plctag_error_code_t attr_check(const char *attrs);
  */
 extern plctag_error_code_t attr_get_int(const char *attrs, attr_id_t id, int64_t *out);
 extern plctag_error_code_t attr_get_str(const char *attrs, attr_id_t id, byte_slice_t *out);
+
+/* true when the string names id; for an INT whose default must not be applied when absent (debug) */
+extern bool attr_present(const char *attrs, attr_id_t id);

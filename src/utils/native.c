@@ -45,6 +45,8 @@
 
 THREAD_LOCAL bool lib_lock_held = false;
 atomic_i32_t mem_live_count = 0;
+atomic_i32_t thread_start_fail_in = 0;
+atomic_i32_t thread_join_delay_ms = 0;
 
 
 /*
@@ -124,6 +126,11 @@ extern void cond_broadcast(cond_t *c)
 
 extern plctag_error_code_t thread_start(thread_t *t, thread_func_t func, void *arg)
 {
+    if(atomic_i32_load(&thread_start_fail_in) > 0) {
+        atomic_i32_add(&thread_start_fail_in, -1);
+        if(atomic_i32_load(&thread_start_fail_in) == 0) { return PLCTAG_ERR_THREAD_CREATE; }
+    }
+
 #ifdef _WIN32
     *t = CreateThread(NULL, 0, func, arg, 0, NULL);
     if(*t == NULL) { return PLCTAG_ERR_THREAD_CREATE; }
@@ -137,6 +144,8 @@ extern plctag_error_code_t thread_start(thread_t *t, thread_func_t func, void *a
 
 extern plctag_error_code_t thread_join(thread_t t)
 {
+    sleep_ms(atomic_i32_load(&thread_join_delay_ms));
+
 #ifdef _WIN32
     DWORD rc = WaitForSingleObject(t, INFINITE);
 
@@ -164,3 +173,18 @@ extern int64_t time_ms(void)
 #endif
 }
 
+
+extern void sleep_ms(int64_t ms)
+{
+    if(ms <= 0) { return; }
+
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts;
+
+    ts.tv_sec = (time_t)(ms / 1000);
+    ts.tv_nsec = (long)((ms % 1000) * 1000000);
+    while(nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+#endif
+}

@@ -264,6 +264,29 @@ extern void io_close_all_locked(void)
 }
 
 
+/* Windows needs WSAStartup() before any socket call; the IO thread makes every socket (A26) */
+extern void io_run_locked(mutex_t *mu, bool (*running)(void))
+{
+#ifdef _WIN32
+    WSADATA wsa;
+
+    if(WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { pdebug(DEBUG_ERROR, 0, "WSAStartup() failed."); }
+#endif
+
+    pdebug(DEBUG_INFO, 0, "IO thread running.");
+
+    while(running()) { io_pass_locked(mu); }
+
+    io_close_all_locked();
+
+#ifdef _WIN32
+    WSACleanup();
+#endif
+
+    pdebug(DEBUG_INFO, 0, "IO thread done.");
+}
+
+
 /*
  * Setup steps (A12).
  */

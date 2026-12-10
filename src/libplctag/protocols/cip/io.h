@@ -38,6 +38,8 @@
  * library lock; io_pass_locked() releases it only around poll().
  */
 
+#include <stdbool.h>
+
 #include <libplctag/lib/libplctag.h>
 #include <utils/native.h>
 
@@ -58,3 +60,6 @@ extern void io_pass_locked(mutex_t *mu);
 
 /* closes and frees every connection; at shutdown, after the last pass */
 extern void io_close_all_locked(void);
+
+/* the IO thread's loop (A16): passes while running() is true, then closes every connection */
+extern void io_run_locked(mutex_t *mu, bool (*running)(void));

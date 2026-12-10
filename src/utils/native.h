@@ -116,6 +116,10 @@ extern THREAD_LOCAL bool lib_lock_held;
 /* live allocations made by mem_alloc() and not yet freed; tests read it to find leaks */
 extern atomic_i32_t mem_live_count;
 
+/* test hooks (W4): the thread_start() call that counts this down to 0 fails; thread_join() sleeps this long first */
+extern atomic_i32_t thread_start_fail_in;
+extern atomic_i32_t thread_join_delay_ms;
+
 
 extern plctag_error_code_t cond_init(cond_t *c);
 extern plctag_error_code_t cond_wait_ms(cond_t *c, mutex_t *m, int64_t timeout_ms);
@@ -125,6 +129,7 @@ extern plctag_error_code_t thread_start(thread_t *t, thread_func_t func, void *a
 extern plctag_error_code_t thread_join(thread_t t);
 
 extern int64_t time_ms(void);
+extern void sleep_ms(int64_t ms);
 
 
 static inline int32_t atomic_i32_load(atomic_i32_t *a)

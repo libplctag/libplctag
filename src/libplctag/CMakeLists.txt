@@ -105,12 +105,6 @@ if(CLANG_TIDY_EXE AND libplctag_MVP_C_SRCS)
         COMMENT "clang-tidy brace check on the library sources")
 endif()
 
-# ponytail: lib.c has the whole public API only at the end of MVP Phase 6, which sets this ON.  Until then the
-# library, and every target that links it, is skipped; the MVP unit tests compile the sources directly.
-set(libplctag_MVP_API_COMPLETE OFF)
-if(NOT libplctag_MVP_API_COMPLETE)
-    message(STATUS "libplctag: the MVP public API is not complete yet.  The library, and every target that links it, is skipped.")
-else()
 
 
 macro(print_all_ar_link_variables)
@@ -211,8 +205,6 @@ if(LIBPLCTAG_ENABLE_COVERAGE)
         target_compile_options(plctag_static PRIVATE --coverage)
         target_link_options(plctag_static PUBLIC --coverage)
     endif()
-endif()
-
 endif()
 
 # make sure the .h file is in the output directory

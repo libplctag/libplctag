@@ -44,10 +44,14 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <libplctag/lib/attr.h>
 #include <libplctag/lib/libplctag.h>
 #include <libplctag/lib/mvp_limits.h>
 #include <libplctag/lib/tag.h>
 #include <libplctag/lib/version.h>
+#include <libplctag/protocols/cip/cip.h>
+#include <libplctag/protocols/cip/cip_ops.h>
+#include <libplctag/protocols/cip/io.h>
 #include <utils/byte_slice.h>
 #include <utils/bytes.h>
 #include <utils/debug.h>
@@ -56,6 +60,9 @@
 
 /* the reserve at the end of the ring: EVENTS_LOST and DESTROYED for each possible tag (A15) */
 #define RING_RESERVE (2 * MVP_MAX_TAGS)
+
+/* the longest single condition wait; every waiter checks its condition again after each wake (A4) */
+#define WAIT_SLICE_MS (1000)
 
 typedef enum { LIB_STOPPED = 0, LIB_RUNNING, LIB_SHUTTING_DOWN } lib_state_t;
 
@@ -79,6 +86,8 @@ typedef struct {
     int32_t next_id;    /* never reset (A8) */
     int32_t cb_running; /* the ID whose callback is running; 0: none (A21) */
     lib_state_t state;
+    thread_t io_thread; /* set by start; joined by shutdown */
+    thread_t cb_thread;
     bool initialized; /* cv and next_id set up, once per load (A24) */
 } lib_t;
 
@@ -87,6 +96,9 @@ typedef plctag_error_code_t (*cond_wait_fn_t)(cond_t *c, mutex_t *m, int64_t tim
 
 
 static lib_t lib = {.mu = MUTEX_INIT};
+
+/* true on the IO and callback threads, where a call that waits could wait on itself (A1, R9) */
+static THREAD_LOCAL bool on_lib_thread = false;
 
 static const struct {
     int32_t code;
@@ -136,6 +148,14 @@ static const struct {
 };
 
 
+static plctag_error_code_t check_timeout(int32_t timeout);
+static int32_t create_impl(const char *attrs, tag_callback_t fn, void *userdata, int32_t timeout);
+static int32_t op_impl(int32_t id, int32_t timeout, bool write);
+static plctag_error_code_t get_attr(int32_t id, const char *name, int64_t *out);
+static plctag_error_code_t start_locked(void);
+static bool running_locked(void);
+THREAD_FUNC(io_thread_main);
+THREAD_FUNC(cb_thread_main);
 static plctag_error_code_t init_once_locked(void);
 static tag_t *find_locked(int32_t id);
 static void link_locked(tag_t *t);
@@ -194,6 +214,337 @@ extern void plc_tag_set_debug_level(int32_t debug_level)
 
 
 extern int32_t plc_tag_get_debug_level(void) { return (int32_t)debug_get_level(); }
+
+
+/*
+ * Tag calls (A18 to A22).
+ */
+
+extern int32_t plc_tag_create(const char *attrib_str, int32_t timeout)
+{
+    return create_impl(attrib_str, NULL, NULL, timeout);
+}
+
+
+extern int32_t plc_tag_create_ex(const char *attrib_str, tag_callback_t fn, void *userdata, int32_t timeout)
+{
+    return create_impl(attrib_str, fn, userdata, timeout);
+}
+
+
+extern int32_t plc_tag_read(int32_t id, int32_t timeout) { return op_impl(id, timeout, false); }
+
+
+extern int32_t plc_tag_write(int32_t id, int32_t timeout) { return op_impl(id, timeout, true); }
+
+
+extern int32_t plc_tag_status(int32_t id)
+{
+    int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    tag_t *t = NULL;
+
+    critical_block(&lib.mu) {
+        t = find_locked(id);
+        if(!t) {
+            rc = PLCTAG_ERR_NOT_FOUND;
+        } else {
+            rc = t->op ? PLCTAG_STATUS_PENDING : t->last_rc;
+        }
+    } else {
+        pdebug(DEBUG_ERROR, id, "Unable to take the library lock.");
+    }
+
+    return rc;
+}
+
+
+extern int32_t plc_tag_abort(int32_t id)
+{
+    int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
+
+    critical_block(&lib.mu) {
+        rc = abort_locked(id);
+    } else {
+        pdebug(DEBUG_ERROR, id, "Unable to take the library lock.");
+    }
+
+    return rc;
+}
+
+
+/* returns once DESTROYED has been delivered, except on the callback thread, which would wait on itself (A21) */
+extern int32_t plc_tag_destroy(int32_t id)
+{
+    int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    tag_t *t = NULL;
+
+    critical_block(&lib.mu) {
+        t = find_locked(id);
+        rc = t ? PLCTAG_STATUS_OK : PLCTAG_ERR_NOT_FOUND;
+        if(t) { destroy_locked(t); }
+
+        while(!on_lib_thread && (ring_has_locked(id) || lib.cb_running == id)) {
+            cond_wait_ms(&lib.cv, &lib.mu, WAIT_SLICE_MS);
+        }
+    } else {
+        pdebug(DEBUG_ERROR, id, "Unable to take the library lock.");
+    }
+
+    return rc;
+}
+
+
+extern int32_t plc_tag_get_size(int32_t id)
+{
+    int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    tag_t *t = NULL;
+
+    critical_block(&lib.mu) {
+        t = find_locked(id);
+        if(!t) {
+            rc = PLCTAG_ERR_NOT_FOUND;
+        } else {
+            rc = t->data ? (int32_t)t->data->len : 0;
+        }
+    } else {
+        pdebug(DEBUG_ERROR, id, "Unable to take the library lock.");
+    }
+
+    return rc;
+}
+
+
+/* A25: only one shutdown runs; tags are freed as they are destroyed, so there is nothing to wait for but the joins */
+extern int32_t plc_tag_shutdown(void)
+{
+    int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    bool stopping = false;
+
+    if(on_lib_thread) { return PLCTAG_ERR_NOT_ALLOWED; }
+
+    critical_block(&lib.mu) {
+        if(lib.state == LIB_STOPPED) {
+            rc = PLCTAG_STATUS_OK;
+        } else if(lib.state == LIB_SHUTTING_DOWN) {
+            rc = PLCTAG_ERR_BUSY;
+        } else {
+            pdebug(DEBUG_INFO, 0, "Shutting down.");
+            lib.state = LIB_SHUTTING_DOWN;
+            while(lib.tags) { destroy_locked(lib.tags); }
+            cond_broadcast(&lib.cv);
+            stopping = true;
+        }
+    } else {
+        pdebug(DEBUG_ERROR, 0, "Unable to take the library lock.");
+    }
+
+    if(!stopping) { return rc; }
+
+    /* no start can run while the state is SHUTTING_DOWN, so the thread handles do not change */
+    thread_join(lib.io_thread);
+    thread_join(lib.cb_thread);
+
+    critical_block(&lib.mu) {
+        lib.state = LIB_STOPPED;
+        cond_broadcast(&lib.cv);
+        rc = PLCTAG_STATUS_OK;
+    } else {
+        pdebug(DEBUG_ERROR, 0, "Unable to take the library lock.");
+    }
+
+    pdebug(DEBUG_INFO, 0, "Shut down.");
+
+    return rc;
+}
+
+
+/*
+ * Attribute calls (A28).  The library has the attributes with ID 0; a tag has elem_count, size and elem_size.
+ */
+
+extern int32_t plc_tag_get_int_attribute(int32_t id, const char *attrib_name, int32_t default_value)
+{
+    int64_t value = 0;
+
+    if(get_attr(id, attrib_name, &value) != PLCTAG_STATUS_OK || value < INT32_MIN || value > INT32_MAX) {
+        return default_value;
+    }
+
+    return (int32_t)value;
+}
+
+
+extern int64_t plc_tag_get_int64_attribute(int32_t id, const char *attrib_name, int64_t default_value)
+{
+    int64_t value = 0;
+
+    return get_attr(id, attrib_name, &value) == PLCTAG_STATUS_OK ? value : default_value;
+}
+
+
+/* only the library's debug level can be set */
+extern int32_t plc_tag_set_int_attribute(int32_t id, const char *attrib_name, int32_t new_value)
+{
+    int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    attr_id_t attr = attrib_name ? attr_find(byte_slice_make((uint8_t *)(uintptr_t)attrib_name, (int32_t)strlen(attrib_name)))
+                                 : ATTR_NONE;
+
+    if(id == 0) { return attr == ATTR_DEBUG ? debug_set_level(new_value) : PLCTAG_ERR_UNSUPPORTED; }
+
+    critical_block(&lib.mu) {
+        rc = find_locked(id) ? PLCTAG_ERR_UNSUPPORTED : PLCTAG_ERR_NOT_FOUND;
+    } else {
+        pdebug(DEBUG_ERROR, id, "Unable to take the library lock.");
+    }
+
+    return rc;
+}
+
+
+/*
+ * Functions outside the MVP (M9): they do nothing.
+ */
+
+extern int32_t plc_tag_create_from_tag(int32_t src_tag_id, const char *attrib_str, tag_callback_t fn, void *userdata,
+                                       int32_t timeout)
+{
+    (void)src_tag_id;
+    (void)attrib_str;
+    (void)fn;
+    (void)userdata;
+    (void)timeout;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_register_callback(int32_t tag_id, void (*fn)(int32_t tag_id, int32_t event, int32_t status))
+{
+    (void)tag_id;
+    (void)fn;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_register_callback_ex(int32_t tag_id, tag_callback_t fn, void *userdata)
+{
+    (void)tag_id;
+    (void)fn;
+    (void)userdata;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_unregister_callback(int32_t tag_id)
+{
+    (void)tag_id;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_register_logger(void (*fn)(int32_t tag_id, int32_t debug_level, const char *message))
+{
+    (void)fn;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_unregister_logger(void) { return PLCTAG_ERR_NOT_IMPLEMENTED; }
+
+extern int32_t plc_tag_set_debug_module_level(plctag_debug_module_t module, int32_t debug_level)
+{
+    (void)module;
+    (void)debug_level;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_get_debug_module_level(plctag_debug_module_t module)
+{
+    (void)module;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_lock(int32_t tag)
+{
+    (void)tag;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_unlock(int32_t tag)
+{
+    (void)tag;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_set_size(int32_t tag, int32_t new_size)
+{
+    (void)tag;
+    (void)new_size;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_get_bit(int32_t tag, int32_t offset_bit)
+{
+    (void)tag;
+    (void)offset_bit;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_set_bit(int32_t tag, int32_t offset_bit, int32_t val)
+{
+    (void)tag;
+    (void)offset_bit;
+    (void)val;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_get_string(int32_t tag_id, int32_t string_start_offset, char *buffer, int32_t buffer_length)
+{
+    (void)tag_id;
+    (void)string_start_offset;
+    (void)buffer;
+    (void)buffer_length;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_set_string(int32_t tag_id, int32_t string_start_offset, const char *string_val)
+{
+    (void)tag_id;
+    (void)string_start_offset;
+    (void)string_val;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_get_string_length(int32_t tag_id, int32_t string_start_offset)
+{
+    (void)tag_id;
+    (void)string_start_offset;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_get_string_capacity(int32_t tag_id, int32_t string_start_offset)
+{
+    (void)tag_id;
+    (void)string_start_offset;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_get_string_total_length(int32_t tag_id, int32_t string_start_offset)
+{
+    (void)tag_id;
+    (void)string_start_offset;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_get_byte_array_attribute(int32_t tag, const char *attrib_name, uint8_t *buffer, int32_t buffer_length)
+{
+    (void)tag;
+    (void)attrib_name;
+    (void)buffer;
+    (void)buffer_length;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
+
+extern int32_t plc_tag_get_attribute_size(int32_t tag, const char *attrib_name)
+{
+    (void)tag;
+    (void)attrib_name;
+    return PLCTAG_ERR_NOT_IMPLEMENTED;
+}
 
 
 /*
@@ -680,4 +1031,307 @@ static int32_t set_le(int32_t id, int32_t offset, int32_t n, uint64_t val)
     byte_slice_write_uint(byte_slice_make(buf, n), n, false, val);
 
     return tag_write_bytes(id, offset, buf, n);
+}
+
+
+/*
+ * Create, read and write (A1, A18, A19).
+ */
+
+/* the one timeout check (A1): negative is bad; a wait on a library thread could wait on itself (R9) */
+static plctag_error_code_t check_timeout(int32_t timeout)
+{
+    if(timeout < 0) { return PLCTAG_ERR_BAD_PARAM; }
+
+    if(timeout > 0 && on_lib_thread) { return PLCTAG_ERR_NOT_ALLOWED; }
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/* A18: everything that can fail runs before anything is linked, so linking needs no rollback */
+static int32_t create_impl(const char *attrs, tag_callback_t fn, void *userdata, int32_t timeout)
+{
+    int32_t result = PLCTAG_ERR_MUTEX_LOCK;
+    int32_t id = 0;
+    int64_t level = 0;
+    uint64_t my_op_id = 0;
+    tag_t *t = NULL;
+    struct conn_t *c_new = NULL;
+    plctag_error_code_t rc = PLCTAG_STATUS_OK;
+
+    if(!attrs) { return PLCTAG_ERR_NULL_PTR; }
+
+    rc = check_timeout(timeout);
+    if(rc == PLCTAG_STATUS_OK) { rc = attr_check(attrs); }
+    if(rc == PLCTAG_STATUS_OK) { rc = cip_attr_check(attrs); }
+    if(rc != PLCTAG_STATUS_OK) {
+        pdebug(DEBUG_WARN, 0, "Create refused, error %s.", plc_tag_decode_error(rc));
+        return rc;
+    }
+
+    /* debug= in a tag string sets the library's level; attr_check() passed it, so it is 0 to 5 */
+    if(attr_present(attrs, ATTR_DEBUG) && attr_get_int(attrs, ATTR_DEBUG, &level) == PLCTAG_STATUS_OK) {
+        debug_set_level((int32_t)level);
+    }
+
+    t = (tag_t *)mem_alloc(sizeof(tag_t));
+    c_new = conn_new();
+    if(t) { t->attrs = bytes_from_str(attrs); }
+
+    if(!t || !t->attrs || !c_new) {
+        if(t) { tag_free(t); }
+        conn_free(c_new);
+        return PLCTAG_ERR_NO_MEM;
+    }
+
+    critical_block(&lib.mu) {
+        if(lib.state == LIB_STOPPED) {
+            rc = start_locked();
+            if(rc != PLCTAG_STATUS_OK) {
+                result = rc;
+                break;
+            }
+        }
+
+        if(lib.state != LIB_RUNNING) {
+            result = PLCTAG_ERR_NOT_ALLOWED;
+            break;
+        }
+
+        if(tag_count_locked() >= MVP_MAX_TAGS) {
+            result = PLCTAG_ERR_NO_RESOURCES;
+            break;
+        }
+
+        /* publish: from here the tag is the list's, and t is not used again */
+        t->conn = conn_get_locked(attrs, &c_new);
+        t->ops = &cip_tag_ops;
+        t->id = next_id_locked();
+        id = t->id;
+        link_locked(t);
+        op_start_locked(t, t->ops->create);
+        my_op_id = t->op_id;
+
+        if(timeout == 0) {
+            t->fn = fn;
+            t->userdata = userdata;
+            t = NULL;
+            result = id;
+            break;
+        }
+
+        t = NULL;
+
+        rc = wait_op_locked(id, my_op_id, timeout, cond_wait_ms);
+
+        /* a sync create sets fn only once it has succeeded, so a failed one never calls back */
+        t = find_locked(id);
+        if(!t) {
+            result = PLCTAG_ERR_ABORT;
+        } else if(rc != PLCTAG_STATUS_OK) {
+            destroy_locked(t);
+            result = rc;
+        } else {
+            t->fn = fn;
+            t->userdata = userdata;
+            push_locked(t, PLCTAG_EVENT_CREATED, PLCTAG_STATUS_OK);
+            result = id;
+        }
+
+        t = NULL;
+    } else {
+        pdebug(DEBUG_ERROR, 0, "Unable to take the library lock.");
+    }
+
+    /* not published: a check under the lock failed */
+    if(t) { tag_free(t); }
+    conn_free(c_new);
+
+    return result;
+}
+
+
+static int32_t op_impl(int32_t id, int32_t timeout, bool write)
+{
+    int32_t result = PLCTAG_ERR_MUTEX_LOCK;
+    tag_t *t = NULL;
+    plctag_error_code_t rc = check_timeout(timeout);
+
+    if(rc != PLCTAG_STATUS_OK) { return rc; }
+
+    critical_block(&lib.mu) {
+        t = find_locked(id);
+        if(!t) {
+            result = PLCTAG_ERR_NOT_FOUND;
+            break;
+        }
+
+        if(t->op) {
+            result = PLCTAG_ERR_BUSY;
+            break;
+        }
+
+        /* the create failed; final */
+        if(!t->data) {
+            result = t->last_rc;
+            break;
+        }
+
+        /* the commit (R14), before WRITE_STARTED, so changes made in that callback go to the next write */
+        if(write) { memcpy(t->write_buf->data, t->data->data, t->data->len); }
+
+        op_start_locked(t, write ? t->ops->write : t->ops->read);
+
+        if(timeout == 0) {
+            result = PLCTAG_STATUS_PENDING;
+            break;
+        }
+
+        result = wait_op_locked(id, t->op_id, timeout, cond_wait_ms);
+    } else {
+        pdebug(DEBUG_ERROR, id, "Unable to take the library lock.");
+    }
+
+    return result;
+}
+
+
+/* the value of a readable attribute; PLCTAG_ERR_UNSUPPORTED for any other name, NOT_FOUND for a dead ID */
+static plctag_error_code_t get_attr(int32_t id, const char *name, int64_t *out)
+{
+    plctag_error_code_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    attr_id_t attr = ATTR_NONE;
+    int64_t elem_count = 1;
+    tag_t *t = NULL;
+
+    *out = 0;
+
+    if(!name) { return PLCTAG_ERR_NULL_PTR; }
+
+    attr = attr_find(byte_slice_make((uint8_t *)(uintptr_t)name, (int32_t)strlen(name)));
+
+    if(id == 0) {
+        switch(attr) {
+            case ATTR_DEBUG: *out = debug_get_level(); return PLCTAG_STATUS_OK;
+            case ATTR_VERSION_MAJOR: *out = LIB_VER_MAJOR; return PLCTAG_STATUS_OK;
+            case ATTR_VERSION_MINOR: *out = LIB_VER_MINOR; return PLCTAG_STATUS_OK;
+            case ATTR_VERSION_PATCH: *out = LIB_VER_PATCH; return PLCTAG_STATUS_OK;
+            default: return PLCTAG_ERR_UNSUPPORTED;
+        }
+    }
+
+    critical_block(&lib.mu) {
+        t = find_locked(id);
+        if(!t) {
+            rc = PLCTAG_ERR_NOT_FOUND;
+            break;
+        }
+
+        /* attr_check() passed the string at create, so this cannot fail */
+        attr_get_int((const char *)t->attrs->data, ATTR_ELEM_COUNT, &elem_count);
+
+        switch(attr) {
+            case ATTR_ELEM_COUNT: *out = elem_count; rc = PLCTAG_STATUS_OK; break;
+            case ATTR_SIZE: *out = t->data ? t->data->len : 0; rc = PLCTAG_STATUS_OK; break;
+            case ATTR_ELEM_SIZE: *out = t->data ? t->data->len / elem_count : 0; rc = PLCTAG_STATUS_OK; break;
+            default: rc = PLCTAG_ERR_UNSUPPORTED; break;
+        }
+    } else {
+        pdebug(DEBUG_ERROR, id, "Unable to take the library lock.");
+    }
+
+    return rc;
+}
+
+
+/*
+ * Start and the library threads (A16, A23, A24).
+ */
+
+/*
+ * The threads block on the lock until the caller releases it, then run while the state is RUNNING.  If the
+ * callback thread fails to start, the IO thread is stopped the way shutdown does it, with no tags to destroy.
+ */
+static plctag_error_code_t start_locked(void)
+{
+    plctag_error_code_t rc = init_once_locked();
+
+    if(rc != PLCTAG_STATUS_OK) { return rc; }
+
+    rc = thread_start(&lib.io_thread, io_thread_main, NULL);
+    if(rc != PLCTAG_STATUS_OK) {
+        pdebug(DEBUG_ERROR, 0, "Unable to start the IO thread.");
+        return PLCTAG_ERR_THREAD_CREATE;
+    }
+
+    rc = thread_start(&lib.cb_thread, cb_thread_main, NULL);
+    if(rc != PLCTAG_STATUS_OK) {
+        pdebug(DEBUG_ERROR, 0, "Unable to start the callback thread.");
+        lib.state = LIB_SHUTTING_DOWN;
+        cond_broadcast(&lib.cv);
+        mutex_unlock(&lib.mu);
+        thread_join(lib.io_thread);
+        if(mutex_lock(&lib.mu) != PLCTAG_STATUS_OK) { pdebug(DEBUG_ERROR, 0, "Unable to take the library lock again."); }
+        lib.state = LIB_STOPPED;
+        cond_broadcast(&lib.cv);
+        return PLCTAG_ERR_THREAD_CREATE;
+    }
+
+    pdebug(DEBUG_INFO, 0, "Started.");
+    lib.state = LIB_RUNNING;
+    cond_broadcast(&lib.cv);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+static bool running_locked(void) { return lib.state == LIB_RUNNING; }
+
+
+THREAD_FUNC(io_thread_main)
+{
+    (void)arg;
+
+    debug_set_thread_name("io");
+    on_lib_thread = true;
+
+    critical_block(&lib.mu) {
+        io_run_locked(&lib.mu, running_locked);
+    } else {
+        pdebug(DEBUG_ERROR, 0, "Unable to take the library lock.");
+    }
+
+    THREAD_RETURN;
+}
+
+
+/* A23: exits only when the ring is empty and the library is not running, so every DESTROYED is delivered */
+THREAD_FUNC(cb_thread_main)
+{
+    cb_entry_t e;
+
+    (void)arg;
+
+    debug_set_thread_name("cb");
+    on_lib_thread = true;
+
+    critical_block(&lib.mu) {
+        for(;;) {
+            while(lib.ring_count == 0 && lib.state == LIB_RUNNING) { cond_wait_ms(&lib.cv, &lib.mu, WAIT_SLICE_MS); }
+
+            if(!ring_pop_locked(&e)) { break; }
+
+            lib.cb_running = e.id;
+            mutex_unlock(&lib.mu);
+            e.fn(e.id, e.event, e.status, e.userdata);
+            if(mutex_lock(&lib.mu) != PLCTAG_STATUS_OK) { pdebug(DEBUG_ERROR, e.id, "Unable to take the library lock again."); }
+            lib.cb_running = 0;
+            cond_broadcast(&lib.cv);
+        }
+    } else {
+        pdebug(DEBUG_ERROR, 0, "Unable to take the library lock.");
+    }
+
+    THREAD_RETURN;
 }

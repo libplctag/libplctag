@@ -22,8 +22,8 @@ endif()
   strings
 )
 
-# ponytail: the examples link the library; skipped until the MVP library has sources.
-if(TARGET plctag_static)
+# ponytail: written for the old library; off until MVP Phase 9.
+if(TARGET plctag_static AND LIBPLCTAG_MVP_OLD_TARGETS)
 foreach(example ${EXAMPLE_EXECUTABLES})
     # message("${example}:${CMAKE_BUILD_TYPE} is being compiled with flags=${CMAKE_C_FLAGS}")
 

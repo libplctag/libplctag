@@ -10,7 +10,7 @@ Target: about 1000 tags on about 10 connections. Performance is not a goal. Each
 - IO thread: connections, sockets, requests and replies, timeouts.
 - Callback thread: runs callbacks, with the lock released.
 
-A1. Each thread has a thread-local name, `"app"` by default; the IO and callback threads set `"io"` and `"cb"` at start. Calls that can block return `PLCTAG_ERR_NOT_ALLOWED` on a library thread (R9). Log lines show the name (A30). `check_timeout(timeout)` is the one timeout check, used by create, read and write: a negative timeout is `PLCTAG_ERR_BAD_PARAM`; a positive one on a library thread is `PLCTAG_ERR_NOT_ALLOWED`.
+A1. Each thread has a thread-local name, `"app"` by default; the IO and callback threads set `"io"` and `"cb"` at start, and the thread-local `on_lib_thread` in `lib.c`. Calls that can block return `PLCTAG_ERR_NOT_ALLOWED` on a library thread (R9). Log lines show the name (A30). `check_timeout(timeout)` is the one timeout check, used by create, read and write: a negative timeout is `PLCTAG_ERR_BAD_PARAM`; a positive one on a library thread is `PLCTAG_ERR_NOT_ALLOWED`.
 
 ## The lock
 
@@ -221,7 +221,7 @@ critical_block(&lib.mu) {
 }
 ```
 
-There is no wake socket and no timer structure. A new operation waits at most `MVP_TICK_MS` (10 ms) to be noticed. Under load the next request goes out in the same pass that handles the previous reply. The unlock around `sock_poll()` is the one place the IO thread releases the lock; A27 checks it.
+The loop is `io_run_locked(mu, running)` in `io.c`; `lib.c`'s IO thread calls it with `lib.mu` and a function that is true while the state is `RUNNING`, so `io.c` never sees `lib`. There is no wake socket and no timer structure. A new operation waits at most `MVP_TICK_MS` (10 ms) to be noticed. Under load the next request goes out in the same pass that handles the previous reply. The unlock around `sock_poll()` is the one place the IO thread releases the lock; A27 checks it.
 
 ## Attributes
 
@@ -503,7 +503,7 @@ A26. No platform layer: the old `platform.h` is not used. The code calls the OS 
 | Line IDs for macros | `LINE_ID(base)` | token paste with `__LINE__` | same |
 | Sockets, in `io.c` only | `#define`s for the names that differ: `sock_t`, `SOCK_INVALID`, `sock_close`, `sock_poll`, `sock_errno` | `int`, `close()`, `poll()`, `errno` | `SOCKET`, `closesocket()`, `WSAPoll()`, `WSAGetLastError()` |
 
-The memory and thread wrappers are also where tests hook in: debug builds count live allocations (W2, X1) and can make a thread start fail (W4). Also in `io.c`, inline `#ifdef`: non-blocking mode (`fcntl()` or `ioctlsocket()`), and `WSAStartup()` and `WSACleanup()` at start and shutdown. `sock_poll()` sleeps when it has no sockets, because `WSAPoll()` rejects an empty set.
+The memory and thread wrappers are also where tests hook in: `mem_live_count` counts live allocations (W2, X1); `thread_start_fail_in` makes a chosen `thread_start()` fail and `thread_join_delay_ms` holds a join (W4). `sleep_ms()` is there for the hook and the tests. Also in `io.c`, inline `#ifdef`: non-blocking mode (`fcntl()` or `ioctlsocket()`), and `WSAStartup()` and `WSACleanup()` at the start and end of the IO thread (`io_run_locked()`), which makes every socket. `sock_poll()` sleeps when it has no sockets, because `WSAPoll()` rejects an empty set.
 
 ## Files
 
@@ -526,7 +526,7 @@ Generic CIP code is in `src/libplctag/protocols/cip/`; code for one CIP dialect 
 | `src/utils/byte_slice.h` | Existing: `byte_slice_t` (A29) |
 | `src/utils/native.h`, `src/utils/native.c` | A26: the wrappers and `#define`s; `critical_block()` (A31); the lock flag and allocation count (A27) |
 
-`libplctag.h` is unchanged except for `PLCTAG_EVENT_EVENTS_LOST`.
+`libplctag.h` is unchanged except for `PLCTAG_EVENT_EVENTS_LOST`, and `plc_tag_shutdown()`, which returns `int32_t` instead of `void` (its function row in the requirements).
 
 ## Checks
 

@@ -383,3 +383,13 @@ static uint8_t ascii_lower(uint8_t c)
 
     return c;
 }
+
+
+extern bool attr_present(const char *attrs, attr_id_t id)
+{
+    byte_slice_t value;
+
+    if(id <= ATTR_NONE || id >= ATTR_COUNT) { return false; }
+
+    return find_last(attrs, id, &value) == PLCTAG_STATUS_OK;
+}

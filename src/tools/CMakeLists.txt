@@ -8,8 +8,8 @@ endif()
 
 # Build tool executables
 add_subdirectory("ab_server")
-# ponytail: these link the library; skipped until the MVP library has sources.
-if(TARGET plctag_static)
+# ponytail: written for the old library; off until MVP Phase 9.
+if(TARGET plctag_static AND LIBPLCTAG_MVP_OLD_TARGETS)
     add_subdirectory("tag_rw2")
     add_subdirectory("list_tags_cip")
 endif()

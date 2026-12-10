@@ -1,0 +1,1007 @@
+/***************************************************************************
+ *   Copyright (C) 2026 by Kyle Hayes                                      *
+ *   Author Kyle Hayes  kyle.hayes@gmail.com                               *
+ *                                                                         *
+ * This software is available under either the Mozilla Public License      *
+ * version 2.0 or the GNU LGPL version 2 (or later) license, whichever     *
+ * you choose.                                                             *
+ *                                                                         *
+ * MPL 2.0:                                                                *
+ *                                                                         *
+ *   This Source Code Form is subject to the terms of the Mozilla Public   *
+ *   License, v. 2.0. If a copy of the MPL was not distributed with this   *
+ *   file, You can obtain one at http://mozilla.org/MPL/2.0/.              *
+ *                                                                         *
+ *                                                                         *
+ * LGPL 2:                                                                 *
+ *                                                                         *
+ *   This program is free software; you can redistribute it and/or modify  *
+ *   it under the terms of the GNU Library General Public License as       *
+ *   published by the Free Software Foundation; either version 2 of the    *
+ *   License, or (at your option) any later version.                       *
+ *                                                                         *
+ *   This program is distributed in the hope that it will be useful,       *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
+ *   GNU General Public License for more details.                          *
+ *                                                                         *
+ *   You should have received a copy of the GNU Library General Public     *
+ *   License along with this program; if not, write to the                 *
+ *   Free Software Foundation, Inc.,                                       *
+ *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
+ ***************************************************************************/
+
+/*
+ * The MVP system tests (docs/MVP_tests.md, S1 to S24): the public API only, against ab_server on 127.0.0.1.
+ * One program; run_mvp_tests.py starts ab_server with each test's flags and runs "mvp_system <test> <port>".
+ * Exits 0 on pass.
+ *
+ * ponytail: POSIX threads; Windows comes with the Windows runs in Phase 8.
+ */
+
+#include <inttypes.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include <libplctag/lib/libplctag.h>
+#include <libplctag/lib/version.h>
+
+
+#define CHECK(cond)                                                                    \
+    do {                                                                               \
+        if(!(cond)) {                                                                  \
+            fprintf(stderr, "FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);          \
+            exit(EXIT_FAILURE);                                                        \
+        }                                                                              \
+    } while(0)
+
+#define REC_MAX (4096)
+#define TAG_MAX (1024) /* MVP_MAX_TAGS */
+#define TIMEOUT (5000)
+
+/* a create on a new connection waits for three replies (register, Forward Open, read), each delayed by --delay-ms */
+#define CREATE_TIMEOUT (15000)
+
+typedef struct {
+    int32_t id;
+    int32_t event;
+    int32_t status;
+} rec_t;
+
+typedef void (*test_fn_t)(void);
+
+
+static void test_s1(void);
+static void test_s2(void);
+static void test_s3(void);
+static void test_s4(void);
+static void test_s5(void);
+static void test_s6(void);
+static void test_s7(void);
+static void test_s8(void);
+static void test_s9(void);
+static void test_s10(void);
+static void test_s11(void);
+static void test_s12(void);
+static void test_s13(void);
+static void test_s14(void);
+static void test_s15(void);
+static void test_s16(void);
+static void test_s17(void);
+static void test_s18(void);
+static void test_s19(void);
+static void test_s20(void);
+static void test_s21(void);
+static void test_s22(void);
+static void test_s22_child(void);
+static void test_s23(void);
+static void test_s24(void);
+
+static const char *attrs(const char *name);
+static void record(int32_t id, int32_t event, int32_t status, void *userdata);
+static size_t rec_count(void);
+static rec_t rec_get(size_t i);
+static bool rec_wait(int32_t id, int32_t event, int64_t ms, int32_t *status);
+static rec_t rec_last(int32_t id);
+static size_t rec_count_id(int32_t id);
+static void sleep_ms(int64_t ms);
+static int64_t now_ms(void);
+static int32_t create_sync(const char *name);
+
+
+static const struct {
+    const char *name;
+    test_fn_t fn;
+} tests[] = {
+    {"S1", test_s1},   {"S2", test_s2},   {"S3", test_s3},   {"S4", test_s4},   {"S5", test_s5},
+    {"S6", test_s6},   {"S7", test_s7},   {"S8", test_s8},   {"S9", test_s9},   {"S10", test_s10},
+    {"S11", test_s11}, {"S12", test_s12}, {"S13", test_s13}, {"S14", test_s14}, {"S15", test_s15},
+    {"S16", test_s16}, {"S17", test_s17}, {"S18", test_s18}, {"S19", test_s19}, {"S20", test_s20},
+    {"S21", test_s21}, {"S22", test_s22}, {"S22child", test_s22_child}, {"S23", test_s23}, {"S24", test_s24},
+};
+
+static const char *self = NULL;
+static int32_t port = 0;
+static char attr_buf[512];
+
+static pthread_mutex_t rec_mu = PTHREAD_MUTEX_INITIALIZER;
+static rec_t recs[REC_MAX];
+static size_t rec_n = 0;
+
+
+extern int main(int argc, char **argv)
+{
+    if(argc < 2) {
+        fprintf(stderr, "Usage: %s <test> [port]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    self = argv[0];
+    port = (argc > 2) ? (int32_t)atoi(argv[2]) : 0;
+
+    for(size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
+        if(strcmp(tests[i].name, argv[1]) == 0) {
+            tests[i].fn();
+            CHECK(plc_tag_shutdown() == PLCTAG_STATUS_OK);
+            if(strcmp(argv[1], "S22child") != 0) { printf("%s: passed.\n", argv[1]); }
+            return EXIT_SUCCESS;
+        }
+    }
+
+    fprintf(stderr, "No test %s.\n", argv[1]);
+
+    return EXIT_FAILURE;
+}
+
+
+/*
+ * Helpers.
+ */
+
+static const char *attrs(const char *name)
+{
+    snprintf(attr_buf, sizeof(attr_buf), "protocol=ab_eip&plc=ControlLogix&gateway=127.0.0.1:%d&path=1,0&name=%s", (int)port,
+             name);
+    return attr_buf;
+}
+
+
+/* the recording callback: appends (id, event, status) under its own mutex */
+static void record(int32_t id, int32_t event, int32_t status, void *userdata)
+{
+    (void)userdata;
+
+    pthread_mutex_lock(&rec_mu);
+    if(rec_n < REC_MAX) {
+        recs[rec_n].id = id;
+        recs[rec_n].event = event;
+        recs[rec_n].status = status;
+        rec_n++;
+    }
+    pthread_mutex_unlock(&rec_mu);
+}
+
+
+static size_t rec_count(void)
+{
+    size_t n = 0;
+
+    pthread_mutex_lock(&rec_mu);
+    n = rec_n;
+    pthread_mutex_unlock(&rec_mu);
+
+    return n;
+}
+
+
+static rec_t rec_get(size_t i)
+{
+    rec_t r = {0, 0, 0};
+
+    pthread_mutex_lock(&rec_mu);
+    if(i < rec_n) { r = recs[i]; }
+    pthread_mutex_unlock(&rec_mu);
+
+    return r;
+}
+
+
+/* waits up to ms for an event of id; its status through status */
+static bool rec_wait(int32_t id, int32_t event, int64_t ms, int32_t *status)
+{
+    int64_t end = now_ms() + ms;
+
+    do {
+        for(size_t i = 0; i < rec_count(); i++) {
+            rec_t r = rec_get(i);
+
+            if(r.id == id && r.event == event) {
+                if(status) { *status = r.status; }
+                return true;
+            }
+        }
+
+        sleep_ms(5);
+    } while(now_ms() < end);
+
+    return false;
+}
+
+
+static rec_t rec_last(int32_t id)
+{
+    rec_t last = {0, 0, 0};
+
+    for(size_t i = 0; i < rec_count(); i++) {
+        rec_t r = rec_get(i);
+
+        if(r.id == id) { last = r; }
+    }
+
+    return last;
+}
+
+
+static size_t rec_count_id(int32_t id)
+{
+    size_t n = 0;
+
+    for(size_t i = 0; i < rec_count(); i++) {
+        if(rec_get(i).id == id) { n++; }
+    }
+
+    return n;
+}
+
+
+static void sleep_ms(int64_t ms)
+{
+    struct timespec ts = {(time_t)(ms / 1000), (long)((ms % 1000) * 1000000)};
+
+    nanosleep(&ts, NULL);
+}
+
+
+static int64_t now_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+
+static int32_t create_sync(const char *name)
+{
+    int32_t id = plc_tag_create(attrs(name), CREATE_TIMEOUT);
+
+    CHECK(id > 0);
+
+    return id;
+}
+
+
+/*
+ * Tests.
+ */
+
+static void test_s1(void)
+{
+    int32_t id = plc_tag_create(attrs("TestDINT"), TIMEOUT);
+
+    CHECK(id > 0);
+    CHECK(plc_tag_status(id) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_size(id) == 4);
+    CHECK(plc_tag_read(id, TIMEOUT) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_destroy(id) == PLCTAG_STATUS_OK);
+}
+
+
+static void test_s2(void)
+{
+    const char *names[] = {"TestSINT", "TestINT", "TestDINT", "TestLINT", "TestREAL", "TestLREAL"};
+
+    for(size_t i = 0; i < 6; i++) {
+        int32_t w = create_sync(names[i]);
+        int32_t r = create_sync(names[i]);
+
+        switch(i) {
+            case 0: CHECK(plc_tag_set_int8(w, 0, -5) == PLCTAG_STATUS_OK); break;
+            case 1: CHECK(plc_tag_set_int16(w, 0, -1234) == PLCTAG_STATUS_OK); break;
+            case 2: CHECK(plc_tag_set_int32(w, 0, -123456789) == PLCTAG_STATUS_OK); break;
+            case 3: CHECK(plc_tag_set_int64(w, 0, -1234567890123LL) == PLCTAG_STATUS_OK); break;
+            case 4: CHECK(plc_tag_set_float32(w, 0, 3.5f) == PLCTAG_STATUS_OK); break;
+            default: CHECK(plc_tag_set_float64(w, 0, -2.25) == PLCTAG_STATUS_OK); break;
+        }
+
+        CHECK(plc_tag_write(w, TIMEOUT) == PLCTAG_STATUS_OK);
+        CHECK(plc_tag_read(r, TIMEOUT) == PLCTAG_STATUS_OK);
+
+        switch(i) {
+            case 0: CHECK(plc_tag_get_int8(r, 0) == -5); break;
+            case 1: CHECK(plc_tag_get_int16(r, 0) == -1234); break;
+            case 2: CHECK(plc_tag_get_int32(r, 0) == -123456789); break;
+            case 3: CHECK(plc_tag_get_int64(r, 0) == -1234567890123LL); break;
+            case 4: CHECK(plc_tag_get_float32(r, 0) == 3.5f); break;
+            default: CHECK(plc_tag_get_float64(r, 0) == -2.25); break;
+        }
+    }
+}
+
+
+/* --delay-ms=200 */
+static void test_s3(void)
+{
+    int32_t id = plc_tag_create_ex(attrs("TestDINT"), record, NULL, 0);
+    int32_t status = 0;
+
+    CHECK(id > 0);
+    CHECK(plc_tag_status(id) == PLCTAG_STATUS_PENDING);
+    CHECK(plc_tag_get_size(id) == 0);
+    CHECK(plc_tag_read(id, 0) == PLCTAG_ERR_BUSY);
+    CHECK(plc_tag_write(id, 0) == PLCTAG_ERR_BUSY);
+    CHECK(rec_wait(id, PLCTAG_EVENT_CREATED, TIMEOUT, &status) && status == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_status(id) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_size(id) == 4);
+}
+
+
+static void test_s4(void)
+{
+    char too_long[5000];
+    const struct {
+        const char *attrs;
+        int32_t rc;
+    } cases[] = {
+        {"protocol=ab_eip&gateway=127.0.0.1&path=1,0&name=TestDINT", PLCTAG_ERR_BAD_PARAM},        /* no plc */
+        {"protocol=ab_eip&plc=plc5&gateway=127.0.0.1&path=1,0&name=TestDINT", PLCTAG_ERR_UNSUPPORTED},
+        {"protocol=modbus_tcp&plc=lgx&gateway=127.0.0.1&path=1,0&name=TestDINT", PLCTAG_ERR_UNSUPPORTED},
+        {"protocol=ab_eip&plc=lgx&gateway=localhost&path=1,0&name=TestDINT", PLCTAG_ERR_BAD_GATEWAY},
+        {"protocol=ab_eip&plc=lgx&gateway=127.0.0.1&path=1,300&name=TestDINT", PLCTAG_ERR_BAD_PARAM},
+        {"protocol=ab_eip&plc=lgx&gateway=127.0.0.1&path=1,0&name=TestDINT&color=red", PLCTAG_ERR_UNSUPPORTED},
+        {"protocol=ab_eip&plc=lgx&gateway=127.0.0.1&path=1,0&name=Test.5", PLCTAG_ERR_BAD_PARAM},
+        {"protocol=ab_eip&plc=lgx&gateway=127.0.0.1&path=1,0&name=TestDINT&elem_count=0", PLCTAG_ERR_BAD_PARAM},
+    };
+
+    for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CHECK(plc_tag_create_ex(cases[i].attrs, record, NULL, 1000) == cases[i].rc);
+    }
+
+    memset(too_long, 'a', sizeof(too_long) - 1);
+    too_long[sizeof(too_long) - 1] = 0;
+    CHECK(plc_tag_create_ex(too_long, record, NULL, 1000) == PLCTAG_ERR_TOO_LARGE);
+    CHECK(plc_tag_create_ex(attrs("TestDINT"), record, NULL, -1) == PLCTAG_ERR_BAD_PARAM);
+    CHECK(plc_tag_create_ex(NULL, record, NULL, 1000) < 0);
+
+    sleep_ms(200);
+    CHECK(rec_count() == 0);
+}
+
+
+static void test_s5(void)
+{
+    int32_t id = 0;
+    int32_t status = 0;
+
+    /* sync: an error, no ID, nothing recorded */
+    CHECK(plc_tag_create_ex(attrs("NoSuchTag"), record, NULL, 2000) < 0);
+    sleep_ms(500);
+    CHECK(rec_count() == 0);
+
+    /* async: CREATED carries the error, which is final */
+    id = plc_tag_create_ex(attrs("NoSuchTag"), record, NULL, 0);
+    CHECK(id > 0);
+    CHECK(rec_wait(id, PLCTAG_EVENT_CREATED, TIMEOUT, &status) && status < 0);
+    CHECK(plc_tag_status(id) == status);
+    CHECK(plc_tag_read(id, TIMEOUT) == status);
+    CHECK(plc_tag_write(id, TIMEOUT) == status);
+    CHECK(plc_tag_destroy(id) == PLCTAG_STATUS_OK);
+    CHECK(rec_last(id).event == PLCTAG_EVENT_DESTROYED);
+}
+
+
+static void test_s6(void) { CHECK(plc_tag_create(attrs("Big&elem_count=2000"), TIMEOUT) == PLCTAG_ERR_TOO_LARGE); }
+
+
+/* S7, with callbacks: B's CREATED callback destroys C and creates while C's DESTROYED is still queued */
+static int32_t s7_c = 0;
+static volatile int32_t s7_rc = 0;
+static volatile bool s7_done = false;
+
+static void s7_callback(int32_t id, int32_t event, int32_t status, void *userdata)
+{
+    (void)id;
+    (void)status;
+    (void)userdata;
+
+    if(event == PLCTAG_EVENT_CREATED && !s7_done) {
+        CHECK(plc_tag_destroy(s7_c) == PLCTAG_STATUS_OK);
+        s7_rc = plc_tag_create(attrs("TestDINT"), 0);
+        s7_done = true;
+    }
+}
+
+static void test_s7(void)
+{
+    static int32_t ids[TAG_MAX];
+    int32_t extra = 0;
+
+    for(size_t i = 0; i < TAG_MAX; i++) {
+        ids[i] = plc_tag_create(attrs("TestDINT"), 0);
+        CHECK(ids[i] > 0);
+    }
+
+    CHECK(plc_tag_create(attrs("TestDINT"), 0) == PLCTAG_ERR_NO_RESOURCES);
+    CHECK(plc_tag_destroy(ids[0]) == PLCTAG_STATUS_OK);
+    ids[0] = plc_tag_create(attrs("TestDINT"), 0);
+    CHECK(ids[0] > 0);
+
+    /* make room for C (record) and B (s7_callback); B is the last */
+    CHECK(plc_tag_destroy(ids[0]) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_destroy(ids[1]) == PLCTAG_STATUS_OK);
+    s7_c = plc_tag_create_ex(attrs("TestDINT"), record, NULL, 0);
+    CHECK(s7_c > 0);
+    CHECK(plc_tag_create_ex(attrs("TestDINT"), s7_callback, NULL, 0) > 0);
+
+    for(int32_t i = 0; i < 1000 && !s7_done; i++) { sleep_ms(10); }
+    CHECK(s7_done && s7_rc == PLCTAG_ERR_NO_RESOURCES);
+
+    /* once C's DESTROYED is delivered, there is room */
+    CHECK(rec_wait(s7_c, PLCTAG_EVENT_DESTROYED, TIMEOUT, NULL));
+    extra = plc_tag_create(attrs("TestDINT"), 0);
+    CHECK(extra > 0);
+}
+
+
+/* --delay-ms=1000 */
+static void test_s8(void)
+{
+    CHECK(plc_tag_create_ex(attrs("TestDINT"), record, NULL, 200) == PLCTAG_ERR_TIMEOUT);
+    sleep_ms(2000);
+    CHECK(rec_count() == 0);
+}
+
+
+/* --delay-ms=200 */
+static void test_s9(void)
+{
+    int32_t id = create_sync("TestDINT");
+
+    CHECK(plc_tag_read(id, 0) == PLCTAG_STATUS_PENDING);
+    CHECK(plc_tag_read(id, 0) == PLCTAG_ERR_BUSY);
+    CHECK(plc_tag_write(id, 0) == PLCTAG_ERR_BUSY);
+    for(int32_t i = 0; i < 500 && plc_tag_status(id) == PLCTAG_STATUS_PENDING; i++) { sleep_ms(10); }
+    CHECK(plc_tag_status(id) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_write(id, TIMEOUT) == PLCTAG_STATUS_OK);
+}
+
+
+/* --delay-ms=1000 */
+static void test_s10(void)
+{
+    int32_t id = plc_tag_create_ex(attrs("TestDINT"), record, NULL, CREATE_TIMEOUT);
+    int32_t status = 0;
+
+    CHECK(id > 0);
+    CHECK(plc_tag_read(id, 200) == PLCTAG_ERR_TIMEOUT);
+    CHECK(rec_wait(id, PLCTAG_EVENT_READ_COMPLETED, 1000, &status) && status == PLCTAG_ERR_TIMEOUT);
+    CHECK(plc_tag_status(id) != PLCTAG_STATUS_PENDING);
+    CHECK(plc_tag_read(id, 3000) == PLCTAG_STATUS_OK);
+}
+
+
+/* --delay-ms=500 */
+static void test_s11(void)
+{
+    int32_t id = plc_tag_create_ex(attrs("TestDINT"), record, NULL, CREATE_TIMEOUT);
+    int32_t status = 0;
+    size_t started = 0;
+    size_t completed = 0;
+
+    CHECK(id > 0);
+    CHECK(plc_tag_set_int32(id, 0, 12345) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_read(id, 0) == PLCTAG_STATUS_PENDING);
+    CHECK(plc_tag_abort(id) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_status(id) != PLCTAG_STATUS_PENDING);
+    sleep_ms(1500);
+    CHECK(plc_tag_get_int32(id, 0) == 12345);
+
+    for(size_t i = 0; i < rec_count(); i++) {
+        rec_t r = rec_get(i);
+
+        CHECK(r.event != PLCTAG_EVENT_ABORTED);
+        if(r.id == id && r.event == PLCTAG_EVENT_READ_STARTED) { started = i + 1; }
+        if(r.id == id && r.event == PLCTAG_EVENT_READ_COMPLETED) {
+            CHECK(r.status == PLCTAG_ERR_ABORT);
+            completed = i + 1;
+        }
+    }
+
+    CHECK(started > 0 && completed > started);
+
+    /* idle */
+    CHECK(plc_tag_abort(id) == PLCTAG_STATUS_OK);
+
+    /* a pending create */
+    id = plc_tag_create_ex(attrs("TestDINT"), record, NULL, 0);
+    CHECK(id > 0);
+    CHECK(plc_tag_abort(id) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_read(id, TIMEOUT) == PLCTAG_ERR_ABORT);
+    CHECK(rec_wait(id, PLCTAG_EVENT_CREATED, 1000, &status) && status == PLCTAG_ERR_ABORT);
+}
+
+
+static void test_s12(void)
+{
+    const int32_t expected[] = {PLCTAG_EVENT_CREATED,      PLCTAG_EVENT_READ_STARTED,    PLCTAG_EVENT_READ_COMPLETED,
+                                PLCTAG_EVENT_WRITE_STARTED, PLCTAG_EVENT_WRITE_COMPLETED, PLCTAG_EVENT_DESTROYED};
+    int32_t id = plc_tag_create_ex(attrs("TestDINT"), record, NULL, 0);
+
+    CHECK(id > 0);
+    CHECK(rec_wait(id, PLCTAG_EVENT_CREATED, TIMEOUT, NULL));
+    CHECK(plc_tag_read(id, TIMEOUT) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_write(id, TIMEOUT) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_destroy(id) == PLCTAG_STATUS_OK);
+
+    CHECK(rec_count() == 6);
+    for(size_t i = 0; i < 6; i++) {
+        rec_t r = rec_get(i);
+
+        CHECK(r.id == id && r.event == expected[i] && r.status == PLCTAG_STATUS_OK);
+    }
+}
+
+
+/* the WRITE_STARTED callback changes the data after the commit */
+static void s13_callback(int32_t id, int32_t event, int32_t status, void *userdata)
+{
+    if(event == PLCTAG_EVENT_WRITE_STARTED) { CHECK(plc_tag_set_int32(id, 0, 2) == PLCTAG_STATUS_OK); }
+
+    record(id, event, status, userdata);
+}
+
+static void test_s13(void)
+{
+    int32_t a = plc_tag_create_ex(attrs("TestDINT"), s13_callback, NULL, CREATE_TIMEOUT);
+    int32_t b = create_sync("TestDINT");
+
+    CHECK(a > 0);
+    CHECK(plc_tag_set_int32(a, 0, 1) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_write(a, TIMEOUT) == PLCTAG_STATUS_OK);
+    CHECK(rec_wait(a, PLCTAG_EVENT_WRITE_COMPLETED, TIMEOUT, NULL));
+    CHECK(plc_tag_read(b, TIMEOUT) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_int32(b, 0) == 1);
+
+    CHECK(plc_tag_write(a, TIMEOUT) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_read(b, TIMEOUT) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_int32(b, 0) == 2);
+}
+
+
+/* S14: no tearing, for 30 s */
+static volatile bool s14_stop = false;
+static int32_t s14_a = 0;
+static int32_t s14_b = 0;
+
+static void *s14_writer(void *arg)
+{
+    uint8_t buf[40];
+
+    (void)arg;
+
+    for(int32_t i = 0; !s14_stop; i++) {
+        for(size_t e = 0; e < 10; e++) {
+            buf[e * 4] = (uint8_t)i;
+            buf[e * 4 + 1] = (uint8_t)(i >> 8);
+            buf[e * 4 + 2] = (uint8_t)(i >> 16);
+            buf[e * 4 + 3] = (uint8_t)(i >> 24);
+        }
+        CHECK(plc_tag_set_raw_bytes(s14_a, 0, buf, 40) == PLCTAG_STATUS_OK);
+        CHECK(plc_tag_write(s14_a, TIMEOUT) == PLCTAG_STATUS_OK);
+    }
+
+    return NULL;
+}
+
+static void *s14_reader(void *arg)
+{
+    (void)arg;
+
+    while(!s14_stop) {
+        CHECK(plc_tag_read(s14_b, TIMEOUT) == PLCTAG_STATUS_OK);
+        for(int32_t e = 1; e < 10; e++) { CHECK(plc_tag_get_int32(s14_b, e * 4) == plc_tag_get_int32(s14_b, 0)); }
+    }
+
+    return NULL;
+}
+
+static void *s14_raw(void *arg)
+{
+    uint8_t buf[40];
+
+    (void)arg;
+
+    while(!s14_stop) {
+        CHECK(plc_tag_get_raw_bytes(s14_a, 0, buf, 40) == PLCTAG_STATUS_OK);
+        for(size_t e = 1; e < 10; e++) { CHECK(memcmp(buf, buf + e * 4, 4) == 0); }
+    }
+
+    return NULL;
+}
+
+static void test_s14(void)
+{
+    pthread_t threads[3];
+
+    s14_a = create_sync("TestArr&elem_count=10");
+    s14_b = create_sync("TestArr&elem_count=10");
+
+    CHECK(pthread_create(&threads[0], NULL, s14_writer, NULL) == 0);
+    CHECK(pthread_create(&threads[1], NULL, s14_reader, NULL) == 0);
+    CHECK(pthread_create(&threads[2], NULL, s14_raw, NULL) == 0);
+    sleep_ms(30000);
+    s14_stop = true;
+
+    for(size_t i = 0; i < 3; i++) { pthread_join(threads[i], NULL); }
+}
+
+
+/* S15: the first READ_COMPLETED callback calls the API */
+static volatile bool s15_in_callback = false;
+static volatile bool s15_done = false;
+static volatile bool s15_destroyed_after = false;
+
+static void s15_callback(int32_t id, int32_t event, int32_t status, void *userdata)
+{
+    if(event == PLCTAG_EVENT_DESTROYED) { s15_destroyed_after = s15_done && !s15_in_callback; }
+
+    record(id, event, status, userdata);
+
+    if(event != PLCTAG_EVENT_READ_COMPLETED || s15_done) { return; }
+
+    s15_in_callback = true;
+    CHECK(plc_tag_status(id) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_int32(id, 0) == 77);
+    CHECK(plc_tag_read(id, 0) == PLCTAG_STATUS_PENDING);
+    CHECK(plc_tag_read(id, 100) == PLCTAG_ERR_NOT_ALLOWED);
+    CHECK(plc_tag_create(attrs("TestDINT"), 100) == PLCTAG_ERR_NOT_ALLOWED);
+    CHECK(plc_tag_shutdown() == PLCTAG_ERR_NOT_ALLOWED);
+    CHECK(plc_tag_destroy(id) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_status(id) == PLCTAG_ERR_NOT_FOUND);
+    s15_done = true;
+    s15_in_callback = false;
+}
+
+static void test_s15(void)
+{
+    int32_t w = create_sync("TestDINT");
+    int32_t id = 0;
+
+    CHECK(plc_tag_set_int32(w, 0, 77) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_write(w, TIMEOUT) == PLCTAG_STATUS_OK);
+
+    id = plc_tag_create_ex(attrs("TestDINT"), s15_callback, NULL, CREATE_TIMEOUT);
+    CHECK(id > 0);
+    CHECK(plc_tag_read(id, 0) == PLCTAG_STATUS_PENDING);
+    CHECK(rec_wait(id, PLCTAG_EVENT_DESTROYED, TIMEOUT, NULL));
+    CHECK(s15_done && s15_destroyed_after);
+    CHECK(rec_last(id).event == PLCTAG_EVENT_DESTROYED);
+    sleep_ms(200);
+    CHECK(rec_last(id).event == PLCTAG_EVENT_DESTROYED);
+}
+
+
+/* --delay-ms=2000 */
+static volatile bool s16_flag = false;
+static int32_t s16_b_tag = 0;
+static volatile int32_t s16_b_rc = 0;
+static volatile int64_t s16_b_done_ms = 0;
+
+static void s16_callback(int32_t id, int32_t event, int32_t status, void *userdata)
+{
+    (void)id;
+    (void)status;
+    (void)userdata;
+
+    if(event == PLCTAG_EVENT_DESTROYED) { s16_flag = true; }
+}
+
+static void *s16_reader(void *arg)
+{
+    (void)arg;
+
+    s16_b_rc = plc_tag_read(s16_b_tag, 10000);
+    s16_b_done_ms = now_ms();
+
+    return NULL;
+}
+
+static void test_s16(void)
+{
+    int32_t id = plc_tag_create_ex(attrs("TestDINT"), s16_callback, NULL, CREATE_TIMEOUT);
+    pthread_t b;
+    int64_t destroyed_ms = 0;
+
+    CHECK(id > 0);
+    CHECK(plc_tag_destroy(id) == PLCTAG_STATUS_OK);
+    CHECK(s16_flag);
+    CHECK(plc_tag_status(id) == PLCTAG_ERR_NOT_FOUND);
+    CHECK(plc_tag_destroy(id) == PLCTAG_ERR_NOT_FOUND);
+
+    s16_b_tag = create_sync("TestDINT");
+    CHECK(pthread_create(&b, NULL, s16_reader, NULL) == 0);
+    sleep_ms(200);
+    destroyed_ms = now_ms();
+    CHECK(plc_tag_destroy(s16_b_tag) == PLCTAG_STATUS_OK);
+    pthread_join(b, NULL);
+    CHECK(s16_b_rc == PLCTAG_ERR_ABORT);
+    CHECK(s16_b_done_ms - destroyed_ms < 500);
+}
+
+
+/* --delay-ms=500 */
+static void test_s17(void)
+{
+    int32_t id = plc_tag_create_ex(attrs("TestDINT"), record, NULL, CREATE_TIMEOUT);
+
+    CHECK(id > 0);
+    CHECK(plc_tag_write(id, 0) == PLCTAG_STATUS_PENDING);
+    CHECK(plc_tag_destroy(id) == PLCTAG_STATUS_OK);
+    sleep_ms(1000);
+    CHECK(rec_last(id).event == PLCTAG_EVENT_DESTROYED);
+}
+
+
+/* S18: the callback blocks on its first event, so the ring fills */
+static volatile bool s18_release = false;
+
+static void s18_callback(int32_t id, int32_t event, int32_t status, void *userdata)
+{
+    record(id, event, status, userdata);
+
+    while(!s18_release) { sleep_ms(5); }
+}
+
+static void test_s18(void)
+{
+    int32_t id = plc_tag_create_ex(attrs("TestDINT"), s18_callback, NULL, CREATE_TIMEOUT);
+    size_t n = 0;
+    size_t lost_at = 0;
+    size_t lost = 0;
+
+    CHECK(id > 0);
+
+    for(int32_t i = 0; i < 700; i++) {
+        CHECK(plc_tag_read(id, 0) == PLCTAG_STATUS_PENDING);
+        while(plc_tag_status(id) == PLCTAG_STATUS_PENDING) { sleep_ms(1); }
+    }
+
+    s18_release = true;
+    sleep_ms(500);
+    CHECK(plc_tag_destroy(id) == PLCTAG_STATUS_OK);
+
+    n = rec_count();
+    for(size_t i = 0; i < n; i++) {
+        if(rec_get(i).event == PLCTAG_EVENT_EVENTS_LOST) {
+            lost++;
+            lost_at = i;
+        }
+    }
+
+    /* CREATED, then read pairs until the ring was full, then EVENTS_LOST, then the rest */
+    CHECK(lost == 1);
+    CHECK(rec_get(0).event == PLCTAG_EVENT_CREATED);
+    for(size_t i = 1; i < lost_at; i++) {
+        CHECK(rec_get(i).event == ((i % 2) ? PLCTAG_EVENT_READ_STARTED : PLCTAG_EVENT_READ_COMPLETED));
+    }
+    CHECK(lost_at + 1 < n);
+    CHECK(rec_get(n - 1).event == PLCTAG_EVENT_DESTROYED);
+}
+
+
+/* --delay-ms=2000 */
+static int32_t s19_b_tag = 0;
+static volatile int32_t s19_b_rc = 0;
+
+static void *s19_reader(void *arg)
+{
+    (void)arg;
+
+    s19_b_rc = plc_tag_read(s19_b_tag, 10000);
+
+    return NULL;
+}
+
+static void test_s19(void)
+{
+    int32_t ids[3];
+    int32_t max_id = 0;
+    int32_t id = 0;
+    pthread_t b;
+
+    for(size_t i = 0; i < 3; i++) {
+        ids[i] = plc_tag_create_ex(attrs("TestDINT"), record, NULL, 0);
+        CHECK(ids[i] > 0);
+        if(ids[i] > max_id) { max_id = ids[i]; }
+    }
+
+    for(size_t i = 0; i < 3; i++) { CHECK(rec_wait(ids[i], PLCTAG_EVENT_CREATED, 10000, NULL)); }
+
+    s19_b_tag = ids[0];
+    CHECK(pthread_create(&b, NULL, s19_reader, NULL) == 0);
+    sleep_ms(200);
+    CHECK(plc_tag_shutdown() == PLCTAG_STATUS_OK);
+    pthread_join(b, NULL);
+    CHECK(s19_b_rc == PLCTAG_ERR_ABORT);
+
+    for(size_t i = 0; i < 3; i++) {
+        CHECK(rec_last(ids[i]).event == PLCTAG_EVENT_DESTROYED);
+        CHECK(plc_tag_status(ids[i]) == PLCTAG_ERR_NOT_FOUND);
+        CHECK(plc_tag_read(ids[i], 0) == PLCTAG_ERR_NOT_FOUND);
+        CHECK(plc_tag_destroy(ids[i]) == PLCTAG_ERR_NOT_FOUND);
+    }
+
+    CHECK(plc_tag_shutdown() == PLCTAG_STATUS_OK);
+
+    id = plc_tag_create(attrs("TestDINT"), CREATE_TIMEOUT);
+    CHECK(id > max_id);
+}
+
+
+/* --delay-ms=2000 */
+static volatile int32_t s20_b_rc = 0;
+
+static void *s20_creator(void *arg)
+{
+    (void)arg;
+
+    s20_b_rc = plc_tag_create_ex(attrs("TestDINT"), record, NULL, 10000);
+
+    return NULL;
+}
+
+static void test_s20(void)
+{
+    int32_t id = plc_tag_create_ex(attrs("TestDINT"), record, NULL, 0);
+    int32_t status = 0;
+    pthread_t b;
+
+    CHECK(id > 0);
+    CHECK(pthread_create(&b, NULL, s20_creator, NULL) == 0);
+    sleep_ms(200);
+    CHECK(plc_tag_shutdown() == PLCTAG_STATUS_OK);
+    pthread_join(b, NULL);
+
+    CHECK(s20_b_rc == PLCTAG_ERR_ABORT);
+    CHECK(rec_wait(id, PLCTAG_EVENT_CREATED, 0, &status) && status == PLCTAG_ERR_ABORT);
+    CHECK(rec_last(id).event == PLCTAG_EVENT_DESTROYED);
+    CHECK(rec_count() == rec_count_id(id)); /* B's callback was never called */
+}
+
+
+/* no server */
+static void test_s21(void)
+{
+    int32_t major = 0;
+    int32_t minor = 0;
+    int32_t patch = 0;
+
+    CHECK(plc_tag_status(1) == PLCTAG_ERR_NOT_FOUND);
+    CHECK(plc_tag_read(1, 0) == PLCTAG_ERR_NOT_FOUND);
+    CHECK(plc_tag_write(1, 0) == PLCTAG_ERR_NOT_FOUND);
+    CHECK(plc_tag_destroy(1) == PLCTAG_ERR_NOT_FOUND);
+    CHECK(plc_tag_get_int32(1, 0) == INT32_MIN);
+    CHECK(plc_tag_set_int32(1, 0, 5) == PLCTAG_ERR_NOT_FOUND);
+    CHECK(plc_tag_decode_error(PLCTAG_ERR_NOT_FOUND) != NULL);
+
+    major = plc_tag_get_int_attribute(0, "version_major", -1);
+    minor = plc_tag_get_int_attribute(0, "version_minor", -1);
+    patch = plc_tag_get_int_attribute(0, "version_patch", -1);
+    CHECK(major == LIB_VER_MAJOR && minor == LIB_VER_MINOR && patch == LIB_VER_PATCH);
+    CHECK(plc_tag_check_lib_version(major, minor, patch) == PLCTAG_STATUS_OK);
+
+    plc_tag_set_debug_level(PLCTAG_DEBUG_WARN);
+    CHECK(plc_tag_get_debug_level() == PLCTAG_DEBUG_WARN);
+    plc_tag_set_debug_level(PLCTAG_DEBUG_ERROR);
+
+    CHECK(plc_tag_shutdown() == PLCTAG_STATUS_OK);
+}
+
+
+/* runs S22child twice; each prints the ID of the one tag it made */
+static void test_s22(void)
+{
+    char cmd[1024];
+    long ids[2] = {0, 0};
+
+    snprintf(cmd, sizeof(cmd), "%s S22child %d", self, (int)port);
+
+    for(size_t i = 0; i < 2; i++) {
+        FILE *p = popen(cmd, "r");
+
+        CHECK(p);
+        CHECK(fscanf(p, "%ld", &ids[i]) == 1);
+        CHECK(pclose(p) == 0);
+        CHECK(ids[i] > 0);
+    }
+
+    CHECK(ids[0] != ids[1]);
+}
+
+
+static void test_s22_child(void) { printf("%" PRId32 "\n", create_sync("TestDINT")); }
+
+
+static void test_s23(void)
+{
+    int32_t id = 0;
+
+    CHECK(plc_tag_get_int_attribute(0, "version_major", -1) == LIB_VER_MAJOR);
+    CHECK(plc_tag_get_int_attribute(0, "version_minor", -1) == LIB_VER_MINOR);
+    CHECK(plc_tag_get_int_attribute(0, "version_patch", -1) == LIB_VER_PATCH);
+
+    plc_tag_set_debug_level(3);
+    CHECK(plc_tag_get_int_attribute(0, "debug", -1) == 3);
+    CHECK(plc_tag_set_int_attribute(0, "Debug", 2) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_debug_level() == 2);
+    CHECK(plc_tag_set_int_attribute(0, "DEBUG", 1) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_int_attribute(0, "debug", -1) == 1);
+    CHECK(plc_tag_set_int_attribute(0, "debug", 6) == PLCTAG_ERR_OUT_OF_BOUNDS);
+    CHECK(plc_tag_get_debug_level() == 1);
+
+    id = create_sync("TestArr&elem_count=10");
+    CHECK(plc_tag_get_int_attribute(id, "elem_count", -1) == 10);
+    CHECK(plc_tag_get_int_attribute(id, "Elem_Count", -1) == 10);
+    CHECK(plc_tag_get_int_attribute(id, "size", -1) == 40);
+    CHECK(plc_tag_get_int_attribute(id, "elem_size", -1) == 4);
+    CHECK(plc_tag_get_int_attribute(id, "no_such_attribute", -7) == -7);
+    CHECK(plc_tag_set_int_attribute(id, "elem_count", 5) == PLCTAG_ERR_UNSUPPORTED);
+
+    CHECK(plc_tag_get_int64_attribute(id, "elem_count", -1) == 10);
+    CHECK(plc_tag_get_int64_attribute(id, "size", -1) == 40);
+    CHECK(plc_tag_get_int64_attribute(id, "elem_size", -1) == 4);
+    CHECK(plc_tag_get_int64_attribute(0, "version_major", -1) == LIB_VER_MAJOR);
+
+    CHECK(plc_tag_destroy(id) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_set_int_attribute(id, "elem_count", 5) == PLCTAG_ERR_NOT_FOUND);
+}
+
+
+static void s24_callback(int32_t id, int32_t event, int32_t status) { (void)id; (void)event; (void)status; }
+
+static void s24_logger(int32_t id, int32_t level, const char *message) { (void)id; (void)level; (void)message; }
+
+static void test_s24(void)
+{
+    int32_t id = create_sync("TestDINT");
+    char buf[16];
+    uint8_t bytes[16];
+
+    CHECK(plc_tag_create_from_tag(id, "", NULL, NULL, 0) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_register_callback(id, s24_callback) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_register_callback_ex(id, record, NULL) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_unregister_callback(id) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_register_logger(s24_logger) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_unregister_logger() == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_set_debug_module_level(PLCTAG_MODULE_SYSTEM, 1) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_get_debug_module_level(PLCTAG_MODULE_SYSTEM) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_lock(id) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_unlock(id) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_set_size(id, 8) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_get_bit(id, 0) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_set_bit(id, 0, 1) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_get_string(id, 0, buf, (int32_t)sizeof(buf)) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_set_string(id, 0, "x") == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_get_string_length(id, 0) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_get_string_capacity(id, 0) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_get_string_total_length(id, 0) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_get_byte_array_attribute(id, "x", bytes, (int32_t)sizeof(bytes)) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_get_attribute_size(id, "x") == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_get_size(id) == 4);
+}

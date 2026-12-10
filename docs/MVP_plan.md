@@ -71,7 +71,7 @@ Gate: encodings equal the golden vectors byte for byte; U23's 100000 malformed f
 
 Gate: all listed U tests pass under ASan and UBSan.
 
-The library target stays off (`libplctag_MVP_API_COMPLETE` in `src/libplctag/CMakeLists.txt`) until Phase 6 completes the public API; the unit tests compile the sources directly.
+The library target stayed off until Phase 6 completed the public API; the unit tests compile the sources directly.
 
 ## Phase 5: Connections and the IO loop, no threads
 
@@ -102,8 +102,8 @@ Gate: all U tests pass under ASan and UBSan.
 | `plc_tag_destroy()` | A21 | S16, S17, S18 |
 | Data access and attribute calls | A22, A28 | S14, S23, W1, W2 |
 | M9 functions return `PLCTAG_ERR_NOT_IMPLEMENTED` | M9 | S24 |
-| Set `libplctag_MVP_API_COMPLETE` ON, so the library and the tests that link it build | | all S and W tests |
-| A runner script that starts `ab_server` with each test's flags | | all S and W tests |
+| The library target on. The old tests, tools and examples stay off (`LIBPLCTAG_MVP_OLD_TARGETS` in the root `CMakeLists.txt`) until Phase 9 | | all S and W tests |
+| `src/tests/mvp/`: `mvp_system.c` (S1 to S24), `mvp_white.c` (W1 to W4), and `run_mvp_tests.py`, which starts `ab_server` with each test's flags; one ctest entry per test | | all S and W tests |
 
 Gate: S1 to S24 and W1 to W4 pass on macOS and Linux.
 
