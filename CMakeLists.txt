@@ -141,10 +141,6 @@ CONFIGURE_FILE("${CMAKE_CURRENT_SOURCE_DIR}/libplctag.pc.in" "${CMAKE_LIBRARY_OU
 # where to find include files.
 include_directories("${CMAKE_CURRENT_SOURCE_DIR}/src" "${PLATFORM_SHIM_PATH}")
 
-# ponytail: the tests, tools and examples written for the old library are off until MVP Phase 9 brings each one
-# back (docs/MVP_plan.md).
-set(LIBPLCTAG_MVP_OLD_TARGETS OFF)
-
 # build the libplctag library, shared and static
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/src/libplctag")
 

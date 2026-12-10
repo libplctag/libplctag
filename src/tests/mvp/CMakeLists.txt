@@ -41,4 +41,56 @@ if(Python3_FOUND)
 
     # W1 needs port 44818, so it cannot run beside another test on that port
     set_tests_properties(mvp_white_W1 PROPERTIES RUN_SERIAL TRUE)
+
+    # Old programs that run against the MVP (docs/MVP_plan.md, Phase 9), each with the ab_server flags the old
+    # simulator runner gave it.  expect: empty for exit 0, else a regular expression the output must match.
+    function(mvp_old name expect flags program)
+        add_test(NAME mvp_old_${name}
+                 COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/run_mvp_tests.py
+                         $<TARGET_FILE:ab_server> $<TARGET_FILE:${program}> --old "${flags}" ${ARGN})
+        set_tests_properties(mvp_old_${name} PROPERTIES FAIL_REGULAR_EXPRESSION "Sanitizer|runtime error")
+        if(expect)
+            set_tests_properties(mvp_old_${name} PROPERTIES PASS_REGULAR_EXPRESSION "${expect}")
+        endif()
+    endfunction()
+
+    set(CLX "--plc=ControlLogix --path=1,0 --tag=TestBigArray:DINT[2000] --tag=Test_Array_1:DINT[1000]")
+    set(T "protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&plc=ControlLogix")
+
+    mvp_old(tag_rw2_rw "" "${CLX}" tag_rw2 --type=sint32 "--tag=${T}&elem_count=10&name=TestBigArray"
+            --write=1,2,3,4,5,6,7,8,9,10)
+    mvp_old(tag_rw2_slot16 "" "--plc=ControlLogix --path=1,16 --tag=TestBigArray:DINT[2000]" tag_rw2 --type=sint32
+            "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,16&plc=ControlLogix&elem_count=10&name=TestBigArray"
+            --write=1,2,3)
+    mvp_old(tag_rw2_missing_tag "PLCTAG_ERR_BAD_PARAM" "${CLX}" tag_rw2 --type=sint32 "--tag=${T}&name=NoSuchTagAtAll")
+    mvp_old(tag_rw2_index_oob "PLCTAG_ERR_BAD_PARAM" "${CLX}" tag_rw2 --type=sint32 "--tag=${T}&name=TestBigArray[9999]")
+    mvp_old(tag_rw2_elem_count_0 "PLCTAG_ERR_BAD_PARAM" "${CLX}" tag_rw2 --type=sint32
+            "--tag=${T}&elem_count=0&name=TestBigArray")
+    mvp_old(tag_rw2_startup_close "" "${CLX} --startup-close-ms=3000" tag_rw2 --type=sint32
+            "--tag=${T}&name=TestBigArray" --timeout=10000)
+    mvp_old(tag_rw2_small_forward_open "" "${CLX} --reject_size=1 --supported_size=16" tag_rw2 --type=sint32
+            "--tag=${T}&name=TestBigArray" --timeout=10000)
+    mvp_old(tag_rw2_delay_timeout "PLCTAG_ERR_TIMEOUT" "${CLX} --delay-ms=5000" tag_rw2 --type=sint32
+            "--tag=${T}&name=TestBigArray" --timeout=1000)
+    foreach(corrupt conn_id short_cpf short_cip eip_cmd session context)
+        mvp_old(tag_rw2_corrupt_${corrupt} "PLCTAG_ERR_TIMEOUT" "${CLX} --corrupt=${corrupt}:100" tag_rw2 --type=sint32
+                "--tag=${T}&name=TestBigArray")
+    endforeach()
+
+    mvp_old(cip_ops_abort_packed "" "${CLX} --delay-ms=100" test_cip_ops --mode=abort-packed --count=20 "--base=${T}")
+    mvp_old(cip_ops_destroy_in_flight "" "${CLX} --delay-ms=50" test_cip_ops --mode=destroy-in-flight --count=10
+            "--base=${T}")
+    mvp_old(cip_ops_many_tags "" "${CLX}" test_cip_ops --mode=many-tags --count=450 "--base=${T}")
+    mvp_old(write_before_read_abort "" "${CLX}" test_write_before_read --abort-create-read
+            "--tag=${T}&elem_count=1&name=Test_Array_1" "--tag=${T}&elem_count=1000&name=Test_Array_1")
+    mvp_old(write_before_read_missing "" "${CLX}" test_write_before_read --missing-tag "--tag=${T}&name=No_Such_Tag")
+    mvp_old(shutdown_restart "" "${CLX}" test_shutdown_restart "--tag=${T}&name=TestBigArray")
+    mvp_old(create_shutdown_race "" "" test_create_shutdown_race)
+    mvp_old(thread_stress "" "${CLX}" thread_stress 20 "${T}&name=TestBigArray")
+    mvp_old(parallel_write "" "${CLX}" test_parallel_write "--tag=${T}&name=TestBigArray[0]"
+            "--tag=${T}&name=TestBigArray[1]" --rounds=20)
+    if(BUILD_EXAMPLES)
+        mvp_old(example_simple "" "${CLX}" simple "--tag=${T}&elem_count=10&name=TestBigArray")
+        mvp_old(example_async "" "${CLX}" async "--tag=${T}&name=TestBigArray[%d]")
+    endif()
 endif()

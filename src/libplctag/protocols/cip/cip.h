@@ -90,8 +90,8 @@ extern plctag_error_code_t cip_parse_register_reply(byte_slice_t frame, uint32_t
 /* Large Forward Open in SendRRData, to the route path in attrs; conn_id_to is ours, the one replies carry */
 extern byte_slice_t cip_encode_forward_open(byte_slice_t out, uint32_t session, uint64_t context, uint32_t conn_id_to,
                                             uint16_t conn_serial, const char *attrs);
-extern plctag_error_code_t cip_parse_forward_open_reply(byte_slice_t frame, uint32_t session, uint32_t conn_id_to,
-                                                        uint32_t *conn_id_ot);
+extern plctag_error_code_t cip_parse_forward_open_reply(byte_slice_t frame, uint32_t session, uint64_t context,
+                                                        uint32_t conn_id_to, uint32_t *conn_id_ot);
 
 /* Read Tag and Write Tag in SendUnitData, for the name and elem_count in attrs; conn_id_ot is the PLC's */
 extern byte_slice_t cip_encode_read(byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq, const char *attrs);

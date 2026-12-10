@@ -145,6 +145,14 @@ Done:
 
 Gate: the MVP is complete when every test in [MVP_tests.md](MVP_tests.md) passes on all three platforms, and every requirement and facet in its coverage table has a passing test.
 
+Done:
+
+- Every old program builds against the MVP. With all of them on, the old simulator runner passed 116 of 533 cases; nearly every failure is a feature the MVP leaves out.
+- On: test_cip_ops, test_create_shutdown_race, test_parallel_write, test_shutdown_restart, test_write_before_read, thread_stress, tag_rw2, the `simple` and `async` examples, and the unit tests test_cpp_api, test_tag_name_bounds, test_eip_forward_open_peer_close and the two export checks. Their ctest entries are `mvp_old_*` (`src/tests/mvp/CMakeLists.txt`), run through `run_mvp_tests.py --old`.
+- Off: the rest, each with a comment naming what it needs; the list is in [MVP_TODO.md](MVP_TODO.md). `LIBPLCTAG_MVP_OLD_TARGETS` is gone.
+- Build and test commands: `src/tests/mvp/README.md`. Markdown lint: MD040 fixed; MD060 open.
+- The sender context in reply headers is now checked (completed_fixes.md). `tag_rw2 --type=string` looping on an error length is in MVP_TODO.md.
+
 ## Order of risk
 
 The riskiest parts are done early enough to change the design cheaply:

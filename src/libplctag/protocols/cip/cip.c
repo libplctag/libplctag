@@ -173,10 +173,11 @@ static bool is_digit(uint8_t c);
 static byte_slice_t encode_eip_header(byte_slice_t out, uint16_t command, uint16_t len, uint32_t session, uint64_t context);
 static byte_slice_t encode_unit_data(byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq, byte_slice_t cip);
 static byte_slice_t encode_name_path(byte_slice_t out, byte_slice_t name);
-static byte_slice_t parse_eip_header(byte_slice_t in, uint16_t command, uint32_t *session);
+static byte_slice_t parse_eip_header(byte_slice_t in, uint16_t command, uint64_t context, uint32_t *session);
 static byte_slice_t parse_cip_status(byte_slice_t in, uint8_t *service, uint8_t *status, uint16_t *ext_status);
 static byte_slice_t expect_u16(byte_slice_t in, uint16_t expected);
 static byte_slice_t expect_u32(byte_slice_t in, uint32_t expected);
+static byte_slice_t expect_u64(byte_slice_t in, uint64_t expected);
 static int32_t type_size(uint8_t first);
 
 
@@ -308,7 +309,7 @@ extern plctag_error_code_t cip_parse_register_reply(byte_slice_t frame, uint32_t
 
     *session = 0;
 
-    frame = parse_eip_header(frame, EIP_REGISTER_SESSION, &got_session);
+    frame = parse_eip_header(frame, EIP_REGISTER_SESSION, 0, &got_session);
     frame = expect_u16(frame, EIP_PROTOCOL_VERSION);
     frame = byte_slice_skip(frame, 2); /* options */
     frame = byte_slice_end(frame);
@@ -384,8 +385,8 @@ extern byte_slice_t cip_encode_forward_open(byte_slice_t out, uint32_t session, 
 }
 
 
-extern plctag_error_code_t cip_parse_forward_open_reply(byte_slice_t frame, uint32_t session, uint32_t conn_id_to,
-                                                        uint32_t *conn_id_ot)
+extern plctag_error_code_t cip_parse_forward_open_reply(byte_slice_t frame, uint32_t session, uint64_t context,
+                                                        uint32_t conn_id_to, uint32_t *conn_id_ot)
 {
     uint32_t got_session = 0;
     uint32_t got_id_ot = 0;
@@ -396,7 +397,7 @@ extern plctag_error_code_t cip_parse_forward_open_reply(byte_slice_t frame, uint
 
     *conn_id_ot = 0;
 
-    frame = parse_eip_header(frame, EIP_SEND_RR_DATA, &got_session);
+    frame = parse_eip_header(frame, EIP_SEND_RR_DATA, context, &got_session);
     frame = byte_slice_skip(frame, 6); /* interface handle, timeout */
     frame = expect_u16(frame, CPF_ITEM_COUNT);
     frame = expect_u16(frame, CPF_ITEM_NULL);
@@ -517,7 +518,7 @@ extern plctag_error_code_t cip_parse_reply(byte_slice_t frame, uint32_t session,
 
     memset(reply, 0, sizeof(*reply));
 
-    frame = parse_eip_header(frame, EIP_SEND_UNIT_DATA, &got_session);
+    frame = parse_eip_header(frame, EIP_SEND_UNIT_DATA, 0, &got_session);
     frame = byte_slice_skip(frame, 6); /* interface handle, timeout */
     frame = expect_u16(frame, CPF_ITEM_COUNT);
     frame = expect_u16(frame, CPF_ITEM_CONNECTED_ADDRESS);
@@ -755,8 +756,8 @@ static byte_slice_t encode_name_path(byte_slice_t out, byte_slice_t name)
 }
 
 
-/* the header of a reply to command, with status 0 and a length equal to what follows it */
-static byte_slice_t parse_eip_header(byte_slice_t in, uint16_t command, uint32_t *session)
+/* the header of a reply to command, with status 0, the sender context we sent and a length equal to what follows it */
+static byte_slice_t parse_eip_header(byte_slice_t in, uint16_t command, uint64_t context, uint32_t *session)
 {
     uint16_t len = 0;
 
@@ -764,7 +765,8 @@ static byte_slice_t parse_eip_header(byte_slice_t in, uint16_t command, uint32_t
     in = byte_slice_read_u16_le(in, &len);
     in = byte_slice_read_u32_le(in, session);
     in = expect_u32(in, 0);       /* status */
-    in = byte_slice_skip(in, 12); /* sender context, options */
+    in = expect_u64(in, context);
+    in = byte_slice_skip(in, 4); /* options */
 
     if(!byte_slice_has_error(in) && len != byte_slice_len(in)) { return byte_slice_fail(in, PLCTAG_ERR_BAD_REPLY); }
 
@@ -808,6 +810,17 @@ static byte_slice_t expect_u32(byte_slice_t in, uint32_t expected)
     uint32_t got = 0;
 
     in = byte_slice_read_u32_le(in, &got);
+    if(!byte_slice_has_error(in) && got != expected) { return byte_slice_fail(in, PLCTAG_ERR_BAD_REPLY); }
+
+    return in;
+}
+
+
+static byte_slice_t expect_u64(byte_slice_t in, uint64_t expected)
+{
+    uint64_t got = 0;
+
+    in = byte_slice_read_u64_le(in, &got);
     if(!byte_slice_has_error(in) && got != expected) { return byte_slice_fail(in, PLCTAG_ERR_BAD_REPLY); }
 
     return in;

@@ -372,7 +372,7 @@ static plctag_error_code_t forward_open_start(conn_t *c, const char *attrs)
 
 static plctag_error_code_t forward_open_finish(conn_t *c, byte_slice_t frame)
 {
-    return cip_parse_forward_open_reply(frame, c->session, c->conn_id_to, &c->conn_id_ot);
+    return cip_parse_forward_open_reply(frame, c->session, c->conn_id_to, c->conn_id_to, &c->conn_id_ot);
 }
 
 

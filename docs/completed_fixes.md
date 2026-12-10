@@ -2,6 +2,30 @@
 
 Fixes applied to the `simplified_implementation` codebase and its MVP documents, with the date each was completed. Open work is in [MVP_TODO.md](MVP_TODO.md).
 
+## Sender context not checked
+
+**Completed:** 2026-12-10
+
+**Where:** `src/libplctag/protocols/cip/cip.c` `parse_eip_header()`, `cip_parse_forward_open_reply()`; `MVP_requirements.md` M10; tests U12, `mvp_old_tag_rw2_corrupt_context`.
+
+Every reply header's sender context was skipped, so a reply echoing the wrong context was accepted (`ab_server --corrupt=context:100`). Each parser now requires the context its request sent: 0 for RegisterSession and SendUnitData, and the context given to the Forward Open (`conn_id_to`). A mismatch is `PLCTAG_ERR_BAD_REPLY`.
+
+## Build and test commands
+
+**Completed:** 2026-12-10
+
+**Where:** `src/tests/mvp/README.md`.
+
+The macOS toolchain, the ASan and UBSan build, the TSan build, the MinGW cross-build, the `lint` target and the ctest commands for the U, S, W and X tests.
+
+## Untagged code fences in `MVP_architecture.md`
+
+**Completed:** 2026-12-10
+
+**Where:** `MVP_architecture.md`.
+
+The eight pseudo-code fences are now `text` (MD040). MD060 is still open in [MVP_TODO.md](MVP_TODO.md).
+
 ## `plc_tag_destroy(0)` waited forever
 
 **Completed:** 2026-12-09

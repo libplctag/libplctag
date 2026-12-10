@@ -123,7 +123,7 @@ extern const tag_ops_t cip_tag_ops;   /* protocols/cip/cip_ops.c */
 
 Two functions are the only writers of `t->op` and `t->op_id`:
 
-```
+```text
 op_start(t, op):  t->op = op; t->op_id = ++lib.next_op_id; push started_event (if any)
 op_end(t, rc):    t->last_rc = rc; push completed_event with rc; t->op = NULL; broadcast
 ```
@@ -175,7 +175,7 @@ A13. One request in flight per connection. When the connection is up and nothing
 
 A14. Reply matching: `inflight` does not exist. The tag says what it wants (an operation in progress); the connection says what is on the wire (`out_op_id`). A reply must carry `conn_id_to` and the expected sequence number, or `conn_fail()`. Then `out_op_id` and `deadline_ms` are cleared, and the tag with an operation in progress and `op_id` equal to the old `out_op_id` is found by a scan. No match (the operation was aborted, timed out, or its tag destroyed) drops the reply: abort and destroy never touch the connection, and an ended operation's ID never returns. A match ends the operation:
 
-```
+```text
 rc = the CIP status mapped to an error by one table in cip.c, taken from backup/.../ab/error_codes.c; partial transfer (0x06) ──► PLCTAG_ERR_TOO_LARGE
 rc == OK ──► rc = t->op->complete(t, &reply)
 op_end(t, rc)
@@ -203,7 +203,7 @@ A15. `lib.ring` is a fixed array of `MVP_RING_SIZE = 2 * MVP_MAX_TAGS + 1024` en
 
 A16. Loop:
 
-```
+```text
 critical_block(&lib.mu) {
     while(lib.state == RUNNING) {
         now = time_ms()
@@ -350,7 +350,7 @@ A17. `cip.c` holds pure functions with no lock and no state: encode RegisterSess
 
 A18. Create:
 
-```
+```text
 check_timeout(timeout) (A1)
 attr_check(attrs), then cip_attr_check(attrs) (no lock, A28): M1 to M3, M7, M10
 prepare (no lock): t = mem_alloc; t->attrs = bytes_from_str(attrs); c_new = mem_alloc
@@ -373,7 +373,7 @@ Steps that can fail (checks, allocations) run before anything is linked; linking
 
 A19. Read and write:
 
-```
+```text
 check_timeout(timeout) (A1)
 critical_block:
     t = find(id) ──► NOT_FOUND
@@ -400,7 +400,7 @@ A20. Abort: `abort_locked(id)` is `t = find(id)`, then `if(t->op) op_end(t, PLCT
 
 A21. Destroy:
 
-```
+```text
 destroy_locked(t):
     t->op ──► op_end(t, PLCTAG_ERR_ABORT)
     unlink
@@ -427,7 +427,7 @@ A22. Data access. `tag_read_bytes(id, offset, buf, n)` and `tag_write_bytes(id, 
 
 A23. Loop:
 
-```
+```text
 thread name = "cb"
 critical_block(&lib.mu) {
     for(;;) {
@@ -448,7 +448,7 @@ A24. Start, inside a create, under the lock, when the state is `STOPPED`: on the
 
 A25. Shutdown:
 
-```
+```text
 on a library thread ──► NOT_ALLOWED
 critical_block:
     STOPPED ──► OK; SHUTTING_DOWN ──► BUSY

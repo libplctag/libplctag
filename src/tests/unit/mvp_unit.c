@@ -832,18 +832,26 @@ static void test_u12_frames(void)
     n = golden_load("01_register_session_reply", golden, sizeof(golden));
     CHECK(cip_parse_register_reply(byte_slice_make(golden, (int32_t)n), &session) == PLCTAG_STATUS_OK);
     CHECK(session == G_SESSION);
+    golden[12] = 1; /* a sender context we did not send */
+    CHECK(cip_parse_register_reply(byte_slice_make(golden, (int32_t)n), &session) == PLCTAG_ERR_BAD_REPLY);
 
     /* Large Forward Open */
     n = golden_load("02_forward_open_request", golden, sizeof(golden));
     used = byte_slice_used(space, cip_encode_forward_open(space, G_SESSION, G_CONTEXT, G_CONN_ID_TO, G_SERIAL, G_TAG));
     CHECK(same_bytes(used, golden, n));
     n = golden_load("02_forward_open_reply", golden, sizeof(golden));
-    CHECK(cip_parse_forward_open_reply(byte_slice_make(golden, (int32_t)n), G_SESSION, G_CONN_ID_TO, &conn_id_ot)
+    CHECK(cip_parse_forward_open_reply(byte_slice_make(golden, (int32_t)n), G_SESSION, G_CONTEXT, G_CONN_ID_TO,
+                                       &conn_id_ot)
           == PLCTAG_STATUS_OK);
     CHECK(conn_id_ot == G_CONN_ID_OT);
-    CHECK(cip_parse_forward_open_reply(byte_slice_make(golden, (int32_t)n), G_SESSION + 1, G_CONN_ID_TO, &conn_id_ot)
+    CHECK(cip_parse_forward_open_reply(byte_slice_make(golden, (int32_t)n), G_SESSION + 1, G_CONTEXT, G_CONN_ID_TO,
+                                       &conn_id_ot)
           == PLCTAG_ERR_BAD_REPLY);
-    CHECK(cip_parse_forward_open_reply(byte_slice_make(golden, (int32_t)n), G_SESSION, G_CONN_ID_TO + 1, &conn_id_ot)
+    CHECK(cip_parse_forward_open_reply(byte_slice_make(golden, (int32_t)n), G_SESSION, G_CONTEXT, G_CONN_ID_TO + 1,
+                                       &conn_id_ot)
+          == PLCTAG_ERR_BAD_REPLY);
+    CHECK(cip_parse_forward_open_reply(byte_slice_make(golden, (int32_t)n), G_SESSION, G_CONTEXT + 1, G_CONN_ID_TO,
+                                       &conn_id_ot)
           == PLCTAG_ERR_BAD_REPLY);
     CHECK(conn_id_ot == 0);
 
@@ -854,7 +862,8 @@ static void test_u12_frames(void)
     buf[38] = 6;
     buf[39] = 0;
     memcpy(buf + 40, (const uint8_t[]){0xdb, 0x00, 0x01, 0x01, 0x00, 0x01}, 6);
-    CHECK(cip_parse_forward_open_reply(byte_slice_make(buf, 46), G_SESSION, G_CONN_ID_TO, &conn_id_ot) == PLCTAG_ERR_REMOTE_ERR);
+    CHECK(cip_parse_forward_open_reply(byte_slice_make(buf, 46), G_SESSION, G_CONTEXT, G_CONN_ID_TO, &conn_id_ot)
+          == PLCTAG_ERR_REMOTE_ERR);
 
     /* an odd route path gets a pad byte before the Message Router path */
     used = byte_slice_used(space, cip_encode_forward_open(space, 1, 0, 2, 3, "path=1,0,2"));
@@ -884,6 +893,8 @@ static void test_u12_frames(void)
     CHECK(reply.service == (CIP_SERVICE_READ | CIP_SERVICE_REPLY) && reply.status == 0);
     CHECK(same_bytes(reply.type, dint_type, 2));
     CHECK(same_bytes(reply.data, (const uint8_t[]){0, 0, 0, 0}, 4));
+    golden[12] = 1; /* a sender context we did not send */
+    CHECK(cip_parse_reply(byte_slice_make(golden, (int32_t)n), G_READ_SESSION, G_READ_CONN_ID_TO, 1, &reply) == PLCTAG_ERR_BAD_REPLY);
 
     /* the splitter: half a header, half a body, then two frames */
     n2 = golden_load("05_write_tag_reply", golden + n, sizeof(golden) - n);
@@ -963,7 +974,7 @@ static plctag_error_code_t u23_parse(size_t i, uint8_t *data, size_t len)
 
     if(i == 0) { return cip_parse_register_reply(frame, &out); }
 
-    if(i == 1) { return cip_parse_forward_open_reply(frame, G_SESSION, G_CONN_ID_TO, &out); }
+    if(i == 1) { return cip_parse_forward_open_reply(frame, G_SESSION, G_CONTEXT, G_CONN_ID_TO, &out); }
 
     if(i == 2) { return cip_parse_reply(frame, G_SESSION, G_CONN_ID_TO, 3, &reply); }
 
@@ -1699,6 +1710,11 @@ static void plc_reply(sock_t fd, const char *golden, conn_t *c)
     size_t n = golden_load(golden, buf, sizeof(buf));
 
     CHECK(n > 0);
+
+    /* the capture's context is the release library's; the MVP sends conn_id_to, G_CONN_ID_TO here */
+    if(strcmp(golden, "02_forward_open_reply") == 0) {
+        byte_slice_write_u64_le(byte_slice_make(buf + 12, 8), G_CONN_ID_TO);
+    }
 
     if(c) {
         byte_slice_write_u32_le(byte_slice_make(buf + 4, 4), c->session);

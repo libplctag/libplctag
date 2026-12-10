@@ -13,17 +13,16 @@ endif()
 
  set(EXAMPLE_EXECUTABLES
   async
-  bits
+#  bits         (bit tags, plc_tag_get_bit(): out of the MVP)
 #  data_dumper  (in backup/)
-  get_identity
-  multithread
-  shared_tag
+#  get_identity (@identity: out of the MVP)
+#  multithread  (plc_tag_lock(): out of the MVP)
+#  shared_tag   (find_or_create_tag, destroy_tag_after_idle_sec: out of the MVP)
   simple
-  strings
+#  strings      (string calls: out of the MVP)
 )
 
-# ponytail: written for the old library; off until MVP Phase 9.
-if(TARGET plctag_static AND LIBPLCTAG_MVP_OLD_TARGETS)
+if(TARGET plctag_static)
 foreach(example ${EXAMPLE_EXECUTABLES})
     # message("${example}:${CMAKE_BUILD_TYPE} is being compiled with flags=${CMAKE_C_FLAGS}")
 

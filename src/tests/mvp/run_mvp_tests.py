@@ -7,6 +7,11 @@
 # answers "ok" on the test's stdin.  "@stop" kills the server, as a crash would.  Other lines are echoed.
 #
 # Usage: run_mvp_tests.py <ab_server> <program> <test>
+#
+# Old programs (docs/MVP_plan.md, Phase 9) take their own arguments instead:
+#   run_mvp_tests.py <ab_server> <program> --old "<server flags>" [<arg>...]
+# starts one ab_server with only those flags (none if the string is empty) and runs "<program> <arg>...",
+# with {PORT} in each argument replaced by the server's port.
 
 import re
 import socket
@@ -65,8 +70,11 @@ def wait_listening(port, seconds):
 
 
 def start(server, port, flags):
-    cmd = [server, "--plc=ControlLogix", "--path=1,0", "--port=%d" % port] + DEFAULT_TAGS + flags
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return start_flags(server, port, ["--plc=ControlLogix", "--path=1,0"] + DEFAULT_TAGS + flags)
+
+
+def start_flags(server, port, flags):
+    proc = subprocess.Popen([server, "--port=%d" % port] + flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if not wait_listening(port, 10):
         proc.kill()
         raise RuntimeError("ab_server did not start on port %d" % port)
@@ -79,8 +87,19 @@ def stop(proc):
         proc.wait()
 
 
+def run_old(server, program, flags, args):
+    port = free_port()
+    proc = start_flags(server, port, flags.split()) if flags else None
+    try:
+        return subprocess.call([program] + [a.replace("{PORT}", str(port)) for a in args])
+    finally:
+        stop(proc)
+
+
 def main():
     server, program, test = sys.argv[1], sys.argv[2], sys.argv[3]
+    if test == "--old":
+        return run_old(server, program, sys.argv[4], sys.argv[5:])
     specs = SERVERS.get(test, [[]])
     ports = [PORTS.get(test) or free_port() for _ in specs] or [free_port()]
     procs = [None] * len(specs)
