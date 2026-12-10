@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 #
-# Runs one MVP system test (docs/MVP_tests.md, S and W): starts ab_server with the test's flags on a free port,
-# runs "<program> <test> <port>", stops the server.  Exits with the test's exit code.
+# Runs one MVP system test (docs/MVP_tests.md, S and W): starts each of the test's ab_servers on a free port,
+# runs "<program> <test> <port> [<port>...]", stops the servers.  Exits with the test's exit code.
+#
+# A test controls its servers by printing "@start <n>" or "@stop <n>" on stdout; the runner does it and
+# answers "ok" on the test's stdin.  "@stop" kills the server, as a crash would.  Other lines are echoed.
 #
 # Usage: run_mvp_tests.py <ab_server> <program> <test>
 
+import re
 import socket
 import subprocess
 import sys
@@ -15,18 +19,24 @@ DEFAULT_TAGS = [
     "--tag=TestREAL:REAL[1]", "--tag=TestLREAL:LREAL[1]", "--tag=TestArr:DINT[10]", "--tag=Big:DINT[2000]",
 ]
 
-# extra server flags per test; None: no server
-FLAGS = {
-    "S3": ["--delay-ms=200"],
-    "S8": ["--delay-ms=1000"],
-    "S9": ["--delay-ms=200"],
-    "S10": ["--delay-ms=1000"],
-    "S11": ["--delay-ms=500"],
-    "S16": ["--delay-ms=2000"],
-    "S17": ["--delay-ms=500"],
-    "S19": ["--delay-ms=2000"],
-    "S20": ["--delay-ms=2000"],
-    "S21": None,
+# servers per test, one list of extra flags each; default one server, no extra flags.  LATE: not started at first.
+LATE = "late"
+SERVERS = {
+    "S3": [["--delay-ms=200"]],
+    "S8": [["--delay-ms=1000"]],
+    "S9": [["--delay-ms=200"]],
+    "S10": [["--delay-ms=1000"]],
+    "S11": [["--delay-ms=500"]],
+    "S16": [["--delay-ms=2000"]],
+    "S17": [["--delay-ms=500"]],
+    "S19": [["--delay-ms=2000"]],
+    "S20": [["--delay-ms=2000"]],
+    "S21": [],
+    "S25": [[LATE, "--startup-close-ms=1000"]],
+    "S26": [["--no_reply=1"]],
+    "S27": [["--close-every=3"]],
+    "S28": [["--link_offline=2"], ["--out_of_connections=2"]],
+    "S31": [[], []],
 }
 
 # tests that need a fixed port
@@ -50,29 +60,48 @@ def wait_listening(port, seconds):
     return False
 
 
+def start(server, port, flags):
+    cmd = [server, "--plc=ControlLogix", "--path=1,0", "--port=%d" % port] + DEFAULT_TAGS + flags
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not wait_listening(port, 10):
+        proc.kill()
+        raise RuntimeError("ab_server did not start on port %d" % port)
+    return proc
+
+
+def stop(proc):
+    if proc and proc.poll() is None:
+        proc.kill()
+        proc.wait()
+
+
 def main():
     server, program, test = sys.argv[1], sys.argv[2], sys.argv[3]
-    flags = FLAGS.get(test, [])
-    port = PORTS.get(test) or free_port()
-    proc = None
-
-    if flags is not None:
-        cmd = [server, "--plc=ControlLogix", "--path=1,0", "--port=%d" % port] + DEFAULT_TAGS + flags
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if not wait_listening(port, 10):
-            proc.kill()
-            print("ab_server did not start on port %d" % port, file=sys.stderr)
-            return 1
+    specs = SERVERS.get(test, [[]])
+    ports = [PORTS.get(test) or free_port() for _ in specs] or [free_port()]
+    procs = [None] * len(specs)
 
     try:
-        return subprocess.call([program, test, str(port)])
+        for n, flags in enumerate(specs):
+            if LATE not in flags:
+                procs[n] = start(server, ports[n], flags)
+
+        prog = subprocess.Popen([program, test] + [str(p) for p in ports], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True)
+        for line in prog.stdout:
+            m = re.match(r"@(start|stop) (\d+)$", line.strip())
+            if not m:
+                print(line, end="", flush=True)
+                continue
+            n = int(m.group(2))
+            stop(procs[n])
+            procs[n] = start(server, ports[n], [f for f in specs[n] if f != LATE]) if m.group(1) == "start" else None
+            prog.stdin.write("ok\n")
+            prog.stdin.flush()
+        return prog.wait()
     finally:
-        if proc:
-            proc.terminate()
-            try:
-                proc.wait(5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        for proc in procs:
+            stop(proc)
 
 
 if __name__ == "__main__":

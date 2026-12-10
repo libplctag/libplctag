@@ -11,7 +11,8 @@ find_package(Python3 COMPONENTS Interpreter)
 
 # ab_server is defined later (src/tools), so it is named only in generator expressions
 if(Python3_FOUND)
-    foreach(test S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24)
+    foreach(test S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24
+                 S25 S26 S27 S28 S29 S30 S31 S32)
         add_test(NAME mvp_system_${test}
                  COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/run_mvp_tests.py
                          $<TARGET_FILE:ab_server> $<TARGET_FILE:mvp_system> ${test})

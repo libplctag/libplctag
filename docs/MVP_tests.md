@@ -9,7 +9,7 @@ Every requirement (R, LS, M, function rows) and every design facet (A) has at le
 | Prefix | Kind | How it runs |
 |---|---|---|
 | U | Unit | One program `mvp_unit.c` that `#include`s `lib.c`, `io.c` and `cip.c` and calls their static functions directly. No threads, no network. Exits non-zero on the first failure. |
-| S | System | One program, `mvp_system <test> <port>`, with one function per test, using only the public API, against `ab_server` on 127.0.0.1. Exits 0 on pass. A runner script starts `ab_server` with the flags the test names and stops it after. |
+| S | System | One program, `mvp_system <test> <port> [<port>]`, with one function per test, using only the public API, against `ab_server` on 127.0.0.1. Exits 0 on pass. A runner script starts each `ab_server` the test names, with its flags, and stops it after. A test that starts or stops a server mid-test prints `@start <n>` or `@stop <n>` and waits for the runner's `ok` on stdin; `@stop` kills the server. |
 | W | White-box system | As S, but `#include`s the library sources to read `lib` (connection list, counters, state). |
 | X | Stress | Debug build (A27 checks on), once with ASan and UBSan, once with TSan. A watchdog fails the test if it has not finished in time, which is how a deadlock or livelock shows. |
 
@@ -82,12 +82,12 @@ S, W and X tests run on Linux, macOS and Windows.
 | S23 | Attributes | | Library: `version_*`, `debug` set and get through both API pairs and as `Debug`, `DEBUG`; set 6. Tag `TestArr` with `elem_count=10`: `elem_count`, `Elem_Count`, `size`, `elem_size`, an unknown name; set `elem_count`; set on a destroyed ID; the int64 getter for each. | Versions equal the header macros; `debug` round-trips; 6 gives `PLCTAG_ERR_OUT_OF_BOUNDS`; 10, 10, 40, 4, the default; `PLCTAG_ERR_UNSUPPORTED`; `PLCTAG_ERR_NOT_FOUND`; int64 values equal. |
 | S24 | Not implemented | | Call each M9 function on a live tag. | Each returns `PLCTAG_ERR_NOT_IMPLEMENTED`. |
 | S25 | Connect retry | none at first; later `--startup-close-ms=1000` | Async create; start `ab_server` after 3 s. | `CREATED(OK)` within 3 s + `MVP_RETRY_MS` + 2 s. |
-| S26 | Lost reply | `--no_reply=1` | Read, timeout `MVP_REQUEST_TIMEOUT_MS` + 5000. | OK. |
+| S26 | Lost reply | `--no_reply=1` | Sync create, timeout `MVP_REQUEST_TIMEOUT_MS` + `MVP_RETRY_MS` + 5000 (its read is the first connected request, so it loses the reply); read, timeout `MVP_REQUEST_TIMEOUT_MS` + 5000. | Both OK. |
 | S27 | Dropped connections | `--close-every=3` | 50 sync reads, timeout 15000. | All OK. |
 | S28 | Forward Open rejections | `--link_offline=2`, then `--out_of_connections=2` | Sync create, timeout 15000, against each. | OK. |
 | S29 | Send order | | 100 tags on `TestDINT`; start an async read on each in order; record `READ_COMPLETED`. | Completion order equals start order. |
 | S30 | Server restart | | Thread loops sync reads, timeout 10000; kill `ab_server`, restart after 2 s. | Every read OK. |
-| S31 | Two connections | Two servers, two ports | Tags on both; kill one; 20 reads on the other, timeout 1000. | All 20 OK. |
+| S31 | Two connections | Two servers, two ports | Tags on both; kill one; start an async read on its tag; 20 reads on the other, timeout 1000. | All 20 OK. |
 | S32 | Logging | | Debug 0: create, read, capture stderr. Debug 4: the same. | Empty at 0; non-empty at 4. |
 
 ## White-box system tests

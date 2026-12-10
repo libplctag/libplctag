@@ -111,6 +111,8 @@ Gate: S1 to S24 and W1 to W4 pass on macOS and Linux.
 
 No new library code is expected; failures here are fixed in Phases 4 to 6.
 
+Done: S25 to S32 are in `mvp_system.c`; no library change was needed. `run_mvp_tests.py` gained a second server and mid-test start and stop.
+
 Tests: S25 to S32 (reconnects, lost replies, dropped connections, Forward Open rejections, send order, server restart, two connections, logging).
 
 Gate: all pass on macOS and Linux.

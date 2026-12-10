@@ -32,9 +32,9 @@
  ***************************************************************************/
 
 /*
- * The MVP system tests (docs/MVP_tests.md, S1 to S24): the public API only, against ab_server on 127.0.0.1.
- * One program; run_mvp_tests.py starts ab_server with each test's flags and runs "mvp_system <test> <port>".
- * Exits 0 on pass.
+ * The MVP system tests (docs/MVP_tests.md, S1 to S32): the public API only, against ab_server on 127.0.0.1.
+ * One program; run_mvp_tests.py starts ab_server with each test's flags and runs "mvp_system <test> <port> [<port>]".
+ * A test starts or stops a server through the runner with server_cmd().  Exits 0 on pass.
  *
  * ponytail: POSIX threads; Windows comes with the Windows runs in Phase 8.
  */
@@ -47,6 +47,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <libplctag/lib/libplctag.h>
 #include <libplctag/lib/version.h>
@@ -66,6 +67,9 @@
 
 /* a create on a new connection waits for three replies (register, Forward Open, read), each delayed by --delay-ms */
 #define CREATE_TIMEOUT (15000)
+
+#define REQUEST_TIMEOUT_MS (5000) /* MVP_REQUEST_TIMEOUT_MS */
+#define RETRY_MS (5000)           /* MVP_RETRY_MS */
 
 typedef struct {
     int32_t id;
@@ -101,8 +105,18 @@ static void test_s22(void);
 static void test_s22_child(void);
 static void test_s23(void);
 static void test_s24(void);
+static void test_s25(void);
+static void test_s26(void);
+static void test_s27(void);
+static void test_s28(void);
+static void test_s29(void);
+static void test_s30(void);
+static void test_s31(void);
+static void test_s32(void);
 
 static const char *attrs(const char *name);
+static const char *attrs_on(int32_t p, const char *name);
+static void server_cmd(const char *cmd, int32_t n);
 static void record(int32_t id, int32_t event, int32_t status, void *userdata);
 static size_t rec_count(void);
 static rec_t rec_get(size_t i);
@@ -123,10 +137,13 @@ static const struct {
     {"S11", test_s11}, {"S12", test_s12}, {"S13", test_s13}, {"S14", test_s14}, {"S15", test_s15},
     {"S16", test_s16}, {"S17", test_s17}, {"S18", test_s18}, {"S19", test_s19}, {"S20", test_s20},
     {"S21", test_s21}, {"S22", test_s22}, {"S22child", test_s22_child}, {"S23", test_s23}, {"S24", test_s24},
+    {"S25", test_s25}, {"S26", test_s26}, {"S27", test_s27}, {"S28", test_s28}, {"S29", test_s29},
+    {"S30", test_s30}, {"S31", test_s31}, {"S32", test_s32},
 };
 
 static const char *self = NULL;
 static int32_t port = 0;
+static int32_t port2 = 0;
 static char attr_buf[512];
 
 static pthread_mutex_t rec_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -143,6 +160,7 @@ extern int main(int argc, char **argv)
 
     self = argv[0];
     port = (argc > 2) ? (int32_t)atoi(argv[2]) : 0;
+    port2 = (argc > 3) ? (int32_t)atoi(argv[3]) : 0;
 
     for(size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
         if(strcmp(tests[i].name, argv[1]) == 0) {
@@ -163,11 +181,26 @@ extern int main(int argc, char **argv)
  * Helpers.
  */
 
-static const char *attrs(const char *name)
+static const char *attrs(const char *name) { return attrs_on(port, name); }
+
+
+static const char *attrs_on(int32_t p, const char *name)
 {
-    snprintf(attr_buf, sizeof(attr_buf), "protocol=ab_eip&plc=ControlLogix&gateway=127.0.0.1:%d&path=1,0&name=%s", (int)port,
+    snprintf(attr_buf, sizeof(attr_buf), "protocol=ab_eip&plc=ControlLogix&gateway=127.0.0.1:%d&path=1,0&name=%s", (int)p,
              name);
     return attr_buf;
+}
+
+
+/* asks run_mvp_tests.py to "start" or "stop" server n and waits for its "ok" */
+static void server_cmd(const char *cmd, int32_t n)
+{
+    char line[16];
+
+    printf("@%s %d\n", cmd, (int)n);
+    fflush(stdout);
+
+    CHECK(fgets(line, sizeof(line), stdin) && strcmp(line, "ok\n") == 0);
 }
 
 
@@ -1004,4 +1037,169 @@ static void test_s24(void)
     CHECK(plc_tag_get_byte_array_attribute(id, "x", bytes, (int32_t)sizeof(bytes)) == PLCTAG_ERR_NOT_IMPLEMENTED);
     CHECK(plc_tag_get_attribute_size(id, "x") == PLCTAG_ERR_NOT_IMPLEMENTED);
     CHECK(plc_tag_get_size(id) == 4);
+}
+
+
+/* the server starts 3 s after the create, refusing connections for its first second */
+static void test_s25(void)
+{
+    int64_t start = now_ms();
+    int32_t id = plc_tag_create_ex(attrs("TestDINT"), record, NULL, 0);
+    int32_t status = PLCTAG_STATUS_PENDING;
+
+    CHECK(id > 0);
+
+    sleep_ms(3000);
+    server_cmd("start", 0);
+
+    CHECK(rec_wait(id, PLCTAG_EVENT_CREATED, start + 3000 + RETRY_MS + 2000 - now_ms(), &status));
+    CHECK(status == PLCTAG_STATUS_OK);
+}
+
+
+/* the first connected request is the create's read, so the create is the one that loses its reply */
+static void test_s26(void)
+{
+    int32_t id = plc_tag_create(attrs("TestDINT"), REQUEST_TIMEOUT_MS + RETRY_MS + 5000);
+
+    CHECK(id > 0);
+    CHECK(plc_tag_read(id, REQUEST_TIMEOUT_MS + 5000) == PLCTAG_STATUS_OK);
+}
+
+
+static void test_s27(void)
+{
+    int32_t id = create_sync("TestDINT");
+
+    for(size_t i = 0; i < 50; i++) { CHECK(plc_tag_read(id, 15000) == PLCTAG_STATUS_OK); }
+}
+
+
+/* port: --link_offline=2; port2: --out_of_connections=2 */
+static void test_s28(void)
+{
+    CHECK(plc_tag_create(attrs_on(port, "TestDINT"), 15000) > 0);
+    CHECK(plc_tag_create(attrs_on(port2, "TestDINT"), 15000) > 0);
+}
+
+
+static void test_s29(void)
+{
+    int32_t ids[100];
+    size_t done = 0;
+
+    for(size_t i = 0; i < 100; i++) {
+        ids[i] = plc_tag_create_ex(attrs("TestDINT"), record, NULL, CREATE_TIMEOUT);
+        CHECK(ids[i] > 0);
+    }
+
+    for(size_t i = 0; i < 100; i++) { CHECK(plc_tag_read(ids[i], 0) == PLCTAG_STATUS_PENDING); }
+
+    CHECK(rec_wait(ids[99], PLCTAG_EVENT_READ_COMPLETED, TIMEOUT, NULL));
+
+    for(size_t i = 0; i < rec_count(); i++) {
+        rec_t r = rec_get(i);
+
+        if(r.event != PLCTAG_EVENT_READ_COMPLETED) { continue; }
+
+        CHECK(done < 100 && r.id == ids[done] && r.status == PLCTAG_STATUS_OK);
+        done++;
+    }
+
+    CHECK(done == 100);
+}
+
+
+static int32_t s30_id = 0;
+static volatile bool s30_stop = false;
+static volatile int32_t s30_reads = 0;
+
+static void *s30_reader(void *arg)
+{
+    (void)arg;
+
+    while(!s30_stop) {
+        CHECK(plc_tag_read(s30_id, 10000) == PLCTAG_STATUS_OK);
+        s30_reads++;
+    }
+
+    return NULL;
+}
+
+/* reads go on while the server is killed and, 2 s later, restarted; every read must succeed */
+static void test_s30(void)
+{
+    pthread_t reader;
+    int32_t after = 0;
+    int64_t end = 0;
+
+    s30_id = create_sync("TestDINT");
+    CHECK(pthread_create(&reader, NULL, s30_reader, NULL) == 0);
+
+    sleep_ms(500);
+    server_cmd("stop", 0);
+    sleep_ms(2000);
+    server_cmd("start", 0);
+
+    after = s30_reads;
+    end = now_ms() + 15000;
+    while(s30_reads < after + 10 && now_ms() < end) { sleep_ms(10); }
+
+    s30_stop = true;
+    CHECK(pthread_join(reader, NULL) == 0);
+    CHECK(s30_reads >= after + 10);
+}
+
+
+/* a dead connection, still trying to reconnect, does not hold up the other */
+static void test_s31(void)
+{
+    int32_t a = plc_tag_create(attrs_on(port, "TestDINT"), CREATE_TIMEOUT);
+    int32_t b = plc_tag_create(attrs_on(port2, "TestDINT"), CREATE_TIMEOUT);
+
+    CHECK(a > 0 && b > 0);
+
+    server_cmd("stop", 1);
+    CHECK(plc_tag_read(b, 0) == PLCTAG_STATUS_PENDING);
+
+    for(size_t i = 0; i < 20; i++) { CHECK(plc_tag_read(a, 1000) == PLCTAG_STATUS_OK); }
+}
+
+
+/* bytes the library writes to stderr during a create, read and destroy at the given debug level */
+static int64_t s32_stderr_bytes(int32_t level)
+{
+    FILE *f = tmpfile();
+    int32_t saved = 0;
+    int32_t id = 0;
+    int64_t size = 0;
+
+    CHECK(f);
+
+    fflush(stderr);
+    saved = (int32_t)dup(2);
+    CHECK(saved >= 0 && dup2(fileno(f), 2) >= 0);
+
+    plc_tag_set_debug_level(level);
+    id = plc_tag_create(attrs("TestDINT"), CREATE_TIMEOUT);
+    CHECK(id > 0);
+    CHECK(plc_tag_read(id, TIMEOUT) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_destroy(id) == PLCTAG_STATUS_OK);
+    plc_tag_set_debug_level(0);
+
+    fflush(stderr);
+    CHECK(dup2(saved, 2) >= 0);
+    close(saved);
+
+    CHECK(fseek(f, 0, SEEK_END) == 0);
+    size = (int64_t)ftell(f);
+    fclose(f);
+
+    return size;
+}
+
+static void test_s32(void)
+{
+    CHECK(s32_stderr_bytes(0) == 0);
+    CHECK(s32_stderr_bytes(4) > 0);
 }
