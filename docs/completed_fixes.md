@@ -2,6 +2,14 @@
 
 Fixes applied to the `simplified_implementation` codebase and its MVP documents, with the date each was completed. Open work is in [MVP_TODO.md](MVP_TODO.md).
 
+## Replace `frame_t` with a `byte_buf_t` buffer and a data slice
+
+**Completed:** 2026-12-11
+
+**Where:** `src/utils/byte_buf.h` (was `bytes.h`), `src/utils/byte_slice.h`, `src/libplctag/protocols/cip/io.c`, `src/tests/unit/mvp_unit.c` (U29); `frame.h` moved to `backup/`.
+
+`bytes_t` is renamed `byte_buf_t`, with its functions `byte_buf_*`. A connection's `tx` and `rx` are `byte_buf_t` buffers of `MVP_FRAME_MAX` bytes allocated by `conn_new()`; the bytes held are the slices `tx_data` and `rx_data` in `conn_t`. New helpers `byte_buf_space()`, `byte_buf_extend()` and `byte_buf_clear()`; `byte_slice_skip()` cuts the front and `byte_slice_compress()` moves the rest down. Sizing the buffers from the negotiated Forward Open is left for later.
+
 ## `.claude/AGENTS.md` pointed at the old guidelines
 
 **Completed:** 2026-12-10

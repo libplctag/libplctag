@@ -46,7 +46,7 @@
 #include <libplctag/lib/tag.h>
 #include <libplctag/protocols/cip/cip.h>
 #include <utils/byte_slice.h>
-#include <utils/bytes.h>
+#include <utils/byte_buf.h>
 #include <utils/debug.h>
 
 
@@ -55,15 +55,15 @@ static byte_slice_t write_encode(const tag_t *t, byte_slice_t out, uint32_t sess
 static plctag_error_code_t create_complete(tag_t *t, const cip_reply_t *reply);
 static plctag_error_code_t read_complete(tag_t *t, const cip_reply_t *reply);
 static plctag_error_code_t write_complete(tag_t *t, const cip_reply_t *reply);
-static bytes_t *bytes_from_slice(byte_slice_t s);
+static byte_buf_t *byte_buf_from_slice(byte_slice_t s);
 
 
 /* a create is a read: its reply gives the type and the data size */
-static const tag_op_t cip_create_op = {0, PLCTAG_EVENT_CREATED, read_encode, create_complete};
-static const tag_op_t cip_read_op = {PLCTAG_EVENT_READ_STARTED, PLCTAG_EVENT_READ_COMPLETED, read_encode, read_complete};
-static const tag_op_t cip_write_op = {PLCTAG_EVENT_WRITE_STARTED, PLCTAG_EVENT_WRITE_COMPLETED, write_encode, write_complete};
+static const op_kind_t cip_create_op = {0, PLCTAG_EVENT_CREATED, read_encode, create_complete};
+static const op_kind_t cip_read_op = {PLCTAG_EVENT_READ_STARTED, PLCTAG_EVENT_READ_COMPLETED, read_encode, read_complete};
+static const op_kind_t cip_write_op = {PLCTAG_EVENT_WRITE_STARTED, PLCTAG_EVENT_WRITE_COMPLETED, write_encode, write_complete};
 
-const tag_ops_t cip_tag_ops = {&cip_create_op, &cip_read_op, &cip_write_op};
+const tag_vtable_t cip_tag_ops = {&cip_create_op, &cip_read_op, &cip_write_op};
 
 
 static byte_slice_t read_encode(const tag_t *t, byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq)
@@ -75,32 +75,32 @@ static byte_slice_t read_encode(const tag_t *t, byte_slice_t out, uint32_t sessi
 /* sends write_buf, the commit, not data (R14); a request larger than the connection is PLCTAG_ERR_TOO_LARGE (M4) */
 static byte_slice_t write_encode(const tag_t *t, byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq)
 {
-    return cip_encode_write(out, session, conn_id_ot, seq, (const char *)t->attrs->data, bytes_slice(t->type),
-                            bytes_slice(t->write_buf));
+    return cip_encode_write(out, session, conn_id_ot, seq, (const char *)t->attrs->data, byte_buf_slice(t->type),
+                            byte_buf_slice(t->write_buf));
 }
 
 
 /* stores the type, and allocates data and write_buf at the size the PLC returned (A7: data stands for all three) */
 static plctag_error_code_t create_complete(tag_t *t, const cip_reply_t *reply)
 {
-    bytes_t *type = NULL;
-    bytes_t *data = NULL;
-    bytes_t *write_buf = NULL;
+    byte_buf_t *type = NULL;
+    byte_buf_t *data = NULL;
+    byte_buf_t *write_buf = NULL;
 
     if(reply->service != (CIP_SERVICE_READ | CIP_SERVICE_REPLY)) {
         pdebug(DEBUG_WARN, t->id, "Create got a reply to service 0x%02x, not a read.", (unsigned)reply->service);
         return PLCTAG_ERR_BAD_REPLY;
     }
 
-    type = bytes_from_slice(reply->type);
-    data = bytes_from_slice(reply->data);
-    write_buf = bytes_alloc((size_t)byte_slice_len(reply->data));
+    type = byte_buf_from_slice(reply->type);
+    data = byte_buf_from_slice(reply->data);
+    write_buf = byte_buf_alloc((size_t)byte_slice_len(reply->data));
 
     if(!type || !data || !write_buf) {
         pdebug(DEBUG_WARN, t->id, "No memory for the tag's %d bytes of data.", (int)byte_slice_len(reply->data));
-        bytes_free(type);
-        bytes_free(data);
-        bytes_free(write_buf);
+        byte_buf_free(type);
+        byte_buf_free(data);
+        byte_buf_free(write_buf);
         return PLCTAG_ERR_NO_MEM;
     }
 
@@ -145,9 +145,9 @@ static plctag_error_code_t write_complete(tag_t *t, const cip_reply_t *reply)
 }
 
 
-static bytes_t *bytes_from_slice(byte_slice_t s)
+static byte_buf_t *byte_buf_from_slice(byte_slice_t s)
 {
-    bytes_t *b = bytes_alloc((size_t)byte_slice_len(s));
+    byte_buf_t *b = byte_buf_alloc((size_t)byte_slice_len(s));
 
     if(!b) { return NULL; }
 

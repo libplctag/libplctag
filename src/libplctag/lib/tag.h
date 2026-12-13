@@ -35,7 +35,7 @@
 
 /*
  * Tags and their operations (docs/MVP_architecture.md A7, A32), shared by lib.c and the protocol code.  lib.c
- * owns the tag list and every change of t->op; a protocol supplies the operations through tag_ops_t.
+ * owns the tag list and every change of t->op; a protocol supplies the operations through tag_vtable_t.
  */
 
 #include <stdbool.h>
@@ -43,7 +43,7 @@
 
 #include <libplctag/lib/libplctag.h>
 #include <utils/byte_slice.h>
-#include <utils/bytes.h>
+#include <utils/byte_buf.h>
 
 
 struct conn_t;
@@ -60,24 +60,24 @@ typedef struct {
     /* the request into out, as the CIP encoders do: returns what is left, or an error slice */
     byte_slice_t (*encode)(const struct tag_t *t, byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq);
     plctag_error_code_t (*complete)(struct tag_t *t, const struct cip_reply_t *reply);
-} tag_op_t;
+} op_kind_t;
 
 /* a protocol's operations; a tag points to its protocol's set from create on */
 typedef struct {
-    const tag_op_t *create;
-    const tag_op_t *read;
-    const tag_op_t *write;
-} tag_ops_t;
+    const op_kind_t *create;
+    const op_kind_t *read;
+    const op_kind_t *write;
+} tag_vtable_t;
 
 typedef struct tag_t {
     struct tag_t *next;     /* lib.tags */
     struct conn_t *conn;    /* set once by create; never changes */
-    const tag_ops_t *ops;   /* the protocol's operations; set once by create */
-    const tag_op_t *op;     /* the operation in progress (A32); NULL when none */
-    bytes_t *attrs;         /* the attribute string, as given (A28, A29) */
-    bytes_t *data;          /* the app's view; NULL until the create succeeds */
-    bytes_t *write_buf;     /* the commit: data as it was at plc_tag_write() */
-    bytes_t *type;          /* from the create read; sent back in writes */
+    const tag_vtable_t *ops; /* the protocol's operations; set once by create */
+    const op_kind_t *op;    /* the operation in progress (A32); NULL when none */
+    byte_buf_t *attrs;         /* the attribute string, as given (A28, A29) */
+    byte_buf_t *data;          /* the app's view; NULL until the create succeeds */
+    byte_buf_t *write_buf;     /* the commit: data as it was at plc_tag_write() */
+    byte_buf_t *type;          /* from the create read; sent back in writes */
     tag_callback_t fn;      /* NULL: no events (A15) */
     void *userdata;
     uint64_t op_id;         /* the current or last operation, unique (A32) */

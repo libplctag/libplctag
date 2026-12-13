@@ -52,7 +52,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <utils/random_utils.h>
+#include <utils/native.h>
 
 #define REQUIRED_VERSION 2, 4, 1
 

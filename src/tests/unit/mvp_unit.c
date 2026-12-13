@@ -62,7 +62,8 @@
 #include <libplctag/lib/lib.c>
 #include <libplctag/protocols/cip/io.c>
 
-#include <utils/bytes.h>
+#include <utils/byte_buf.h>
+#include <utils/byte_slice.h>
 #include <utils/debug.h>
 #include <libplctag/lib/libplctag.h>
 #include <libplctag/lib/mvp_limits.h>
@@ -72,7 +73,6 @@
 #include <libplctag/lib/tag.h>
 #include <libplctag/lib/version.h>
 #include <libplctag/protocols/cip/cip_limits.h>
-#include <libplctag/protocols/cip/frame.h>
 #include <libplctag/protocols/cip/io.h>
 #include <utils/native.h>
 
@@ -188,91 +188,116 @@ extern int main(void)
 }
 
 
-/* U24: bytes_t */
+/* U24: byte_buf_t */
 static void test_u24_bytes(void)
 {
     int32_t live_at_start = atomic_i32_load(&mem_live_count);
-    bytes_t *b = NULL;
+    byte_buf_t *b = NULL;
 
-    b = bytes_alloc(0);
+    b = byte_buf_alloc(0);
     CHECK(b && b->len == 0 && b->data[0] == 0);
-    bytes_free(b);
+    byte_buf_free(b);
 
-    b = bytes_alloc(1);
+    b = byte_buf_alloc(1);
     CHECK(b && b->len == 1 && b->data[0] == 0 && b->data[1] == 0);
-    bytes_free(b);
+    byte_buf_free(b);
 
     /* no size limit of its own: 1 MiB is allocated as asked */
-    b = bytes_alloc(1024 * 1024);
+    b = byte_buf_alloc(1024 * 1024);
     CHECK(b && b->len == 1024 * 1024 && b->data[1024 * 1024] == 0);
-    bytes_free(b);
+    byte_buf_free(b);
 
     /* only a length a byte_slice_t cannot view is refused */
-    CHECK(bytes_alloc((size_t)INT32_MAX + 1) == NULL);
-    CHECK(bytes_alloc(SIZE_MAX) == NULL);
+    CHECK(byte_buf_alloc((size_t)INT32_MAX + 1) == NULL);
+    CHECK(byte_buf_alloc(SIZE_MAX) == NULL);
 
-    b = bytes_from_str("abc");
+    b = byte_buf_from_str("abc");
     CHECK(b && b->len == 3 && memcmp(b->data, "abc", 4) == 0);
-    bytes_free(b);
-    CHECK(bytes_from_str(NULL) == NULL);
+    byte_buf_free(b);
+    CHECK(byte_buf_from_str(NULL) == NULL);
 
-    b = bytes_alloc(16);
+    b = byte_buf_alloc(16);
     CHECK(b);
-    CHECK(!bytes_check(b, -1, 1));
-    CHECK(!bytes_check(b, 0, -1));
-    CHECK(bytes_check(b, 16, 0));
-    CHECK(bytes_check(b, 0, 16));
-    CHECK(bytes_check(b, 12, 4));
-    CHECK(!bytes_check(b, 0, 17));
-    CHECK(!bytes_check(b, 13, 4));
-    CHECK(!bytes_check(b, INT32_MAX, INT32_MAX));
-    CHECK(!bytes_check(b, INT64_MAX / 2, INT64_MAX / 2));
-    CHECK(!bytes_check(NULL, 0, 0));
-    bytes_free(b);
+    CHECK(!byte_buf_check(b, -1, 1));
+    CHECK(!byte_buf_check(b, 0, -1));
+    CHECK(byte_buf_check(b, 16, 0));
+    CHECK(byte_buf_check(b, 0, 16));
+    CHECK(byte_buf_check(b, 12, 4));
+    CHECK(!byte_buf_check(b, 0, 17));
+    CHECK(!byte_buf_check(b, 13, 4));
+    CHECK(!byte_buf_check(b, INT32_MAX, INT32_MAX));
+    CHECK(!byte_buf_check(b, INT64_MAX / 2, INT64_MAX / 2));
+    CHECK(!byte_buf_check(NULL, 0, 0));
+    byte_buf_free(b);
 
     CHECK(atomic_i32_load(&mem_live_count) == live_at_start);
 }
 
 
-/* U29: frame_t */
+/* U29: a stream buffer: byte_buf_t with a data slice */
 static void test_u29_frame(void)
 {
-    static frame_t f;
+    byte_buf_t *b = byte_buf_alloc(MVP_FRAME_MAX);
+    byte_slice_t data;
     byte_slice_t space;
 
-    frame_clear(&f);
-    CHECK(frame_add(&f, 0) == PLCTAG_STATUS_OK && f.len == 0);
+    CHECK(b != NULL);
+    if(!b) { return; }
 
-    /* fill the whole frame through frame_space() */
-    space = frame_space(&f);
+    data = byte_buf_clear(b);
+    CHECK(byte_slice_len(data) == 0);
+    data = byte_buf_extend(b, data, byte_buf_space(b, data));
+    CHECK(!byte_slice_has_error(data) && byte_slice_len(data) == 0);
+
+    /* fill the whole buffer through byte_buf_space() */
+    space = byte_buf_space(b, data);
     CHECK(byte_slice_len(space) == MVP_FRAME_MAX);
     memset(byte_slice_get_data(space), 0xAB, MVP_FRAME_MAX);
-    CHECK(frame_add(&f, MVP_FRAME_MAX) == PLCTAG_STATUS_OK && f.len == MVP_FRAME_MAX);
-    CHECK(byte_slice_len(frame_space(&f)) == 0);
+    data = byte_buf_extend(b, data, byte_slice_skip(space, MVP_FRAME_MAX));
+    CHECK(byte_slice_len(data) == MVP_FRAME_MAX);
+    CHECK(byte_slice_len(byte_buf_space(b, data)) == 0);
 
-    /* one past the free space fails and changes nothing */
-    CHECK(frame_add(&f, 1) == PLCTAG_ERR_TOO_LARGE && f.len == MVP_FRAME_MAX);
+    /* one past the free space fails */
+    CHECK(byte_slice_has_error(byte_slice_skip(byte_buf_space(b, data), 1)));
 
-    /* consume 0, part, too much, all */
-    CHECK(frame_consume(&f, 0) == PLCTAG_STATUS_OK && f.len == MVP_FRAME_MAX);
-    f.data[2] = 0x11;
-    CHECK(frame_consume(&f, 2) == PLCTAG_STATUS_OK && f.len == MVP_FRAME_MAX - 2);
-    CHECK(f.data[0] == 0x11 && f.data[MVP_FRAME_MAX - 3] == 0xAB);
-    CHECK(f.data[MVP_FRAME_MAX - 2] == 0 && f.data[MVP_FRAME_MAX - 1] == 0);
-    CHECK(frame_consume(&f, f.len + 1) == PLCTAG_ERR_OUT_OF_BOUNDS && f.len == MVP_FRAME_MAX - 2);
-    CHECK(frame_consume(&f, f.len) == PLCTAG_STATUS_OK && f.len == 0 && f.data[0] == 0);
+    /* a remainder from another buffer fails */
+    CHECK(byte_slice_has_error(byte_buf_extend(b, data, byte_slice_make(space.data + 1, 0))));
 
-    /* a frame and a half: consuming the first frame leaves the half intact at the front */
-    space = frame_space(&f);
+    /* data from another buffer fails */
+    CHECK(byte_slice_has_error(byte_buf_extend(b, byte_slice_make(space.data + 1, 0), byte_buf_space(b, data))));
+
+    /* a rest before the end of data fails: data never shrinks */
+    CHECK(byte_slice_has_error(byte_buf_extend(b, data, byte_slice_skip(byte_buf_slice(b), 10))));
+
+    /* a rest past the end of b fails */
+    space = byte_buf_space(b, data);
+    space.start++;
+    CHECK(byte_slice_has_error(byte_buf_extend(b, data, space)));
+
+    /* cut 0, part, too much, all */
+    CHECK(byte_slice_len(byte_slice_skip(data, 0)) == MVP_FRAME_MAX);
+    b->data[2] = 0x11;
+    data = byte_slice_skip(data, 2);
+    CHECK(byte_slice_len(data) == MVP_FRAME_MAX - 2 && byte_slice_get_data(data)[0] == 0x11);
+    CHECK(byte_slice_has_error(byte_slice_skip(data, byte_slice_len(data) + 1)));
+    data = byte_slice_skip(data, byte_slice_len(data));
+    CHECK(!byte_slice_has_error(data) && byte_slice_len(data) == 0);
+
+    /* a frame and a half: cutting the first frame and compressing leaves the half at the front */
+    data = byte_slice_compress(data);
+    space = byte_buf_space(b, data);
     for(uint8_t i = 0; i < 15; i++) { byte_slice_get_data(space)[i] = i; }
-    CHECK(frame_add(&f, 15) == PLCTAG_STATUS_OK);
-    CHECK(frame_consume(&f, 10) == PLCTAG_STATUS_OK && f.len == 5);
-    for(uint8_t i = 0; i < 5; i++) { CHECK(f.data[i] == (uint8_t)(10 + i)); }
-    CHECK(frame_slice(&f).len == 5);
+    data = byte_buf_extend(b, data, byte_slice_skip(space, 15));
+    data = byte_slice_compress(byte_slice_skip(data, 10));
+    CHECK(byte_slice_len(data) == 5 && byte_slice_get_data(data) == b->data);
+    for(uint8_t i = 0; i < 5; i++) { CHECK(b->data[i] == (uint8_t)(10 + i)); }
+    CHECK(byte_slice_len(byte_buf_space(b, data)) == MVP_FRAME_MAX - 5);
 
-    frame_clear(&f);
-    CHECK(f.len == 0);
-    for(size_t i = 0; i < MVP_FRAME_MAX; i++) { CHECK(f.data[i] == 0); }
+    data = byte_buf_clear(b);
+    CHECK(byte_slice_len(data) == 0);
+    for(size_t i = 0; i < MVP_FRAME_MAX; i++) { CHECK(b->data[i] == 0); }
+
+    byte_buf_free(b);
 }
 
 
@@ -933,7 +958,7 @@ static void test_u22_encoding(void)
     static uint8_t a[MVP_FRAME_MAX];
     static uint8_t b[MVP_FRAME_MAX];
     static uint8_t c[MVP_FRAME_MAX];
-    bytes_t *copy = bytes_from_str(G_TAG);
+    byte_buf_t *copy = byte_buf_from_str(G_TAG);
     byte_slice_t sa = byte_slice_make(a, (int32_t)sizeof(a));
     byte_slice_t sb = byte_slice_make(b, (int32_t)sizeof(b));
     byte_slice_t sc = byte_slice_make(c, (int32_t)sizeof(c));
@@ -946,7 +971,7 @@ static void test_u22_encoding(void)
     CHECK(same_bytes(sb, a, (size_t)byte_slice_len(sa)));
     CHECK(same_bytes(sc, a, (size_t)byte_slice_len(sa)));
     CHECK(copy->len == strlen(G_TAG) && memcmp(copy->data, G_TAG, copy->len) == 0);
-    bytes_free(copy);
+    byte_buf_free(copy);
 }
 
 
@@ -1076,7 +1101,7 @@ static tag_t *test_tag(int32_t id, bool with_fn, size_t data_len)
     CHECK(t);
     t->id = id;
     t->ops = &cip_tag_ops;
-    t->attrs = bytes_from_str("name=x");
+    t->attrs = byte_buf_from_str("name=x");
     CHECK(t->attrs);
 
     if(with_fn) {
@@ -1085,9 +1110,9 @@ static tag_t *test_tag(int32_t id, bool with_fn, size_t data_len)
     }
 
     if(data_len > 0) {
-        t->data = bytes_alloc(data_len);
-        t->write_buf = bytes_alloc(data_len);
-        t->type = bytes_alloc(2);
+        t->data = byte_buf_alloc(data_len);
+        t->write_buf = byte_buf_alloc(data_len);
+        t->type = byte_buf_alloc(2);
         CHECK(t->data && t->write_buf && t->type);
     }
 
@@ -1173,7 +1198,7 @@ static void test_u4_tag_list(void)
 /* U2: tag state, op_start(), op_end() */
 static void test_u2_ops(void)
 {
-    const tag_op_t *ops[3] = {cip_tag_ops.create, cip_tag_ops.read, cip_tag_ops.write};
+    const op_kind_t *ops[3] = {cip_tag_ops.create, cip_tag_ops.read, cip_tag_ops.write};
     tag_t *t = test_tag(10, true, 0);
     uint64_t last_op_id = 0;
 
@@ -1196,7 +1221,7 @@ static void test_u2_ops(void)
 
     /* derived state (A7): create failed with no data, then ready once data exists */
     CHECK(t->op == NULL && t->data == NULL);
-    t->data = bytes_alloc(4);
+    t->data = byte_buf_alloc(4);
     CHECK(t->op == NULL && t->data != NULL);
 
     tags_clear();
@@ -1428,7 +1453,7 @@ static void test_u13_complete(void)
 /* U17: abort_locked() */
 static void test_u17_abort(void)
 {
-    const tag_op_t *ops[3] = {cip_tag_ops.create, cip_tag_ops.read, cip_tag_ops.write};
+    const op_kind_t *ops[3] = {cip_tag_ops.create, cip_tag_ops.read, cip_tag_ops.write};
     tag_t *t = test_tag(40, true, 0);
 
     CHECK(abort_locked(41) == PLCTAG_ERR_NOT_FOUND);
@@ -1666,8 +1691,8 @@ static tag_t *io_tag(int32_t id, const char *attrs, conn_t *c, size_t data_len)
 {
     tag_t *t = test_tag(id, false, data_len);
 
-    bytes_free(t->attrs);
-    t->attrs = bytes_from_str(attrs);
+    byte_buf_free(t->attrs);
+    t->attrs = byte_buf_from_str(attrs);
     CHECK(t->attrs);
     t->conn = c;
 
@@ -1746,8 +1771,8 @@ static void check_failed(conn_t *c, tag_t *t)
     int64_t now = time_ms();
 
     CHECK(c->sock == SOCK_INVALID && c->step == 0 && c->deadline_ms == 0 && c->out_op_id == 0);
-    CHECK(c->tx.len == 0 && c->rx.len == 0);
-    for(size_t i = 0; i < MVP_FRAME_MAX; i++) { CHECK(c->tx.data[i] == 0 && c->rx.data[i] == 0); }
+    CHECK(byte_slice_len(c->tx_data) == 0 && byte_slice_len(c->rx_data) == 0);
+    for(size_t i = 0; i < MVP_FRAME_MAX; i++) { CHECK(c->tx->data[i] == 0 && c->rx->data[i] == 0); }
     CHECK(c->retry_at_ms > now + MVP_RETRY_MS - 1000 && c->retry_at_ms <= now + MVP_RETRY_MS);
     CHECK(t->op != NULL);
 }
@@ -1907,19 +1932,19 @@ static void test_u15_send_order(void)
     io_tag(104, G_TAG, a, 4)->op_id = 2; /* older, but no operation */
 
     send_next_op(a, 1000);
-    CHECK(a->out_op_id == 3 && a->tx.len > 0 && a->seq == 1 && a->deadline_ms == 1000 + MVP_REQUEST_TIMEOUT_MS);
+    CHECK(a->out_op_id == 3 && byte_slice_len(a->tx_data) > 0 && a->seq == 1 && a->deadline_ms == 1000 + MVP_REQUEST_TIMEOUT_MS);
 
     /* U21 */
-    frame_clear(&a->tx);
+    a->tx_data = byte_buf_clear(a->tx);
     a->out_op_id = 0;
     a->deadline_ms = 0;
-    bytes_free(picked->write_buf);
-    picked->write_buf = bytes_alloc(CIP_CONN_SIZE + 1);
+    byte_buf_free(picked->write_buf);
+    picked->write_buf = byte_buf_alloc(CIP_CONN_SIZE + 1);
     CHECK(picked->write_buf);
     picked->op = picked->ops->write;
     send_next_op(a, 1000);
     CHECK(picked->op == NULL && picked->last_rc == PLCTAG_ERR_TOO_LARGE);
-    CHECK(a->tx.len == 0 && a->out_op_id == 0 && a->deadline_ms == 0);
+    CHECK(byte_slice_len(a->tx_data) == 0 && a->out_op_id == 0 && a->deadline_ms == 0);
 
     tags_clear();
     conn_free(a);

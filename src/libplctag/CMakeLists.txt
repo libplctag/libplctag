@@ -61,8 +61,6 @@ set ( libplctag_SRCS
 #                    "${CMAKE_CURRENT_LIST_DIR}/../utils/hashtable.c"
 #                    "${CMAKE_CURRENT_LIST_DIR}/../utils/hashtable.h"
 #                    "${CMAKE_CURRENT_LIST_DIR}/../utils/macros.h"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/random_utils.c"
-                     "${CMAKE_CURRENT_LIST_DIR}/../utils/random_utils.h"
 #                    "${CMAKE_CURRENT_LIST_DIR}/../utils/rc.c"
 #                    "${CMAKE_CURRENT_LIST_DIR}/../utils/rc.h"
                      "${CMAKE_CURRENT_LIST_DIR}/../utils/backoff.c"
@@ -80,8 +78,8 @@ set ( libplctag_SRCS
 
 # MVP sources (docs/MVP_plan.md), relative to src/.  Each is added once it exists, so the build works at every phase.
 set(libplctag_MVP_FILES
-    utils/native.h utils/native.c utils/bytes.h utils/debug.h utils/debug.c
-    libplctag/lib/mvp_limits.h libplctag/protocols/cip/frame.h libplctag/protocols/cip/cip_limits.h
+    utils/native.h utils/native.c utils/byte_buf.h utils/debug.h utils/debug.c
+    libplctag/lib/mvp_limits.h libplctag/protocols/cip/cip_limits.h
     libplctag/lib/attr_list.h libplctag/lib/attr.h libplctag/lib/attr.c
     libplctag/protocols/cip/cip.h libplctag/protocols/cip/cip.c libplctag/protocols/cip/io.c
     libplctag/lib/tag.h libplctag/protocols/cip/cip_ops.h libplctag/protocols/cip/cip_ops.c libplctag/lib/lib.c)

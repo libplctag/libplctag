@@ -36,9 +36,9 @@ These rules govern all MVP code on `simplified_implementation`. They condense [c
 
 ## Memory and data
 
-- Owned byte arrays are `bytes_t`; fixed-size buffers are `frame_t`; borrowed views are `byte_slice_t` and are never stored in a struct (A29).
-- A buffer's length lives only in its `bytes_t` or `frame_t`. No separate size field.
-- Every access to tag data goes through `bytes_check()`; every wire read and write goes through `byte_slice_t`.
+- Owned byte arrays are `byte_buf_t`; borrowed views are `byte_slice_t` and are never stored in a struct (A29), except a connection's `tx_data`/`rx_data`, the view of the bytes held in its own `tx`/`rx` buffer.
+- A buffer's length lives only in its `byte_buf_t`. No separate size field.
+- Every access to tag data goes through `byte_buf_check()`; every wire read and write goes through `byte_slice_t`.
 - Allocate with `mem_alloc()` (zeroed) and free with `mem_free()` (A26).
 - The `MVP_*` limits are in `mvp_limits.h` (library) and `protocols/cip/cip_limits.h` (CIP); all attribute limits are in `attr_list.h`, and the whole-string limit in `attr.h`.
 
@@ -46,6 +46,7 @@ These rules govern all MVP code on `simplified_implementation`. They condense [c
 
 - No platform layer; never use the old `platform.h`. Call the OS directly (A26).
 - Where Linux, BSD, macOS and Windows differ: inline `#ifdef _WIN32` for one or two places, otherwise a small `static inline` wrapper or `#define` in `native.h`.
+- Random values come from `random_u64()` in `native.c`, the OS's 64-bit source; never `rand()` or similar.
 - All code compiles without change on Linux, macOS, BSD and Windows.
 
 ## Files

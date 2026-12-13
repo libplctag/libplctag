@@ -61,7 +61,7 @@
 #include <libplctag/lib/tag.h>
 #include <libplctag/protocols/cip/cip.h>
 #include <libplctag/protocols/cip/cip_limits.h>
-#include <libplctag/protocols/cip/frame.h>
+#include <utils/byte_buf.h>
 #include <utils/byte_slice.h>
 #include <utils/debug.h>
 #include <utils/native.h>
@@ -104,8 +104,10 @@ typedef struct conn_t {
     uint32_t conn_id_ot;  /* the PLC's; requests carry it */
     uint32_t conn_id_to;  /* ours; replies carry it */
     uint16_t seq;         /* of the last request; its reply must carry it */
-    frame_t tx;
-    frame_t rx;
+    byte_buf_t *tx;       /* MVP_FRAME_MAX bytes, allocated once by conn_new() */
+    byte_buf_t *rx;
+    byte_slice_t tx_data; /* the bytes in tx not yet sent */
+    byte_slice_t rx_data; /* the bytes in rx not yet handled */
 } conn_t;
 
 /* a setup step (A12): start() sends, given the attribute string of any tag on the connection */
@@ -139,6 +141,7 @@ static void conn_events(conn_t *c, int16_t revents, int64_t now);
 static plctag_error_code_t step_finish(conn_t *c, byte_slice_t frame);
 static void send_next_op(conn_t *c, int64_t now);
 static plctag_error_code_t handle_reply(conn_t *c, byte_slice_t frame);
+static byte_slice_t tx_space(conn_t *c);
 static plctag_error_code_t tx_add(conn_t *c, byte_slice_t rest);
 static plctag_error_code_t tx_send(conn_t *c);
 static plctag_error_code_t rx_recv(conn_t *c);
@@ -165,7 +168,19 @@ extern conn_t *conn_new(void)
 {
     conn_t *c = (conn_t *)mem_alloc(sizeof(conn_t));
 
-    if(c) { c->sock = SOCK_INVALID; }
+    if(!c) { return NULL; }
+
+    c->sock = SOCK_INVALID;
+    c->tx = byte_buf_alloc(MVP_FRAME_MAX);
+    c->rx = byte_buf_alloc(MVP_FRAME_MAX);
+
+    if(!c->tx || !c->rx) {
+        conn_free(c);
+        return NULL;
+    }
+
+    c->tx_data = byte_buf_clear(c->tx);
+    c->rx_data = byte_buf_clear(c->rx);
 
     return c;
 }
@@ -177,6 +192,8 @@ extern void conn_free(conn_t *c)
 
     if(c->sock != SOCK_INVALID) { sock_close(c->sock); }
 
+    byte_buf_free(c->tx);
+    byte_buf_free(c->rx);
     mem_free(c);
 }
 
@@ -226,7 +243,7 @@ extern void io_pass_locked(mutex_t *mu)
         if(c->sock != SOCK_INVALID && n < MVP_MAX_TAGS) {
             fds[n].fd = c->sock;
             fds[n].events = POLLIN;
-            if(c->step == 0 || c->tx.len > 0) { fds[n].events |= POLLOUT; }
+            if(c->step == 0 || byte_slice_len(c->tx_data) > 0) { fds[n].events |= POLLOUT; }
             fds[n].revents = 0;
             polled[n] = c;
             n++;
@@ -346,7 +363,7 @@ static plctag_error_code_t register_start(conn_t *c, const char *attrs)
 {
     (void)attrs;
 
-    return tx_add(c, cip_encode_register(frame_space(&c->tx)));
+    return tx_add(c, cip_encode_register(tx_space(c)));
 }
 
 
@@ -359,13 +376,12 @@ static plctag_error_code_t register_finish(conn_t *c, byte_slice_t frame)
 /* a new connection ID for each Forward Open, so a reconnect never reuses the last one */
 static plctag_error_code_t forward_open_start(conn_t *c, const char *attrs)
 {
-    /* ponytail: seeded from the clock, not a random source; good enough to differ between loads */
-    if(io_next_conn_id == 0) { io_next_conn_id = (uint32_t)time_ms(); }
+    if(io_next_conn_id == 0) { io_next_conn_id = (uint32_t)random_u64(UINT32_MAX) + 1; }
 
     c->conn_id_to = io_next_conn_id;
     io_next_conn_id = (io_next_conn_id == UINT32_MAX) ? 1 : io_next_conn_id + 1;
 
-    return tx_add(c, cip_encode_forward_open(frame_space(&c->tx), c->session, c->conn_id_to, c->conn_id_to,
+    return tx_add(c, cip_encode_forward_open(tx_space(c), c->session, c->conn_id_to, c->conn_id_to,
                                              (uint16_t)c->conn_id_to, attrs));
 }
 
@@ -436,8 +452,8 @@ static void conn_fail(conn_t *c, int64_t now, plctag_error_code_t why)
     if(c->sock != SOCK_INVALID) { sock_close(c->sock); }
 
     c->sock = SOCK_INVALID;
-    frame_clear(&c->tx);
-    frame_clear(&c->rx);
+    c->tx_data = byte_buf_clear(c->tx);
+    c->rx_data = byte_buf_clear(c->rx);
     c->step = 0;
     c->deadline_ms = 0;
     c->out_op_id = 0;
@@ -479,7 +495,7 @@ static void conn_events(conn_t *c, int16_t revents, int64_t now)
     if(c->step == 0) {
         rc = step_finish(c, byte_slice_make(NULL, 0));
     } else {
-        if((revents & POLLOUT) && c->tx.len > 0) { rc = tx_send(c); }
+        if((revents & POLLOUT) && byte_slice_len(c->tx_data) > 0) { rc = tx_send(c); }
 
         if(rc == PLCTAG_STATUS_OK && (revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) { rc = rx_recv(c); }
     }
@@ -524,7 +540,7 @@ static void send_next_op(conn_t *c, int64_t now)
 
     c->seq++;
 
-    rc = tx_add(c, next->op->encode(next, frame_space(&c->tx), c->session, c->conn_id_ot, c->seq));
+    rc = tx_add(c, next->op->encode(next, tx_space(c), c->session, c->conn_id_ot, c->seq));
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_WARN, next->id, "Unable to encode the request, error %s.", plc_tag_decode_error(rc));
         op_end_locked(next, rc);
@@ -579,20 +595,32 @@ static plctag_error_code_t handle_reply(conn_t *c, byte_slice_t frame)
  * Bytes in and out.
  */
 
-/* adds what an encoder wrote into tx's free space; the encoder's error otherwise */
+/* tx's free space for an encoder, after moving the unsent bytes to the front */
+static byte_slice_t tx_space(conn_t *c)
+{
+    c->tx_data = byte_slice_compress(c->tx_data);
+
+    return byte_buf_space(c->tx, c->tx_data);
+}
+
+
+/* adds what an encoder wrote into tx_space(); the encoder's error otherwise */
 static plctag_error_code_t tx_add(conn_t *c, byte_slice_t rest)
 {
-    byte_slice_t used = byte_slice_used(frame_space(&c->tx), rest);
+    byte_slice_t data = byte_buf_extend(c->tx, c->tx_data, rest);
 
-    if(byte_slice_has_error(used)) { return byte_slice_get_error(used); }
+    if(byte_slice_has_error(data)) { return byte_slice_get_error(data); }
 
-    return frame_add(&c->tx, (size_t)byte_slice_len(used));
+    c->tx_data = data;
+
+    return PLCTAG_STATUS_OK;
 }
 
 
 static plctag_error_code_t tx_send(conn_t *c)
 {
-    int64_t n = (int64_t)send(c->sock, (const char *)c->tx.data, SOCK_LEN(c->tx.len), SOCK_SEND_FLAGS);
+    int64_t n = (int64_t)send(c->sock, (const char *)byte_slice_get_data(c->tx_data), SOCK_LEN(byte_slice_len(c->tx_data)),
+                              SOCK_SEND_FLAGS);
 
     if(n < 0) {
         if(sock_errno() == SOCK_WOULD_BLOCK) { return PLCTAG_STATUS_OK; }
@@ -601,17 +629,23 @@ static plctag_error_code_t tx_send(conn_t *c)
         return PLCTAG_ERR_WRITE;
     }
 
-    return frame_consume(&c->tx, (size_t)n);
+    c->tx_data = byte_slice_skip(c->tx_data, (int32_t)n);
+
+    return byte_slice_get_error(c->tx_data);
 }
 
 
 /* receives what has arrived, then handles each whole frame in order */
 static plctag_error_code_t rx_recv(conn_t *c)
 {
-    byte_slice_t space = frame_space(&c->rx);
+    byte_slice_t space;
     byte_slice_t frame;
-    int64_t n = (int64_t)recv(c->sock, (char *)byte_slice_get_data(space), SOCK_LEN(byte_slice_len(space)), 0);
+    int64_t n = 0;
     plctag_error_code_t rc = PLCTAG_STATUS_OK;
+
+    c->rx_data = byte_slice_compress(c->rx_data);
+    space = byte_buf_space(c->rx, c->rx_data);
+    n = (int64_t)recv(c->sock, (char *)byte_slice_get_data(space), SOCK_LEN(byte_slice_len(space)), 0);
 
     if(n == 0) {
         pdebug(DEBUG_WARN, 0, "The PLC closed the connection.");
@@ -625,17 +659,19 @@ static plctag_error_code_t rx_recv(conn_t *c)
         return PLCTAG_ERR_READ;
     }
 
-    rc = frame_add(&c->rx, (size_t)n);
+    c->rx_data = byte_buf_extend(c->rx, c->rx_data, byte_slice_skip(space, (int32_t)n));
+    rc = byte_slice_get_error(c->rx_data);
 
     while(rc == PLCTAG_STATUS_OK) {
-        rc = cip_frame_split(frame_slice(&c->rx), &frame);
+        rc = cip_frame_split(c->rx_data, &frame);
         if(rc == PLCTAG_STATUS_PENDING) { return PLCTAG_STATUS_OK; }
         if(rc != PLCTAG_STATUS_OK) { break; }
 
         rc = (c->step < CONN_STEP_COUNT) ? step_finish(c, frame) : handle_reply(c, frame);
         if(rc != PLCTAG_STATUS_OK) { break; }
 
-        rc = frame_consume(&c->rx, (size_t)byte_slice_len(frame));
+        c->rx_data = byte_slice_skip(c->rx_data, byte_slice_len(frame));
+        rc = byte_slice_get_error(c->rx_data);
     }
 
     return rc;

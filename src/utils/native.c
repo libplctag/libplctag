@@ -39,6 +39,16 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#if defined(_WIN32)
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    include <windows.h> /* bcrypt.h needs its types */
+#    include <bcrypt.h>
+#elif defined(__linux__)
+#    include <sys/random.h>
+#endif
+
 #include <utils/native.h>
 #include <libplctag/lib/libplctag.h>
 
@@ -187,4 +197,36 @@ extern void sleep_ms(int64_t ms)
     ts.tv_nsec = (long)((ms % 1000) * 1000000);
     while(nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
 #endif
+}
+
+
+/*
+ * A random value in [0, upper_bound), from the OS's 64-bit random source; 0 when upper_bound is 0.  If the source
+ * fails (Linux before its pool is ready, a BCrypt error), the clock mixed by a 64-bit hash is used instead.
+ */
+extern uint64_t random_u64(uint64_t upper_bound)
+{
+    uint64_t value = 0;
+    bool ok = false;
+
+    if(upper_bound == 0) { return 0; }
+
+#if defined(_WIN32)
+    ok = (BCryptGenRandom(NULL, (PUCHAR)&value, sizeof(value), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+#elif defined(__linux__)
+    ok = (getrandom(&value, sizeof(value), GRND_NONBLOCK) == (int64_t)sizeof(value));
+#else
+    arc4random_buf(&value, sizeof(value));
+    ok = true;
+#endif
+
+    if(!ok) {
+        /* splitmix64 finalizer */
+        value = (uint64_t)time_ms() + UINT64_C(0x9E3779B97F4A7C15);
+        value = (value ^ (value >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+        value = (value ^ (value >> 27)) * UINT64_C(0x94D049BB133111EB);
+        value = value ^ (value >> 31);
+    }
+
+    return value % upper_bound;
 }

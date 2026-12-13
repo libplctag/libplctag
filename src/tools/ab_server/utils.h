@@ -40,6 +40,7 @@
 
 extern int64_t util_sleep_us(int64_t us);
 extern int64_t util_time_us(void);
+extern uint64_t random_u64(uint64_t upper_bound);
 
 extern void system_yield(void);
 

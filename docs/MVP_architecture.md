@@ -61,12 +61,12 @@ A33. Functions named `*_locked` run with the lock held and never take or release
 typedef struct tag_t {
     struct tag_t *next;          /* lib.tags */
     struct conn_t *conn;         /* set once by create; never changes */
-    const tag_ops_t *ops;        /* the protocol's operations (A32); set once by create */
-    const tag_op_t *op;          /* the operation in progress (A32); NULL when none */
-    bytes_t *attrs;              /* the attribute string, as given (A28, A29) */
-    bytes_t *data;               /* the app's view; NULL until the create succeeds */
-    bytes_t *write_buf;          /* the commit: data as it was at plc_tag_write() */
-    bytes_t *type;               /* from the create read; sent back in writes */
+    const tag_vtable_t *ops;        /* the protocol's operations (A32); set once by create */
+    const op_kind_t *op;          /* the operation in progress (A32); NULL when none */
+    byte_buf_t *attrs;              /* the attribute string, as given (A28, A29) */
+    byte_buf_t *data;               /* the app's view; NULL until the create succeeds */
+    byte_buf_t *write_buf;          /* the commit: data as it was at plc_tag_write() */
+    byte_buf_t *type;               /* from the create read; sent back in writes */
     tag_callback_t fn;           /* NULL: no events (A15) */
     void *userdata;
     uint64_t op_id;              /* the current or last operation, unique (A32) */
@@ -90,7 +90,7 @@ A5. Tag list: one singly linked list `lib.tags`. `find(id)` walks it. Unlink wal
 
 A6. No tag pointer outlives an unlock. Code holding the lock may keep a `tag_t *` in a local variable. The three places that release it keep only numbers: the wait helper (A19) keeps the tag's ID and `op_id` and calls `find()` again after each wake; the IO thread's `poll()` (A16) and the callback call (A23) hold no tag at all. None of the three takes a `tag_t *` parameter. So a destroy can free a tag at once, and tags need no reference counts. The cost is one scan of the tag list per wake.
 
-A8. IDs: `lib.next_id` starts at a random positive value the first time the library starts in this load, and is never reset. A new ID is the next value, wrapping from `INT32_MAX` to 1, skipping any value `find()` returns (R13).
+A8. IDs: `lib.next_id` starts at a random positive value (`random_u64()`) the first time the library starts in this load, and is never reset. A new ID is the next value, wrapping from `INT32_MAX` to 1, skipping any value `find()` returns (R13).
 
 Every public call that takes a tag ID checks it first, before the lock or any other work: an ID of 0 or below returns at once with the call's error value (`PLCTAG_ERR_NOT_FOUND`, or the getter's error value). The attribute calls use ID 0 for the library, so they return at once only for an ID below 0.
 
@@ -98,7 +98,7 @@ A9. The tag count is derived, not kept: tags on the list plus `DESTROYED` entrie
 
 ## Operations
 
-A32. What varies by operation sits in a small table of function pointers, one per kind. `tag_t`, `tag_op_t` and `tag_ops_t` are in `lib/tag.h`, shared by `lib.c` and the protocol code. The tables themselves are the protocol's, in `protocols/cip/cip_ops.c`, so `lib.c` knows no protocol: create sets `t->ops = &cip_tag_ops`, and from then on `lib.c` reaches the operations only through `t->ops`.
+A32. What varies by operation sits in a small table of function pointers, one per kind. `tag_t`, `op_kind_t` and `tag_vtable_t` are in `lib/tag.h`, shared by `lib.c` and the protocol code. The tables themselves are the protocol's, in `protocols/cip/cip_ops.c`, so `lib.c` knows no protocol: create sets `t->ops = &cip_tag_ops`, and from then on `lib.c` reaches the operations only through `t->ops`.
 
 ```c
 typedef struct {
@@ -106,15 +106,15 @@ typedef struct {
     int32_t completed_event;     /* CREATED, READ_COMPLETED, WRITE_COMPLETED */
     byte_slice_t (*encode)(const tag_t *t, byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq);
     plctag_error_code_t (*complete)(tag_t *t, const struct cip_reply_t *reply);
-} tag_op_t;
+} op_kind_t;
 
 typedef struct {
-    const tag_op_t *create;      /* encode: Read Tag;  complete: store type, allocate data and write_buf, copy */
-    const tag_op_t *read;        /* encode: Read Tag;  complete: length must equal data->len, copy */
-    const tag_op_t *write;       /* encode: Write Tag from write_buf;  complete: nothing to store */
-} tag_ops_t;
+    const op_kind_t *create;      /* encode: Read Tag;  complete: store type, allocate data and write_buf, copy */
+    const op_kind_t *read;        /* encode: Read Tag;  complete: length must equal data->len, copy */
+    const op_kind_t *write;       /* encode: Write Tag from write_buf;  complete: nothing to store */
+} tag_vtable_t;
 
-extern const tag_ops_t cip_tag_ops;   /* protocols/cip/cip_ops.c */
+extern const tag_vtable_t cip_tag_ops;   /* protocols/cip/cip_ops.c */
 ```
 
 `encode()` works like the `cip.c` encoders: it returns what is left of `out`, or an error slice. It gets the connection's three values, not the connection, so `conn_t` stays private to `io.c` and an operation cannot change a connection. `complete()` checks the reply's service against its operation (`PLCTAG_ERR_BAD_REPLY` otherwise).
@@ -144,8 +144,10 @@ typedef struct conn_t {
     uint32_t conn_id_ot;
     uint32_t conn_id_to;
     uint16_t seq;
-    frame_t tx;                  /* A29 */
-    frame_t rx;
+    byte_buf_t *tx;              /* A29; MVP_FRAME_MAX bytes, allocated by conn_new() */
+    byte_buf_t *rx;
+    byte_slice_t tx_data;        /* the bytes in tx not yet sent */
+    byte_slice_t rx_data;        /* the bytes in rx not yet handled */
 } conn_t;
 ```
 
@@ -229,7 +231,7 @@ The loop is `io_run_locked(mu, running)` in `io.c`; `lib.c`'s IO thread calls it
 
 A28. Attribute strings are kept as given and never parsed into storage.
 
-- A tag keeps its attribute string exactly as given, as a `bytes_t` (A29). A connection keeps none; it uses the string of any of its tags (A10).
+- A tag keeps its attribute string exactly as given, as a `byte_buf_t` (A29). A connection keeps none; it uses the string of any of its tags (A10).
 - Nothing derived from them is stored. The tag name, `elem_count`, gateway address and port, and route path are derived again each time they are needed (each request, connect, Forward Open, connection match, attribute get). Only what the PLC reports (`type`, the data size) is stored.
 - One list, `attr_list.h`, defines every attribute the MVP knows, one `ATTR()` row each. It is expanded twice: into the `attr_id_t` enum in `attr.h` and into the `attr_defs[]` table in `attr.c`, so the IDs and the table cannot drift apart. This X-macro is the one exception to the guidelines' "no metaprogramming": it is the smallest generator that keeps one source for the list. `attr_list.h` has no `#pragma once`, because it is included once per expansion.
 - Code names attributes by `attr_id_t`, so a misspelled attribute is a compile error, not a silent default.
@@ -314,32 +316,26 @@ A29. Two types carry every byte array.
 
 ```c
 typedef struct {
-    uint32_t len;                    /* set once by bytes_alloc(); never changed */
+    uint32_t len;                    /* set once by byte_buf_alloc(); never changed */
     uint8_t data[];
-} bytes_t;
+} byte_buf_t;
 ```
 
-- Owned: `bytes_t`, in `src/utils/bytes.h`.
-  - `bytes_alloc(len)` makes one zeroed allocation of `sizeof(bytes_t) + len + 1`, as large as asked. The extra byte is a NUL, so a string kept in a `bytes_t` can go to C functions. It has no size limit of its own: limits belong to the code that knows why they exist. It refuses only a `len` over `INT32_MAX`, which a `byte_slice_t` cannot view; that also keeps the size arithmetic from overflowing.
-  - `bytes_from_str()` copies a C string; `bytes_free()` frees.
-  - `bytes_check(b, offset, n)` is true only when `b` is not NULL, `offset >= 0`, `n >= 0` and `offset + n <= b->len`, computed in `int64_t`. Every getter, setter, raw byte copy and buffer copy goes through it.
-  - The length lives only in the `bytes_t`; no other field holds a buffer's size, so a size and its buffer cannot disagree.
+- Owned: `byte_buf_t`, in `src/utils/byte_buf.h`.
+  - `byte_buf_alloc(len)` makes one zeroed allocation of `sizeof(byte_buf_t) + len + 1`, as large as asked. The extra byte is a NUL, so a string kept in a `byte_buf_t` can go to C functions. It has no size limit of its own: limits belong to the code that knows why they exist. It refuses only a `len` over `INT32_MAX`, which a `byte_slice_t` cannot view; that also keeps the size arithmetic from overflowing.
+  - `byte_buf_from_str()` copies a C string; `byte_buf_free()` frees.
+  - `byte_buf_check(b, offset, n)` is true only when `b` is not NULL, `offset >= 0`, `n >= 0` and `offset + n <= b->len`, computed in `int64_t`. Every getter, setter, raw byte copy and buffer copy goes through it.
+  - The length lives only in the `byte_buf_t`; no other field holds a buffer's size, so a size and its buffer cannot disagree.
 - Borrowed: `byte_slice_t` from `src/utils/byte_slice.h`.
-  - Views into a `bytes_t`, `rx`, `tx` or an attribute string, with bounds-checked readers and writers that carry their error to the end of a chain.
+  - Views into a `byte_buf_t`, `rx`, `tx` or an attribute string, with bounds-checked readers and writers that carry their error to the end of a chain.
   - Used by `cip.c` for every encode and parse, and by `attr.c` for names and values.
-  - Never stored in a struct (its contract): a slice lives in one function.
-- Frame buffers: `frame_t`, in `src/libplctag/protocols/cip/frame.h`, for a connection's `tx` and `rx`. A counted array of fixed size:
-
-  ```c
-  typedef struct {
-      size_t len;                      /* bytes held, at most MVP_FRAME_MAX */
-      uint8_t data[MVP_FRAME_MAX];
-  } frame_t;
-  ```
-
-  - `frame_space(f)` is a slice over the free tail, for `recv()` and the encoders; `frame_add(f, n)` adds the `n` bytes just written there, and fails if they do not fit.
-  - `frame_consume(f, n)` drops `n` bytes from the front and moves the rest down: after `send()` took them, or after a whole frame was handled. No offset field is needed.
-  - A frame's length lives only in the `frame_t`.
+  - Never stored in a struct (its contract): a slice lives in one function. The one exception is a stream buffer's data slice, below.
+- Stream buffers: a connection's `tx` and `rx` are `byte_buf_t` of `MVP_FRAME_MAX` bytes, allocated once by `conn_new()` and never reallocated. The bytes held are a slice of the buffer kept in the connection, `tx_data` and `rx_data`. Helpers in `src/utils/byte_buf.h`:
+  - `byte_buf_space(b, data)` is the free space after `data`, for `recv()` and the encoders; `byte_buf_extend(b, data, rest)` grows `data` up to `rest`, the remainder after the bytes just written there, and fails if `rest` is not from that space.
+  - `byte_slice_skip(data, n)` cuts `n` bytes off the front: after `send()` took them, or after a whole frame was handled.
+  - `byte_slice_compress(data)` moves the bytes held down to offset 0, before more are received or encoded.
+  - `byte_buf_clear(b)` zeroes the buffer and returns the empty data slice (A12).
+  - `cip_frame_split(rx_data, &frame)` is the framing function: a slice of one whole frame, or pending.
 - The ring stays a fixed array with `head` and `count` (A15).
 
 ## Protocol code
@@ -353,7 +349,7 @@ A18. Create:
 ```text
 check_timeout(timeout) (A1)
 attr_check(attrs), then cip_attr_check(attrs) (no lock, A28): M1 to M3, M7, M10
-prepare (no lock): t = mem_alloc; t->attrs = bytes_from_str(attrs); c_new = mem_alloc
+prepare (no lock): t = mem_alloc; t->attrs = byte_buf_from_str(attrs); c_new = mem_alloc
     any failure ──► free what was made; NO_MEM
 critical_block:                                   /* each ──► sets the result and breaks out */
     STOPPED ──► start (A24); failure ──► its error
@@ -421,7 +417,7 @@ The wait is on `lib.cv`, not the mutex: `cond_wait` releases the mutex, and the 
 - `userdata` may be freed in the `DESTROYED` callback, on any thread's destroy, or after destroy returns on a thread other than the callback thread. Destroy called from a callback returns before `DESTROYED` is delivered, so freeing `userdata` after that call would free it before its last use.
 - Destroy must not be called while holding an app lock that the callback takes. The callback would block on that lock, never return, and `cb_running` would never clear.
 
-A22. Data access. `tag_read_bytes(id, offset, buf, n)` and `tag_write_bytes(id, offset, buf, n)` are the only code that touches `t->data`: `critical_block`, `find()`, `bytes_check()`, copy. The typed getters and setters are short wrappers that convert byte order with `byte_slice` readers and writers, so bounds checking and R14 live in one place. `plc_tag_status()`, `plc_tag_get_size()` (`t->data ? t->data->len : 0`) and the attribute calls run entirely under the lock and keep no tag pointer.
+A22. Data access. `tag_read_bytes(id, offset, buf, n)` and `tag_write_bytes(id, offset, buf, n)` are the only code that touches `t->data`: `critical_block`, `find()`, `byte_buf_check()`, copy. The typed getters and setters are short wrappers that convert byte order with `byte_slice` readers and writers, so bounds checking and R14 live in one place. `plc_tag_status()`, `plc_tag_get_size()` (`t->data ? t->data->len : 0`) and the attribute calls run entirely under the lock and keep no tag pointer.
 
 ## Callback thread
 
@@ -502,6 +498,7 @@ A26. No platform layer: the old `platform.h` is not used. The code calls the OS 
 | Thread-local name (A1) | `#define THREAD_LOCAL` | `_Thread_local` | `__declspec(thread)` under MSVC; `_Thread_local` under MinGW, which ignores the `__declspec` |
 | Memory | `mem_alloc()` (zeroed), `mem_free()` | `calloc()`, `free()` | same |
 | Time | `time_ms()` | `clock_gettime(CLOCK_MONOTONIC)` | `GetTickCount64()` |
+| Random | `random_u64(upper_bound)` | `arc4random_buf()` (macOS, BSD), `getrandom()` (Linux) | `BCryptGenRandom()` |
 | Line IDs for macros | `LINE_ID(base)` | token paste with `__LINE__` | same |
 | Sockets, in `io.c` only | `#define`s for the names that differ: `sock_t`, `SOCK_INVALID`, `sock_close`, `sock_poll`, `sock_errno` | `int`, `close()`, `poll()`, `errno` | `SOCKET`, `closesocket()`, `WSAPoll()`, `WSAGetLastError()` |
 
@@ -514,7 +511,7 @@ Generic CIP code is in `src/libplctag/protocols/cip/`; code for one CIP dialect 
 | File | Contents |
 | --- | --- |
 | `lib.c` | API functions, library state, tags, IDs, `op_start()` and `op_end()` (A32), ring, callback thread, start, shutdown. No protocol code |
-| `tag.h` | `tag_t`, `tag_op_t`, `tag_ops_t` (A7, A32) |
+| `tag.h` | `tag_t`, `op_kind_t`, `tag_vtable_t` (A7, A32) |
 | `src/libplctag/protocols/cip/cip_ops.h`, `cip_ops.c` | `cip_tag_ops`: the CIP create, read and write operations (A32) |
 | `src/libplctag/protocols/cip/io.h`, `io.c` | IO pass (and, from Phase 6, the IO thread), connections, setup steps, reply matching |
 | `src/libplctag/protocols/cip/cip.h`, `cip.c` | Encode and parse; the gateway, path and tag name checks (A17, A28) |
@@ -523,8 +520,7 @@ Generic CIP code is in `src/libplctag/protocols/cip/`; code for one CIP dialect 
 | `src/libplctag/protocols/cip/cip_limits.h` | The CIP limits: frame size, timeouts, retry, tick (Limits) |
 | `attr.h`, `attr.c` | `attr_id_t`; the attribute table and functions (A28) |
 | `src/utils/debug.c`, `src/utils/debug.h` | Logging (A30) |
-| `src/utils/bytes.h` | `bytes_t` (A29) |
-| `src/libplctag/protocols/cip/frame.h` | `frame_t` (A29) |
+| `src/utils/byte_buf.h` | `byte_buf_t` (A29) |
 | `src/utils/byte_slice.h` | Existing: `byte_slice_t` (A29) |
 | `src/utils/native.h`, `src/utils/native.c` | A26: the wrappers and `#define`s; `critical_block()` (A31); the lock flag and allocation count (A27) |
 

@@ -46,7 +46,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <utils/random_utils.h>
 
 
 /* tag and object constants */

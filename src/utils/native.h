@@ -132,6 +132,8 @@ extern plctag_error_code_t thread_join(thread_t t);
 extern int64_t time_ms(void);
 extern void sleep_ms(int64_t ms);
 
+extern uint64_t random_u64(uint64_t upper_bound);
+
 
 static inline int32_t atomic_i32_load(atomic_i32_t *a)
 {

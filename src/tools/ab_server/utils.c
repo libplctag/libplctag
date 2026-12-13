@@ -40,6 +40,7 @@
 #include <errno.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,6 +49,11 @@
 
 #if IS_WINDOWS
 #    include <windows.h>
+#    include <bcrypt.h>
+#elif defined(__linux__)
+#    include <sys/random.h>
+#    include <sys/time.h>
+#    include <unistd.h>
 #else
 #    include <sys/time.h>
 #    include <unistd.h>
@@ -179,3 +185,30 @@ void log_byte_slice_impl_func(const char *func, int32_t line, log_level_t lvl, b
     }
 }
 
+
+/* a random value in [0, upper_bound) from the OS's 64-bit source; the clock, hashed, if that source fails */
+uint64_t random_u64(uint64_t upper_bound)
+{
+    uint64_t value = 0;
+    bool ok = false;
+
+    if(upper_bound == 0) { return 0; }
+
+#if IS_WINDOWS
+    ok = (BCryptGenRandom(NULL, (PUCHAR)&value, sizeof(value), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+#elif defined(__linux__)
+    ok = (getrandom(&value, sizeof(value), GRND_NONBLOCK) == (int64_t)sizeof(value));
+#else
+    arc4random_buf(&value, sizeof(value));
+    ok = true;
+#endif
+
+    if(!ok) {
+        value = (uint64_t)util_time_us() + UINT64_C(0x9E3779B97F4A7C15);
+        value = (value ^ (value >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+        value = (value ^ (value >> 27)) * UINT64_C(0x94D049BB133111EB);
+        value = value ^ (value >> 31);
+    }
+
+    return value % upper_bound;
+}

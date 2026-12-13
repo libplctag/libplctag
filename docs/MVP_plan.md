@@ -27,8 +27,8 @@ Gate: configure and build pass with no library sources; `ab_server` runs every f
 | --- | --- | --- |
 | `mvp_limits.h`, `protocols/cip/cip_limits.h` | The `MVP_*` limits (Limits) | |
 | `src/utils/native.h`, `native.c` | Mutex with the thread-local `lib_lock_held` flag, condition variable, thread, `THREAD_LOCAL`, `mem_alloc()`/`mem_free()` with the debug allocation count, `time_ms()`, socket names, `LINE_ID`, `critical_block()` (A26, A27, A31) | U27 |
-| `src/utils/bytes.h` | `bytes_t` (A29) | U24 |
-| `src/libplctag/protocols/cip/frame.h` | `frame_t` (A29) | U29 |
+| `src/utils/byte_buf.h` | `byte_buf_t` (A29) | U24 |
+| `src/libplctag/protocols/cip/frame.h` | `frame_t` (A29); replaced by stream buffers in `src/utils/byte_buf.h`, file in `backup/` | U29 |
 | `src/utils/debug.h`, `debug.c` | `pdebug()`, levels, one line per call (A30) | U26 |
 | `.clang-tidy`, `lint` target | Already in place (A34) | U28 |
 

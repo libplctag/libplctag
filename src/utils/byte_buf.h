@@ -36,9 +36,14 @@
 /*
  * Owned byte arrays (docs/MVP_architecture.md A29).
  *
- * bytes_t: a counted array allocated once at its final size.  Its length lives only here, so a size and its
- * buffer cannot disagree.  bytes_check() is the one bounds check for tag data.  It is read and written through
+ * byte_buf_t: a counted array allocated once at its final size.  Its length lives only here, so a size and its
+ * buffer cannot disagree.  byte_buf_check() is the one bounds check for tag data.  It is read and written through
  * byte_slice_t views, which never outlive the function that made them.
+ *
+ * A stream buffer (a connection's tx or rx) is the one exception: its owner keeps a slice "data" of the bytes held.
+ * New bytes go into byte_buf_space() and are added with byte_buf_extend(); byte_slice_skip() cuts bytes off the
+ * front; byte_slice_compress() moves what is left down to offset 0.  The buffer is never reallocated, so the slice
+ * stays valid while the buffer lives.
  */
 
 #include <stdbool.h>
@@ -52,22 +57,22 @@
 
 
 typedef struct {
-    uint32_t len; /* set once by bytes_alloc(); never changed */
+    uint32_t len; /* set once by byte_buf_alloc(); never changed */
     uint8_t data[];
-} bytes_t;
+} byte_buf_t;
 
 /*
- * len zeroed bytes plus a NUL after them, so a string kept in a bytes_t can go to C functions.  Any size limit
+ * len zeroed bytes plus a NUL after them, so a string kept in a byte_buf_t can go to C functions.  Any size limit
  * is the caller's; this refuses only a len that a byte_slice_t cannot view (over INT32_MAX), which also keeps
  * the size arithmetic from overflowing.  NULL then or when the allocation fails.
  */
-static inline bytes_t *bytes_alloc(size_t len)
+static inline byte_buf_t *byte_buf_alloc(size_t len)
 {
-    bytes_t *b = NULL;
+    byte_buf_t *b = NULL;
 
     if(len > (size_t)INT32_MAX) { return NULL; }
 
-    b = (bytes_t *)mem_alloc(sizeof(bytes_t) + len + 1);
+    b = (byte_buf_t *)mem_alloc(sizeof(byte_buf_t) + len + 1);
     if(!b) { return NULL; }
 
     b->len = (uint32_t)len;
@@ -75,17 +80,17 @@ static inline bytes_t *bytes_alloc(size_t len)
     return b;
 }
 
-/* a copy of a C string, without its NUL in len; NULL for a NULL string or as bytes_alloc() */
-static inline bytes_t *bytes_from_str(const char *str)
+/* a copy of a C string, without its NUL in len; NULL for a NULL string or as byte_buf_alloc() */
+static inline byte_buf_t *byte_buf_from_str(const char *str)
 {
-    bytes_t *b = NULL;
+    byte_buf_t *b = NULL;
     size_t len = 0;
 
     if(!str) { return NULL; }
 
     len = strlen(str);
 
-    b = bytes_alloc(len);
+    b = byte_buf_alloc(len);
     if(!b) { return NULL; }
 
     memcpy(b->data, str, len);
@@ -93,10 +98,10 @@ static inline bytes_t *bytes_from_str(const char *str)
     return b;
 }
 
-static inline void bytes_free(bytes_t *b) { mem_free(b); }
+static inline void byte_buf_free(byte_buf_t *b) { mem_free(b); }
 
 /* true only when b exists and [offset, offset + n) lies inside it; int64_t so the sum cannot overflow */
-static inline bool bytes_check(bytes_t *b, int64_t offset, int64_t n)
+static inline bool byte_buf_check(byte_buf_t *b, int64_t offset, int64_t n)
 {
     if(!b) { return false; }
     if(offset < 0 || n < 0) { return false; }
@@ -104,5 +109,41 @@ static inline bool bytes_check(bytes_t *b, int64_t offset, int64_t n)
     return (offset + n) <= (int64_t)b->len;
 }
 
-static inline byte_slice_t bytes_slice(bytes_t *b) { return byte_slice_make(b->data, (int32_t)b->len); }
+static inline byte_slice_t byte_buf_slice(byte_buf_t *b) { return byte_slice_make(b->data, (int32_t)b->len); }
 
+/* the free space in b after data, where the next bytes are written */
+static inline byte_slice_t byte_buf_space(byte_buf_t *b, byte_slice_t data)
+{
+    if(byte_slice_has_error(data)) { return data; }
+
+    return byte_slice_skip(byte_buf_slice(b), data.start + data.len);
+}
+
+/* data grown up to rest, the remainder of byte_buf_space(b, data) after the bytes just written; an error otherwise */
+static inline byte_slice_t byte_buf_extend(byte_buf_t *b, byte_slice_t data, byte_slice_t rest)
+{
+    int64_t end = 0;
+
+    if(byte_slice_has_error(data)) { return data; }
+
+    if(byte_slice_has_error(rest)) { return rest; }
+
+    /* both views are of b */
+    if(data.data != b->data || rest.data != b->data) { return byte_slice_fail(data, PLCTAG_ERR_BAD_PARAM); }
+
+    /* rest starts in the free space: after data, not past the end of b; int64_t so the sum cannot overflow */
+    end = (int64_t)data.start + data.len;
+    if(rest.start < end || (int64_t)rest.start > (int64_t)b->len) { return byte_slice_fail(data, PLCTAG_ERR_BAD_PARAM); }
+
+    data.len = rest.start - data.start;
+
+    return data;
+}
+
+/* every byte zeroed, so nothing old is sent or parsed again (A12); returns the empty data slice */
+static inline byte_slice_t byte_buf_clear(byte_buf_t *b)
+{
+    memset(b->data, 0, b->len);
+
+    return byte_slice_make(b->data, 0);
+}

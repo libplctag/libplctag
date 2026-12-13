@@ -187,7 +187,7 @@ endif()
 # test_backoff: tests the shared connection retry backoff. Pure computation -- no socket,
 # no PLC, no threads -- so it runs anywhere and in milliseconds. It is also the UB check
 # for the retry path: the sanitizer build traps a bad shift inside backoff_wait_ms().
-add_executable(test_backoff test_backoff.c ${CMAKE_CURRENT_SOURCE_DIR}/../../utils/backoff.c ${CMAKE_CURRENT_SOURCE_DIR}/../../utils/random_utils.c)
+add_executable(test_backoff test_backoff.c ${CMAKE_CURRENT_SOURCE_DIR}/../../utils/backoff.c ${CMAKE_CURRENT_SOURCE_DIR}/../../utils/native.c)
 
 target_include_directories(test_backoff PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag

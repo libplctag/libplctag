@@ -41,4 +41,4 @@
 #include <libplctag/lib/tag.h>
 
 
-extern const tag_ops_t cip_tag_ops;
+extern const tag_vtable_t cip_tag_ops;

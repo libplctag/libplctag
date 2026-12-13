@@ -59,7 +59,7 @@
  *       PLCTAG_ERR_TOO_LARGE  bytes left over where byte_slice_end() expected none.
  *       PLCTAG_ERR_BAD_PARAM  a negative length, or a remainder from another slice.
  *   - Slices are function-local.  Never store one in a long-lived struct: the parent buffer
- *     may be reallocated.
+ *     may be reallocated.  The one exception is a stream buffer's data slice (byte_buf.h).
  */
 
 #include <stdbool.h>

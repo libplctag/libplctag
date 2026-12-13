@@ -35,7 +35,7 @@
 /*
  * The library core (docs/MVP_architecture.md): library state, the tag list and IDs, operations, the callback
  * ring, the wait helper, abort and destroy, data access, and the API calls that need no IO thread.  Nothing here
- * knows a protocol: a tag's operations come from its tag_ops_t (A32).
+ * knows a protocol: a tag's operations come from its tag_vtable_t (A32).
  */
 
 #include <float.h>
@@ -53,7 +53,7 @@
 #include <libplctag/protocols/cip/cip_ops.h>
 #include <libplctag/protocols/cip/io.h>
 #include <utils/byte_slice.h>
-#include <utils/bytes.h>
+#include <utils/byte_buf.h>
 #include <utils/debug.h>
 #include <utils/native.h>
 
@@ -161,7 +161,7 @@ static tag_t *find_locked(int32_t id);
 static void link_locked(tag_t *t);
 static void unlink_locked(tag_t *t);
 static int32_t next_id_locked(void);
-static void op_start_locked(tag_t *t, const tag_op_t *op);
+static void op_start_locked(tag_t *t, const op_kind_t *op);
 static void push_locked(tag_t *t, int32_t event, int32_t status);
 static void push_destroyed_locked(tag_t *t);
 static void ring_put_locked(tag_t *t, int32_t event, int32_t status);
@@ -843,8 +843,7 @@ static plctag_error_code_t init_once_locked(void)
         return rc;
     }
 
-    /* ponytail: the clock mixed with the address of lib, which ASLR moves; a random source if IDs must be unguessable */
-    lib.next_id = (int32_t)((((uint64_t)time_ms() * 2654435761u) ^ (uint64_t)(uintptr_t)&lib) % INT32_MAX) + 1;
+    lib.next_id = (int32_t)random_u64(INT32_MAX) + 1;
     lib.initialized = true;
 
     return PLCTAG_STATUS_OK;
@@ -902,7 +901,7 @@ static int32_t next_id_locked(void)
  * Operations (A32): op_start_locked() and op_end_locked() are the only writers of t->op and t->op_id.
  */
 
-static void op_start_locked(tag_t *t, const tag_op_t *op)
+static void op_start_locked(tag_t *t, const op_kind_t *op)
 {
     t->op = op;
     lib.next_op_id++;
@@ -1070,10 +1069,10 @@ static void destroy_locked(tag_t *t)
 
 static void tag_free(tag_t *t)
 {
-    bytes_free(t->attrs);
-    bytes_free(t->data);
-    bytes_free(t->write_buf);
-    bytes_free(t->type);
+    byte_buf_free(t->attrs);
+    byte_buf_free(t->data);
+    byte_buf_free(t->write_buf);
+    byte_buf_free(t->type);
     mem_free(t);
 }
 
@@ -1090,7 +1089,7 @@ static plctag_error_code_t tag_read_bytes(int32_t id, int32_t offset, uint8_t *b
             break;
         }
 
-        if(!bytes_check(t->data, offset, n)) {
+        if(!byte_buf_check(t->data, offset, n)) {
             rc = PLCTAG_ERR_OUT_OF_BOUNDS;
             break;
         }
@@ -1117,7 +1116,7 @@ static plctag_error_code_t tag_write_bytes(int32_t id, int32_t offset, const uin
             break;
         }
 
-        if(!bytes_check(t->data, offset, n)) {
+        if(!byte_buf_check(t->data, offset, n)) {
             rc = PLCTAG_ERR_OUT_OF_BOUNDS;
             break;
         }
@@ -1201,7 +1200,7 @@ static int32_t create_impl(const char *attrs, tag_callback_t fn, void *userdata,
 
     t = (tag_t *)mem_alloc(sizeof(tag_t));
     c_new = conn_new();
-    if(t) { t->attrs = bytes_from_str(attrs); }
+    if(t) { t->attrs = byte_buf_from_str(attrs); }
 
     if(!t || !t->attrs || !c_new) {
         if(t) { tag_free(t); }

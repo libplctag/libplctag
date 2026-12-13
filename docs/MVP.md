@@ -16,7 +16,7 @@ The first build implements a minimal subset of the requirements. Every API funct
 
 | Area | Left out | Why |
 | --- | --- | --- |
-| Special tags | `@connection`, `@raw`, `@tags`, `@udt/N`, `@identity`, `@version`, `@debug` and other system tags | `@connection` exposes the connection rather than fitting the tag model; the rest are special cases of protocol code |
+| Special tags | `@connection`, `@raw`, `@tags`, `@udt/N`, `@identity`; the old `system` protocol is dropped (the library attributes cover it) | `@connection` exposes the connection rather than fitting the tag model; the rest are special cases of protocol code |
 | PLC families | Micro800, PLC5, SLC, MicroLogix, LGX_PCCC, Omron, Modbus | One protocol path |
 | `plc` | Required, so no read of the Identity object | No connected or unconnected decision |
 | Messaging | The `use_connected_msg` attribute (any value returns `PLCTAG_ERR_UNSUPPORTED`; messages are always connected), fallback to the original Forward Open; a Forward Open rejection is retried, never fails a create | One connection path |
