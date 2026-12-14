@@ -661,6 +661,27 @@ LIB_EXPORT int plc_tag_set_float64(int32_t tag, int offset, double val);
 LIB_EXPORT float plc_tag_get_float32(int32_t tag, int offset);
 LIB_EXPORT int plc_tag_set_float32(int32_t tag, int offset, float val);
 
+/**
+ * @brief Byte order for the integer accessors that return a status.
+ */
+typedef enum {
+    PLCTAG_BYTE_ORDER_TAG = 0,    /* the tag's byte order for that size: the protocol default or the *_byte_order attribute */
+    PLCTAG_BYTE_ORDER_LITTLE = 1, /* little-endian */
+    PLCTAG_BYTE_ORDER_BIG = 2,    /* big-endian */
+} plctag_byte_order_t;
+
+/*
+ * Integer accessors that return a status.  size_bits is 8, 16, 32 or 64; byte_order is a plctag_byte_order_t.
+ * They return PLCTAG_STATUS_OK, PLCTAG_ERR_NOT_FOUND, PLCTAG_ERR_BAD_PARAM (size_bits or byte_order),
+ * PLCTAG_ERR_OUT_OF_BOUNDS, PLCTAG_ERR_BUSY (an operation or create in flight), PLCTAG_ERR_NULL_PTR (a getter's
+ * value) or PLCTAG_ERR_TOO_LARGE (a setter's value does not fit in size_bits).  They never change the tag status.
+ * A getter writes *value only on success; the signed getter sign-extends to 64 bits.
+ */
+LIB_EXPORT int32_t plc_tag_get_uint_ex(int32_t tag, int32_t offset, int32_t size_bits, int32_t byte_order, uint64_t *value);
+LIB_EXPORT int32_t plc_tag_get_int_ex(int32_t tag, int32_t offset, int32_t size_bits, int32_t byte_order, int64_t *value);
+LIB_EXPORT int32_t plc_tag_set_uint_ex(int32_t tag, int32_t offset, int32_t size_bits, int32_t byte_order, uint64_t value);
+LIB_EXPORT int32_t plc_tag_set_int_ex(int32_t tag, int32_t offset, int32_t size_bits, int32_t byte_order, int64_t value);
+
 /* raw byte bulk access */
 LIB_EXPORT int plc_tag_set_raw_bytes(int32_t id, int offset, uint8_t *buffer, int buffer_length);
 LIB_EXPORT int plc_tag_get_raw_bytes(int32_t id, int offset, uint8_t *buffer, int buffer_length);

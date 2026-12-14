@@ -199,10 +199,16 @@ static plctag_error_code_t wait_op_locked(int32_t id, uint64_t my_op_id, int64_t
 static plctag_error_code_t abort_locked(int32_t id);
 static void destroy_locked(tag_t *t);
 static void tag_free(tag_t *t);
-static plctag_error_code_t tag_read_bytes(int32_t id, int32_t offset, uint8_t *buf, int32_t n, attr_id_t order_attr);
-static plctag_error_code_t tag_write_bytes(int32_t id, int32_t offset, const uint8_t *buf, int32_t n, attr_id_t order_attr);
+static plctag_error_code_t tag_read_bytes(int32_t id, int32_t offset, uint8_t *buf, int32_t n, attr_id_t order_attr, bool ex);
+static plctag_error_code_t tag_write_bytes(int32_t id, int32_t offset, const uint8_t *buf, int32_t n, attr_id_t order_attr,
+                                           bool ex);
 static plctag_error_code_t get_val(int32_t id, int32_t offset, int32_t n, attr_id_t order_attr, uint64_t *out);
 static int32_t set_val(int32_t id, int32_t offset, int32_t n, attr_id_t order_attr, uint64_t val);
+static plctag_error_code_t ex_layout(int32_t size_bits, int32_t byte_order, int32_t *n, attr_id_t *order_attr, bool *big);
+static plctag_error_code_t get_ex(int32_t id, int32_t offset, int32_t size_bits, int32_t byte_order, bool is_signed,
+                                  uint64_t *out);
+static plctag_error_code_t set_ex(int32_t id, int32_t offset, int32_t size_bits, int32_t byte_order, bool is_signed,
+                                  uint64_t val);
 
 
 /*
@@ -639,7 +645,7 @@ extern int32_t plc_tag_get_bit(int32_t tag, int32_t offset_bit)
     plctag_error_code_t rc = PLCTAG_STATUS_OK;
 
     /* a negative bit goes to tag_read_bytes() as offset -1, so it sets the status as any failed getter does */
-    rc = tag_read_bytes(tag, offset_bit < 0 ? -1 : offset_bit / 8, &b, 1, ATTR_NONE);
+    rc = tag_read_bytes(tag, offset_bit < 0 ? -1 : offset_bit / 8, &b, 1, ATTR_NONE, false);
     if(rc != PLCTAG_STATUS_OK) { return rc; }
 
     return (b >> (offset_bit % 8)) & 1;
@@ -1004,7 +1010,7 @@ extern int32_t plc_tag_get_raw_bytes(int32_t id, int32_t offset, uint8_t *buffer
 
     if(buffer_length == 0) { return PLCTAG_ERR_BAD_PARAM; }
 
-    return tag_read_bytes(id, offset, buffer, buffer_length, ATTR_NONE);
+    return tag_read_bytes(id, offset, buffer, buffer_length, ATTR_NONE, false);
 }
 
 
@@ -1016,7 +1022,49 @@ extern int32_t plc_tag_set_raw_bytes(int32_t id, int32_t offset, uint8_t *buffer
 
     if(buffer_length == 0) { return PLCTAG_ERR_BAD_PARAM; }
 
-    return tag_write_bytes(id, offset, buffer, buffer_length, ATTR_NONE);
+    return tag_write_bytes(id, offset, buffer, buffer_length, ATTR_NONE, false);
+}
+
+
+extern int32_t plc_tag_get_uint_ex(int32_t id, int32_t offset, int32_t size_bits, int32_t byte_order, uint64_t *value)
+{
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
+    if(!value) { return PLCTAG_ERR_NULL_PTR; }
+
+    return get_ex(id, offset, size_bits, byte_order, false, value);
+}
+
+
+extern int32_t plc_tag_get_int_ex(int32_t id, int32_t offset, int32_t size_bits, int32_t byte_order, int64_t *value)
+{
+    plctag_error_code_t rc = PLCTAG_STATUS_OK;
+    uint64_t v = 0;
+
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
+    if(!value) { return PLCTAG_ERR_NULL_PTR; }
+
+    rc = get_ex(id, offset, size_bits, byte_order, true, &v);
+    if(rc == PLCTAG_STATUS_OK) { *value = (int64_t)v; }
+
+    return rc;
+}
+
+
+extern int32_t plc_tag_set_uint_ex(int32_t id, int32_t offset, int32_t size_bits, int32_t byte_order, uint64_t value)
+{
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return set_ex(id, offset, size_bits, byte_order, false, value);
+}
+
+
+extern int32_t plc_tag_set_int_ex(int32_t id, int32_t offset, int32_t size_bits, int32_t byte_order, int64_t value)
+{
+    if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+
+    return set_ex(id, offset, size_bits, byte_order, true, (uint64_t)value);
 }
 
 
@@ -1303,7 +1351,7 @@ static void tag_free(tag_t *t)
  * n bytes at offset, in the order of order_attr (A35): buf holds a value's bytes least significant first.  With
  * ATTR_NONE the bytes are copied as they are.
  */
-static plctag_error_code_t tag_read_bytes(int32_t id, int32_t offset, uint8_t *buf, int32_t n, attr_id_t order_attr)
+static plctag_error_code_t tag_read_bytes(int32_t id, int32_t offset, uint8_t *buf, int32_t n, attr_id_t order_attr, bool ex)
 {
     plctag_error_code_t rc = PLCTAG_ERR_MUTEX_LOCK;
     uint8_t order[ENC_ORDER_MAX];
@@ -1316,13 +1364,19 @@ static plctag_error_code_t tag_read_bytes(int32_t id, int32_t offset, uint8_t *b
             break;
         }
 
+        /* an _ex accessor returns its own status and leaves the tag's alone */
+        if(ex && t->op) {
+            rc = PLCTAG_ERR_BUSY;
+            break;
+        }
+
         /*
          * A getter returns a value, so its status is only in plc_tag_status(): every getter on a created, idle tag
          * sets it.  An operation or create in flight, or a failed create, keeps its own status.
          */
         if(!byte_buf_check(t->data, offset, n)) {
             rc = PLCTAG_ERR_OUT_OF_BOUNDS;
-            if(t->data && !t->op) { t->last_rc = rc; }
+            if(!ex && t->data && !t->op) { t->last_rc = rc; }
             break;
         }
 
@@ -1334,7 +1388,7 @@ static plctag_error_code_t tag_read_bytes(int32_t id, int32_t offset, uint8_t *b
         }
 
         rc = PLCTAG_STATUS_OK;
-        if(!t->op) { t->last_rc = rc; }
+        if(!ex && !t->op) { t->last_rc = rc; }
     } else {
         pdebug(DEBUG_ERROR, id, "Unable to take the library lock.");
     }
@@ -1343,7 +1397,8 @@ static plctag_error_code_t tag_read_bytes(int32_t id, int32_t offset, uint8_t *b
 }
 
 
-static plctag_error_code_t tag_write_bytes(int32_t id, int32_t offset, const uint8_t *buf, int32_t n, attr_id_t order_attr)
+static plctag_error_code_t tag_write_bytes(int32_t id, int32_t offset, const uint8_t *buf, int32_t n, attr_id_t order_attr,
+                                           bool ex)
 {
     plctag_error_code_t rc = PLCTAG_ERR_MUTEX_LOCK;
     uint8_t order[ENC_ORDER_MAX];
@@ -1353,6 +1408,12 @@ static plctag_error_code_t tag_write_bytes(int32_t id, int32_t offset, const uin
         t = find_locked(id);
         if(!t) {
             rc = PLCTAG_ERR_NOT_FOUND;
+            break;
+        }
+
+        /* an _ex accessor returns its own status and leaves the tag's alone */
+        if(ex && t->op) {
+            rc = PLCTAG_ERR_BUSY;
             break;
         }
 
@@ -1380,7 +1441,7 @@ static plctag_error_code_t tag_write_bytes(int32_t id, int32_t offset, const uin
 static plctag_error_code_t get_val(int32_t id, int32_t offset, int32_t n, attr_id_t order_attr, uint64_t *out)
 {
     uint8_t buf[8] = {0};
-    plctag_error_code_t rc = tag_read_bytes(id, offset, buf, n, order_attr);
+    plctag_error_code_t rc = tag_read_bytes(id, offset, buf, n, order_attr, false);
 
     *out = 0;
 
@@ -1398,7 +1459,84 @@ static int32_t set_val(int32_t id, int32_t offset, int32_t n, attr_id_t order_at
 
     byte_slice_write_uint(byte_slice_make(buf, n), n, false, val);
 
-    return tag_write_bytes(id, offset, buf, n, order_attr);
+    return tag_write_bytes(id, offset, buf, n, order_attr, false);
+}
+
+
+/* the byte count and order of an _ex accessor; with BIG the bytes are copied as they are and read big-endian */
+static plctag_error_code_t ex_layout(int32_t size_bits, int32_t byte_order, int32_t *n, attr_id_t *order_attr, bool *big)
+{
+    if(size_bits == 8) {
+        *order_attr = ATTR_NONE;
+    } else if(size_bits == 16) {
+        *order_attr = ATTR_INT16_BYTE_ORDER;
+    } else if(size_bits == 32) {
+        *order_attr = ATTR_INT32_BYTE_ORDER;
+    } else if(size_bits == 64) {
+        *order_attr = ATTR_INT64_BYTE_ORDER;
+    } else {
+        return PLCTAG_ERR_BAD_PARAM;
+    }
+
+    if(byte_order < PLCTAG_BYTE_ORDER_TAG || byte_order > PLCTAG_BYTE_ORDER_BIG) { return PLCTAG_ERR_BAD_PARAM; }
+
+    if(byte_order != PLCTAG_BYTE_ORDER_TAG) { *order_attr = ATTR_NONE; }
+
+    *n = size_bits / 8;
+    *big = (byte_order == PLCTAG_BYTE_ORDER_BIG);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/* a signed value is sign-extended to 64 bits */
+static plctag_error_code_t get_ex(int32_t id, int32_t offset, int32_t size_bits, int32_t byte_order, bool is_signed,
+                                  uint64_t *out)
+{
+    uint8_t buf[8] = {0};
+    int32_t n = 0;
+    attr_id_t order_attr = ATTR_NONE;
+    bool big = false;
+    uint64_t v = 0;
+    plctag_error_code_t rc = ex_layout(size_bits, byte_order, &n, &order_attr, &big);
+
+    if(rc != PLCTAG_STATUS_OK) { return rc; }
+
+    rc = tag_read_bytes(id, offset, buf, n, order_attr, true);
+    if(rc != PLCTAG_STATUS_OK) { return rc; }
+
+    byte_slice_read_uint(byte_slice_make(buf, n), n, big, &v);
+
+    if(is_signed && size_bits < 64 && ((v >> (size_bits - 1)) & 1)) { v |= UINT64_MAX << size_bits; }
+
+    *out = v;
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/* val must fit in size_bits: unsigned, or a signed value as two's complement */
+static plctag_error_code_t set_ex(int32_t id, int32_t offset, int32_t size_bits, int32_t byte_order, bool is_signed,
+                                  uint64_t val)
+{
+    uint8_t buf[8] = {0};
+    int32_t n = 0;
+    attr_id_t order_attr = ATTR_NONE;
+    bool big = false;
+    int64_t limit = 0;
+    plctag_error_code_t rc = ex_layout(size_bits, byte_order, &n, &order_attr, &big);
+
+    if(rc != PLCTAG_STATUS_OK) { return rc; }
+
+    if(size_bits < 64) {
+        limit = INT64_C(1) << (size_bits - 1);
+        if(is_signed && ((int64_t)val < -limit || (int64_t)val >= limit)) { return PLCTAG_ERR_TOO_LARGE; }
+        if(!is_signed && (val >> size_bits) != 0) { return PLCTAG_ERR_TOO_LARGE; }
+    }
+
+    byte_slice_write_uint(byte_slice_make(buf, n), n, big, val);
+
+    return tag_write_bytes(id, offset, buf, n, order_attr, true);
 }
 
 

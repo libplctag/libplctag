@@ -120,6 +120,7 @@ static void test_u26_logging(void);
 static void test_u27_critical_block(void);
 static void test_u29_frame(void);
 static void test_u30_data_encoding(void);
+static void test_u31_int_ex(void);
 
 static plctag_error_code_t u9_check(const char *attrs);
 static uint32_t u25_rand(void);
@@ -185,6 +186,7 @@ extern int main(void)
     test_u27_critical_block();
     test_u29_frame();
     test_u30_data_encoding();
+    test_u31_int_ex();
 
     printf("mvp_unit: all tests passed.\n");
 
@@ -2130,4 +2132,74 @@ static void test_u30_data_encoding(void)
     out = byte_slice_used(out, cip_encode_write(out, 1, 2, 3, "name=T&write_pad_alignment_bytes=4",
                                                  byte_slice_make((uint8_t *)dint_type, 2), byte_slice_make(three, 3)));
     CHECK(byte_slice_len(out) == plain + 1 && byte_slice_get_data(out)[plain] == 0);
+}
+
+
+/* U31: the integer accessors that return a status */
+static void test_u31_int_ex(void)
+{
+    uint8_t raw[8];
+    uint64_t u = 0;
+    int64_t i = 0;
+    tag_t *t = test_tag(70, false, 8);
+
+    byte_buf_free(t->attrs);
+    t->attrs = byte_buf_from_str("name=x&int32_byte_order=1032");
+    CHECK(t->attrs);
+
+    /* each size, both ways, signed values sign-extended */
+    CHECK(plc_tag_set_uint_ex(70, 0, 8, PLCTAG_BYTE_ORDER_TAG, 0xfe) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_uint_ex(70, 0, 8, PLCTAG_BYTE_ORDER_TAG, &u) == PLCTAG_STATUS_OK && u == 0xfe);
+    CHECK(plc_tag_get_int_ex(70, 0, 8, PLCTAG_BYTE_ORDER_BIG, &i) == PLCTAG_STATUS_OK && i == -2);
+    CHECK(plc_tag_set_int_ex(70, 0, 16, PLCTAG_BYTE_ORDER_BIG, -2) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_raw_bytes(70, 0, raw, 2) == PLCTAG_STATUS_OK && raw[0] == 0xff && raw[1] == 0xfe);
+    CHECK(plc_tag_get_uint_ex(70, 0, 16, PLCTAG_BYTE_ORDER_LITTLE, &u) == PLCTAG_STATUS_OK && u == 0xfeff);
+    CHECK(plc_tag_get_int_ex(70, 0, 16, PLCTAG_BYTE_ORDER_BIG, &i) == PLCTAG_STATUS_OK && i == -2);
+    CHECK(plc_tag_set_uint_ex(70, 0, 64, PLCTAG_BYTE_ORDER_BIG, 0x0102030405060708ull) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_raw_bytes(70, 0, raw, 8) == PLCTAG_STATUS_OK && raw[0] == 1 && raw[7] == 8);
+    CHECK(plc_tag_get_uint_ex(70, 0, 64, PLCTAG_BYTE_ORDER_LITTLE, &u) == PLCTAG_STATUS_OK && u == 0x0807060504030201ull);
+    CHECK(plc_tag_set_int_ex(70, 0, 64, PLCTAG_BYTE_ORDER_LITTLE, INT64_MIN) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_int_ex(70, 0, 64, PLCTAG_BYTE_ORDER_LITTLE, &i) == PLCTAG_STATUS_OK && i == INT64_MIN);
+
+    /* TAG uses the tag's order: int32_byte_order=1032 */
+    CHECK(plc_tag_set_uint_ex(70, 0, 32, PLCTAG_BYTE_ORDER_TAG, 0x01020304u) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_raw_bytes(70, 0, raw, 4) == PLCTAG_STATUS_OK);
+    CHECK(raw[0] == 3 && raw[1] == 4 && raw[2] == 1 && raw[3] == 2);
+    CHECK(plc_tag_get_uint_ex(70, 0, 32, PLCTAG_BYTE_ORDER_TAG, &u) == PLCTAG_STATUS_OK && u == 0x01020304u);
+    CHECK(plc_tag_get_uint32(70, 0) == 0x01020304u);
+
+    /* limits of each size */
+    CHECK(plc_tag_set_uint_ex(70, 0, 8, PLCTAG_BYTE_ORDER_TAG, 0x100) == PLCTAG_ERR_TOO_LARGE);
+    CHECK(plc_tag_set_int_ex(70, 0, 8, PLCTAG_BYTE_ORDER_TAG, 128) == PLCTAG_ERR_TOO_LARGE);
+    CHECK(plc_tag_set_int_ex(70, 0, 8, PLCTAG_BYTE_ORDER_TAG, -129) == PLCTAG_ERR_TOO_LARGE);
+    CHECK(plc_tag_set_int_ex(70, 0, 32, PLCTAG_BYTE_ORDER_TAG, INT32_MIN) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_int_ex(70, 0, 32, PLCTAG_BYTE_ORDER_TAG, &i) == PLCTAG_STATUS_OK && i == INT32_MIN);
+    CHECK(plc_tag_set_uint_ex(70, 0, 32, PLCTAG_BYTE_ORDER_TAG, 0x100000000ull) == PLCTAG_ERR_TOO_LARGE);
+    CHECK(plc_tag_set_uint_ex(70, 0, 64, PLCTAG_BYTE_ORDER_TAG, UINT64_MAX) == PLCTAG_STATUS_OK);
+
+    /* bad arguments; a failure writes nothing to *value */
+    u = 7;
+    CHECK(plc_tag_get_uint_ex(70, 0, 24, PLCTAG_BYTE_ORDER_TAG, &u) == PLCTAG_ERR_BAD_PARAM && u == 7);
+    CHECK(plc_tag_get_uint_ex(70, 0, 8, 3, &u) == PLCTAG_ERR_BAD_PARAM);
+    CHECK(plc_tag_set_int_ex(70, 0, 8, -1, 0) == PLCTAG_ERR_BAD_PARAM);
+    CHECK(plc_tag_get_int_ex(70, 0, 8, PLCTAG_BYTE_ORDER_TAG, NULL) == PLCTAG_ERR_NULL_PTR);
+    CHECK(plc_tag_get_uint_ex(70, 1, 64, PLCTAG_BYTE_ORDER_TAG, &u) == PLCTAG_ERR_OUT_OF_BOUNDS && u == 7);
+    CHECK(plc_tag_set_uint_ex(70, -1, 8, PLCTAG_BYTE_ORDER_TAG, 0) == PLCTAG_ERR_OUT_OF_BOUNDS);
+    CHECK(plc_tag_get_uint_ex(71, 0, 8, PLCTAG_BYTE_ORDER_TAG, &u) == PLCTAG_ERR_NOT_FOUND);
+    CHECK(plc_tag_set_uint_ex(0, 0, 8, PLCTAG_BYTE_ORDER_TAG, 0) == PLCTAG_ERR_NOT_FOUND);
+
+    /* they never touch the tag status */
+    t->last_rc = PLCTAG_ERR_TIMEOUT;
+    CHECK(plc_tag_get_uint_ex(70, 0, 8, PLCTAG_BYTE_ORDER_TAG, &u) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_uint_ex(70, 8, 8, PLCTAG_BYTE_ORDER_TAG, &u) == PLCTAG_ERR_OUT_OF_BOUNDS);
+    CHECK(plc_tag_set_uint_ex(70, 0, 8, PLCTAG_BYTE_ORDER_TAG, 1) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_status(70) == PLCTAG_ERR_TIMEOUT);
+
+    /* BUSY while an operation is in flight */
+    t->op = t->ops->read;
+    CHECK(plc_tag_get_int_ex(70, 0, 8, PLCTAG_BYTE_ORDER_TAG, &i) == PLCTAG_ERR_BUSY);
+    CHECK(plc_tag_set_int_ex(70, 0, 8, PLCTAG_BYTE_ORDER_TAG, 0) == PLCTAG_ERR_BUSY);
+    t->op = NULL;
+
+    tags_clear();
 }
