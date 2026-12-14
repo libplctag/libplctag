@@ -59,12 +59,37 @@
 /* bytes per line of debug_dump_bytes() */
 #define DEBUG_DUMP_ROW (16)
 
+/* the modules of plctag_debug_module_t */
+#define DEBUG_MODULE_COUNT (PLCTAG_MODULE_OMRON_CONNECTION + 1)
+
+/* logger_state: register claims NONE -> BUSY and publishes ON; unregister claims ON -> BUSY and drains */
+typedef enum { LOGGER_NONE = 0, LOGGER_ON, LOGGER_BUSY } logger_state_t;
+
 
 /*
  * The one atomic of the library (A2): read by every thread, with and without the lock.  Taking the lock to
  * read it would make logging under the lock a second take.
  */
 static atomic_i32_t debug_level = DEBUG_NONE;
+
+/*
+ * Set and read without the lock, like the level.  No module tags its log lines, so a module's level is kept
+ * for the API and does not filter.
+ * ponytail: module levels have no effect on output; tag pdebug() calls with modules if anyone needs them.
+ */
+static atomic_i32_t debug_module_levels[DEBUG_MODULE_COUNT];
+
+/*
+ * The logger, without the lock: log lines are written with the library lock held.  logger_fn is written only
+ * while logger_state is BUSY with no call in flight, and read only after logger_state was seen ON with the call
+ * counted in logger_active, so the atomics order every access to it.
+ */
+static atomic_i32_t logger_state = LOGGER_NONE;
+static atomic_i32_t logger_active = 0;
+static debug_logger_t logger_fn = NULL;
+
+/* a line logged from inside the logger goes to stderr, so the logger is never re-entered */
+static THREAD_LOCAL bool debug_in_logger = false;
 
 static THREAD_LOCAL const char *debug_thread_name = NULL;
 
@@ -78,7 +103,8 @@ static size_t format_prefix(char *buf, size_t size, const char *file, const char
                             int32_t tag_id);
 static void wall_time(struct tm *tm_out, int32_t *usec_out);
 static const char *base_name(const char *path);
-static void write_line(char *buf, size_t used);
+static void write_line(char *buf, size_t used, int32_t tag_id, debug_level_t level);
+static bool call_logger(int32_t tag_id, debug_level_t level, const char *line);
 
 
 extern debug_level_t debug_get_level(void) { return (debug_level_t)atomic_i32_load(&debug_level); }
@@ -89,6 +115,55 @@ extern plctag_error_code_t debug_set_level(int32_t level)
     if(level < DEBUG_NONE || level > DEBUG_SPEW) { return PLCTAG_ERR_OUT_OF_BOUNDS; }
 
     atomic_i32_store(&debug_level, level);
+
+    for(int32_t i = 0; i < DEBUG_MODULE_COUNT; i++) { atomic_i32_store(&debug_module_levels[i], level); }
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+extern plctag_error_code_t debug_set_module_level(int32_t module, int32_t level)
+{
+    if(module < 0 || module >= DEBUG_MODULE_COUNT || level < DEBUG_NONE || level > DEBUG_SPEW) { return PLCTAG_ERR_BAD_PARAM; }
+
+    atomic_i32_store(&debug_module_levels[module], level);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+extern int32_t debug_get_module_level(int32_t module)
+{
+    if(module < 0 || module >= DEBUG_MODULE_COUNT) { return PLCTAG_ERR_BAD_PARAM; }
+
+    return atomic_i32_load(&debug_module_levels[module]);
+}
+
+
+extern plctag_error_code_t debug_register_logger(debug_logger_t fn)
+{
+    if(!fn) { return PLCTAG_ERR_NULL_PTR; }
+
+    if(!atomic_i32_cas(&logger_state, LOGGER_NONE, LOGGER_BUSY)) { return PLCTAG_ERR_DUPLICATE; }
+
+    logger_fn = fn;
+    atomic_i32_store(&logger_state, LOGGER_ON);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/* from inside the logger, it waits only for the calls on other threads */
+extern plctag_error_code_t debug_unregister_logger(void)
+{
+    int32_t own = debug_in_logger ? 1 : 0;
+
+    if(!atomic_i32_cas(&logger_state, LOGGER_ON, LOGGER_BUSY)) { return PLCTAG_ERR_NOT_FOUND; }
+
+    while(atomic_i32_load(&logger_active) > own) { sleep_ms(1); }
+
+    logger_fn = NULL;
+    atomic_i32_store(&logger_state, LOGGER_NONE);
 
     return PLCTAG_STATUS_OK;
 }
@@ -108,7 +183,7 @@ extern void debug_log(const char *file, const char *func, int32_t line, debug_le
     (void)vsnprintf(buf + used, sizeof(buf) - used, fmt, args);
     va_end(args);
 
-    write_line(buf, strlen(buf));
+    write_line(buf, strlen(buf), tag_id, level);
 }
 
 
@@ -208,8 +283,8 @@ static const char *base_name(const char *path)
 }
 
 
-/* ends the line with "...\n" when it filled the buffer, else "\n", and writes it */
-static void write_line(char *buf, size_t used)
+/* ends the line with "...\n" when it filled the buffer, else "\n", and gives it to the logger or writes it */
+static void write_line(char *buf, size_t used, int32_t tag_id, debug_level_t level)
 {
     FILE *out = debug_out ? debug_out : stderr;
 
@@ -220,7 +295,31 @@ static void write_line(char *buf, size_t used)
         buf[used + 1] = 0;
     }
 
+    if(call_logger(tag_id, level, buf)) { return; }
+
     fputs(buf, out);
     fflush(out);
+}
+
+
+/* counted in logger_active before logger_state is read, so unregister's drain sees every call that reads logger_fn */
+static bool call_logger(int32_t tag_id, debug_level_t level, const char *line)
+{
+    bool called = false;
+
+    if(debug_in_logger) { return false; }
+
+    atomic_i32_add(&logger_active, 1);
+
+    if(atomic_i32_load(&logger_state) == LOGGER_ON) {
+        debug_in_logger = true;
+        logger_fn(tag_id, (int32_t)level, line);
+        debug_in_logger = false;
+        called = true;
+    }
+
+    atomic_i32_add(&logger_active, -1);
+
+    return called;
 }
 

@@ -34,8 +34,8 @@
  ***************************************************************************/
 
 /*
- * Logging (docs/MVP_architecture.md A30): one line per call to stderr, filtered by one global level.  No
- * modules, no rate limiting, no logger callback.
+ * Logging (docs/MVP_architecture.md A30): one line per call, to the app's logger if one is registered, else to
+ * stderr; filtered by one global level.  No rate limiting.
  */
 
 #include <stdint.h>
@@ -72,10 +72,25 @@ typedef enum { DEBUG_NONE = 0, DEBUG_ERROR, DEBUG_WARN, DEBUG_INFO, DEBUG_DETAIL
     } while(0)
 
 
+/* the app's logger, as plc_tag_register_logger() takes it */
+typedef void (*debug_logger_t)(int32_t tag_id, int32_t level, const char *message);
+
+
 extern debug_level_t debug_get_level(void);
 
-/* 0 to 5, else PLCTAG_ERR_OUT_OF_BOUNDS and the level is unchanged */
+/* 0 to 5, else PLCTAG_ERR_OUT_OF_BOUNDS and the level is unchanged; sets every module's level too */
 extern plctag_error_code_t debug_set_level(int32_t level);
+
+/* PLCTAG_ERR_BAD_PARAM for a module or level out of range; get returns the level */
+extern plctag_error_code_t debug_set_module_level(int32_t module, int32_t level);
+extern int32_t debug_get_module_level(int32_t module);
+
+/*
+ * One logger: a second register is PLCTAG_ERR_DUPLICATE, an unregister with none PLCTAG_ERR_NOT_FOUND.  When
+ * unregister returns, the logger is not running on any other thread and is never called again (R10).
+ */
+extern plctag_error_code_t debug_register_logger(debug_logger_t fn);
+extern plctag_error_code_t debug_unregister_logger(void);
 
 /* the name this thread's log lines show; "app" until set (A1) */
 extern void debug_set_thread_name(const char *name);

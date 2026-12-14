@@ -304,15 +304,15 @@ int main(int argc, char **argv) {
      */
     plc_tag_destroy(tag);
 
-    /* destroy aborts first, so ABORTED comes just before DESTROYED. */
+    /* ABORTED is never sent; an aborted operation ends with its own completion event. */
     {
         static const int expected_one[] = {PLCTAG_EVENT_CREATED,        PLCTAG_EVENT_READ_STARTED,    PLCTAG_EVENT_READ_COMPLETED,
                                            PLCTAG_EVENT_WRITE_STARTED,  PLCTAG_EVENT_WRITE_COMPLETED, PLCTAG_EVENT_READ_STARTED,
-                                           PLCTAG_EVENT_READ_COMPLETED, PLCTAG_EVENT_ABORTED,         PLCTAG_EVENT_DESTROYED};
+                                           PLCTAG_EVENT_READ_COMPLETED, PLCTAG_EVENT_DESTROYED};
         static const int expected_two[] = {PLCTAG_EVENT_CREATED,        PLCTAG_EVENT_READ_STARTED,    PLCTAG_EVENT_READ_COMPLETED,
                                            PLCTAG_EVENT_WRITE_STARTED,  PLCTAG_EVENT_WRITE_COMPLETED, PLCTAG_EVENT_READ_STARTED,
                                            PLCTAG_EVENT_READ_COMPLETED, PLCTAG_EVENT_READ_STARTED,    PLCTAG_EVENT_READ_COMPLETED,
-                                           PLCTAG_EVENT_ABORTED,        PLCTAG_EVENT_DESTROYED};
+                                           PLCTAG_EVENT_DESTROYED};
         const int *expected = second_read ? expected_two : expected_one;
         int expected_count = second_read ? (int)(sizeof(expected_two) / sizeof(expected_two[0]))
                                          : (int)(sizeof(expected_one) / sizeof(expected_one[0]));
@@ -325,7 +325,7 @@ int main(int argc, char **argv) {
         printf("\n");
 
         if(!match) {
-            printf("ERROR: The events were not the expected sequence 7 1 2 3 4 1 2 %s5 6.\n", second_read ? "1 2 " : "");
+            printf("ERROR: The events were not the expected sequence 7 1 2 3 4 1 2 %s6.\n", second_read ? "1 2 " : "");
             return 1;
         }
     }

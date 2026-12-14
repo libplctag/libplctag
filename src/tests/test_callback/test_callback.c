@@ -46,6 +46,8 @@
 
 typedef int32_t DINT;
 
+/* the callback runs on the library's callback thread, so the array is shared with main */
+static compat_mutex_t data_mu;
 static volatile DINT *TestDINTArray = NULL;
 
 void tag_callback(int32_t tag_id, int event, int status) {
@@ -56,20 +58,24 @@ void tag_callback(int32_t tag_id, int event, int status) {
         case PLCTAG_EVENT_CREATED: printf("Tag created with status %s.\n", plc_tag_decode_error(status)); break;
 
         case PLCTAG_EVENT_DESTROYED:
+            compat_mutex_lock(&data_mu);
             if(TestDINTArray) {
                 free((void *)TestDINTArray);
                 TestDINTArray = NULL;
             }
+            compat_mutex_unlock(&data_mu);
             printf("Tag was destroyed with status %s.\n", plc_tag_decode_error(status));
             break;
 
         case PLCTAG_EVENT_READ_COMPLETED:
+            compat_mutex_lock(&data_mu);
             if(status == PLCTAG_STATUS_OK && TestDINTArray) {
                 int elem_count = plc_tag_get_int_attribute(tag_id, "elem_count", -1);
                 int elem_size = plc_tag_get_int_attribute(tag_id, "elem_size", 0);
 
                 for(int i = 0; i < elem_count; i++) { TestDINTArray[i] = plc_tag_get_int32(tag_id, (i * elem_size)); }
             }
+            compat_mutex_unlock(&data_mu);
 
             printf("Tag read operation completed with status %s.\n", plc_tag_decode_error(status));
 
@@ -84,12 +90,14 @@ void tag_callback(int32_t tag_id, int event, int status) {
             break;
 
         case PLCTAG_EVENT_WRITE_STARTED:
+            compat_mutex_lock(&data_mu);
             if(status == PLCTAG_STATUS_OK && TestDINTArray) {
                 int elem_count = plc_tag_get_int_attribute(tag_id, "elem_count", -1);
                 int elem_size = plc_tag_get_int_attribute(tag_id, "elem_size", 0);
 
                 for(int i = 0; i < elem_count; i++) { plc_tag_set_int32(tag_id, (i * elem_size), TestDINTArray[i]); }
             }
+            compat_mutex_unlock(&data_mu);
 
             printf("Tag write operation started with status %s.\n", plc_tag_decode_error(status));
 
@@ -127,6 +135,8 @@ int main(int argc, char **argv) {
     int version_major = plc_tag_get_int_attribute(0, "version_major", 0);
     int version_minor = plc_tag_get_int_attribute(0, "version_minor", 0);
     int version_patch = plc_tag_get_int_attribute(0, "version_patch", 0);
+
+    compat_mutex_init(&data_mu);
 
     /* check the library version. */
     if(plc_tag_check_lib_version(REQUIRED_VERSION) != PLCTAG_STATUS_OK) {
@@ -244,10 +254,14 @@ int main(int argc, char **argv) {
     }
 
     /* print out the data */
+    compat_mutex_lock(&data_mu);
     for(i = 0; i < elem_count; i++) { printf("data[%d]=%d\n", i, TestDINTArray[i]); }
+    compat_mutex_unlock(&data_mu);
 
     /* now test a write */
+    compat_mutex_lock(&data_mu);
     for(i = 0; i < elem_count; i++) { TestDINTArray[i]++; }
+    compat_mutex_unlock(&data_mu);
 
     rc = plc_tag_write(tag, DATA_TIMEOUT);
     if(rc != PLCTAG_STATUS_OK) {
@@ -267,7 +281,9 @@ int main(int argc, char **argv) {
     }
 
     /* print out the data */
+    compat_mutex_lock(&data_mu);
     for(i = 0; i < elem_count; i++) { printf("data[%d]=%d\n", i, TestDINTArray[i]); }
+    compat_mutex_unlock(&data_mu);
 
     /* test a timeout. */
     printf("Testing timeout behavior.\n");

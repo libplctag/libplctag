@@ -26,7 +26,7 @@ These rules govern all MVP code on `simplified_implementation`. They condense [c
 
 ## Concurrency
 
-- One mutex `lib.mu` and one condition variable `lib.cv` guard all library state (A2). No other locks; the only atomics are the log level and the debug allocation count.
+- One mutex `lib.mu` and one condition variable `lib.cv` guard all library state (A2). No other locks; the only atomics are in logging (the level, the module levels, the logger state and its active count, A30) and the debug allocation count.
 - The lock is never held across `poll()`, a callback, a thread join or a sleep, and is never taken twice (A3). Holding it across a thread start is allowed.
 - Every locked region is a `critical_block(&lib.mu) { ... } else { ... }` (A31). Never `return` or `goto` out of the block.
 - Functions named `*_locked` run with the lock held and never take or release it, except through `cond_wait` in the wait helper (A33).

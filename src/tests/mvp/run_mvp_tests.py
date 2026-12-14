@@ -11,7 +11,8 @@
 # Old programs (docs/MVP_plan.md, Phase 9) take their own arguments instead:
 #   run_mvp_tests.py <ab_server> <program> --old "<server flags>" [<arg>...]
 # starts one ab_server with only those flags (none if the string is empty) and runs "<program> <arg>...",
-# with {PORT} in each argument replaced by the server's port.
+# with {PORT} in each argument replaced by the server's port.  A --port=<n> flag fixes the port, for a program that
+# names its own gateway; such a test must run serially.
 
 import re
 import socket
@@ -42,6 +43,8 @@ SERVERS = {
     "S27": [["--close-every=3"]],
     "S28": [["--link_offline=2"], ["--out_of_connections=2"]],
     "S31": [[], []],
+    "S33": [],
+    "S34": [["--tag=TestSTRING:STRING[2]"]],
     "X1": [["--delay-ms=5", "--close-every=50"]],
     "X2": [["--delay-ms=5", "--close-every=50"]],
     "X3": [["--delay-ms=5", "--close-every=50"]],
@@ -88,8 +91,11 @@ def stop(proc):
 
 
 def run_old(server, program, flags, args):
-    port = free_port()
-    proc = start_flags(server, port, flags.split()) if flags else None
+    flags = flags.split()
+    fixed = [f for f in flags if f.startswith("--port=")]
+    port = int(fixed[0][len("--port="):]) if fixed else free_port()
+    flags = [f for f in flags if not f.startswith("--port=")]
+    proc = start_flags(server, port, flags) if flags else None
     try:
         return subprocess.call([program] + [a.replace("{PORT}", str(port)) for a in args])
     finally:

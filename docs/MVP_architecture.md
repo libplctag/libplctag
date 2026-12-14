@@ -14,7 +14,7 @@ A1. Each thread has a thread-local name, `"app"` by default; the IO and callback
 
 ## The lock
 
-A2. One mutex `lib.mu` and one condition variable `lib.cv` guard all library state: the library state, the tag and connection lists, every tag and connection field, the callback ring, every counter. No other locks. There are two atomics: the log level (A30) and the debug allocation count `mem_live_count` (A27), which `mem_alloc()` and `mem_free()` change on any thread, with or without the lock.
+A2. One mutex `lib.mu` and one condition variable `lib.cv` guard all library state: the library state, the tag and connection lists, every tag and connection field, the callback ring, every counter. No other locks. The atomics are the logging state (A30: the level, the module levels, the logger state and its active count) and the debug allocation count `mem_live_count` (A27), which `mem_alloc()` and `mem_free()` change on any thread, with or without the lock.
 
 A3. The lock is held only while touching memory. It is never held across `poll()`, a callback, a thread join, or a sleep. Starting a thread does not wait for the new thread, so A24 starts both threads under the lock, and never taken twice. `cond_wait` releases it. Sockets are non-blocking, so `connect()`, `send()` and `recv()` run under it. Log lines go to stderr under it, so a stderr reader that stops reading stops the library (Ceilings). One lock, never nested and never held while waiting on another thread, cannot deadlock (R3).
 
@@ -392,7 +392,7 @@ wait_op_locked(id, my_op_id, timeout):               /* numbers only, no tag poi
 
 If another thread starts and finishes a second operation on the tag before the waiter wakes, the waiter returns that later result.
 
-A20. Abort: `abort_locked(id)` is `t = find(id)`, then `if(t->op) op_end(t, PLCTAG_ERR_ABORT)`. The operation ends with its own completion event carrying `PLCTAG_ERR_ABORT`. It completes under the lock (R10); the connection is not touched (A14).
+A20. Abort: `abort_locked(id)` is `t = find(id)`, then `if(t->op) op_end(t, PLCTAG_ERR_ABORT)`. The operation ends with its own completion event carrying `PLCTAG_ERR_ABORT`; `ABORTED` is never sent. It completes under the lock (R10); the connection is not touched (A14).
 
 A21. Destroy:
 
@@ -417,7 +417,7 @@ The wait is on `lib.cv`, not the mutex: `cond_wait` releases the mutex, and the 
 - `userdata` may be freed in the `DESTROYED` callback, on any thread's destroy, or after destroy returns on a thread other than the callback thread. Destroy called from a callback returns before `DESTROYED` is delivered, so freeing `userdata` after that call would free it before its last use.
 - Destroy must not be called while holding an app lock that the callback takes. The callback would block on that lock, never return, and `cb_running` would never clear.
 
-A22. Data access. `tag_read_bytes(id, offset, buf, n)` and `tag_write_bytes(id, offset, buf, n)` are the only code that touches `t->data`: `critical_block`, `find()`, `byte_buf_check()`, copy. The typed getters and setters are short wrappers that convert byte order with `byte_slice` readers and writers, so bounds checking and R14 live in one place. `plc_tag_status()`, `plc_tag_get_size()` (`t->data ? t->data->len : 0`) and the attribute calls run entirely under the lock and keep no tag pointer.
+A22. Data access. `tag_read_bytes(id, offset, buf, n)` and `tag_write_bytes(id, offset, buf, n)` are the only code that touches `t->data`: `critical_block`, `find()`, `byte_buf_check()`, copy. The typed getters and setters are short wrappers that convert byte order with `byte_slice` readers and writers, so bounds checking and R14 live in one place. On a created, idle tag every read sets `t->last_rc` to its result, the getters' only way to report it. `plc_tag_status()`, `plc_tag_get_size()` (`t->data ? t->data->len : 0`) and the attribute calls run entirely under the lock and keep no tag pointer.
 
 ## Callback thread
 
@@ -461,7 +461,7 @@ Tags are freed as they are destroyed and no thread keeps a tag pointer (A6), so 
 
 ## Logging
 
-A30. `debug.h` and `debug.c`: the old logger in `backup/src/utils/` without modules, rate limiting, logger callback or buffering setup.
+A30. `debug.h` and `debug.c`: the old logger in `backup/src/utils/` without rate limiting or buffering setup.
 
 ```c
 typedef enum { DEBUG_NONE, DEBUG_ERROR, DEBUG_WARN, DEBUG_INFO, DEBUG_DETAIL, DEBUG_SPEW } debug_level_t;
@@ -483,7 +483,9 @@ extern plctag_error_code_t debug_set_level(int32_t level);   /* 0 to 5, else PLC
   `2026-12-09 10:11:12.123456 io tag(5) DETAIL io.c:send_next_op:212 Sent read request.`
   Wall-clock time, thread name (A1), tag ID, level, file (basename of `__FILE__`), function, line, message. The prefix is formatted first and the message after it with `vsnprintf()`, so the app's text is never part of a format string. A line too long for the buffer is cut and ends with `...`.
 - `PLCTAG_COMPILE_DEBUG_LEVEL` (CMake `MAX_DEBUG_LEVEL`) removes calls above it at compile time.
-- The level is one of the two atomics in the library (A2): `pdebug()` reads it on every thread, with and without the lock, and taking the lock to read it would make logging under the lock recursive. `plc_tag_set_debug_level()`, the `debug` attribute and `debug=` in a tag string all go through `debug_set_level()`.
+- A registered logger (`plc_tag_register_logger()`) gets each line before stderr does. No lock: `logger_state` is NONE, ON or BUSY. Register moves NONE to BUSY with a compare and swap, stores the function, then ON. Unregister moves ON to BUSY, waits until the count of calls in the logger (`logger_active`) is zero, not counting its own call when it runs inside the logger, then NONE. A line logged from inside the logger (a thread-local flag) goes to stderr only.
+- Module levels (`plc_tag_set_debug_module_level()`) are stored and read back, one atomic each; `debug_set_level()` sets them all. They do not filter lines.
+- The level is an atomic (A2): `pdebug()` reads it on every thread, with and without the lock, and taking the lock to read it would make logging under the lock recursive. `plc_tag_set_debug_level()`, the `debug` attribute and `debug=` in a tag string all go through `debug_set_level()`.
 - Time: `clock_gettime(CLOCK_REALTIME)` and `localtime_r()`, or `GetSystemTimePreciseAsFileTime()` and `FileTimeToSystemTime()`, one inline `#ifdef` (A26).
 
 ## Native calls
@@ -555,6 +557,12 @@ A34. Every `if`, `else`, `for`, `while` and `do` body has braces. The `lint` tar
 | `ATTR_STRING_MAX` | 4096 | `src/libplctag/lib/attr.h` | A28: the longest attribute string create accepts |
 
 Per-attribute limits (ranges, lengths, choices, defaults) are in `attr_list.h` (A28).
+
+## Data encoding and the system protocol
+
+A35. `encoding.h` and `encoding.c`: pure functions for the data encoding attributes (`*_byte_order`, `str_*`, `write_pad_alignment_bytes`). Nothing is stored: each call reads the value from the tag's attribute string, then the protocol's `defaults` string in its `tag_vtable_t`, then the table default (A28, CPU over memory). A byte order string gives, for each value byte from the least significant, its position in the data; the default is the identity. `enc_check()` checks them all once at create: each order a permutation, widths 0, 1, 2 or 4, a counted string has a count word, a fixed length string fits its total length. The typed getters and setters pass the order to `tag_read_bytes()`/`tag_write_bytes()` (A22). The string calls run under the lock on the tag's data. A count from the PLC past the capacity or the data is `PLCTAG_ERR_BAD_DATA`; a fixed length string is written whole, so a bad count does not block a set.
+
+A36. `protocols/system/`: the `system` protocol, tags `version` and `debug`. `needs_conn` is false, so create makes no connection. Its read and write are local operations: `op_kind_t.run` is called inside `op_start_locked()` and the op ends at once with the usual events. `fixed_size` refuses `plc_tag_set_size()`.
 
 ## Ceilings
 

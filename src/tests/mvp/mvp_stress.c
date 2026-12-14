@@ -49,9 +49,11 @@
 #include <utils/native.c>
 #include <utils/debug.c>
 #include <libplctag/lib/attr.c>
+#include <libplctag/lib/encoding.c>
 #include <libplctag/protocols/cip/cip.c>
 #include <libplctag/protocols/cip/cip_ops.c>
 #include <libplctag/protocols/cip/io.c>
+#include <libplctag/protocols/system/system.c>
 #include <libplctag/lib/lib.c>
 
 #include <libplctag/lib/libplctag.h>

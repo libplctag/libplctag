@@ -80,9 +80,10 @@ set ( libplctag_SRCS
 set(libplctag_MVP_FILES
     utils/native.h utils/native.c utils/byte_buf.h utils/debug.h utils/debug.c
     libplctag/lib/mvp_limits.h libplctag/protocols/cip/cip_limits.h
-    libplctag/lib/attr_list.h libplctag/lib/attr.h libplctag/lib/attr.c
+    libplctag/lib/attr_list.h libplctag/lib/attr.h libplctag/lib/attr.c libplctag/lib/encoding.h libplctag/lib/encoding.c
     libplctag/protocols/cip/cip.h libplctag/protocols/cip/cip.c libplctag/protocols/cip/io.c
-    libplctag/lib/tag.h libplctag/protocols/cip/cip_ops.h libplctag/protocols/cip/cip_ops.c libplctag/lib/lib.c)
+    libplctag/lib/tag.h libplctag/protocols/cip/cip_ops.h libplctag/protocols/cip/cip_ops.c
+    libplctag/protocols/system/system.h libplctag/protocols/system/system.c libplctag/lib/lib.c)
 set(libplctag_MVP_C_SRCS "")
 foreach(mvp_file ${libplctag_MVP_FILES})
     set(mvp_path "${CMAKE_CURRENT_LIST_DIR}/../${mvp_file}")

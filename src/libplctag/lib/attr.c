@@ -51,27 +51,18 @@
 /* longest canonical name, with its NUL; a longer name matches nothing */
 #define ATTR_NAME_MAX (32)
 
-#define ATTR_IN_STRING (1u << 0) /* may appear in a tag string */
-#define ATTR_REQUIRED (1u << 1)  /* must appear in a tag string */
-#define ATTR_READABLE (1u << 2)  /* plc_tag_get_int_attribute() */
-#define ATTR_RUNTIME (1u << 3)   /* plc_tag_set_int_attribute() */
-#define ATTR_LIBRARY (1u << 4)   /* ID 0, not a tag */
-#define ATTR_IGNORED (1u << 5)   /* accepted in a tag string for compatibility; logged at WARN, value not used */
 
-typedef enum { ATTR_TYPE_INT, ATTR_TYPE_STR, ATTR_TYPE_CHOICE } attr_type_t;
+/* deprecated spellings (R17): canonical alias, then the attribute it names */
+static const struct {
+    const char *name;
+    attr_id_t id;
+} attr_aliases[] = {
+    {"cpu", ATTR_PLC},
+    {"debuglevel", ATTR_DEBUG},
+};
 
-
-typedef struct {
-    const char *name;           /* canonical: ASCII lowercase, no '_' */
-    const char *const *choices; /* CHOICE: NULL-terminated accepted values */
-    int64_t min, max;           /* INT: value range; STR: length range */
-    int64_t def;                /* INT and CHOICE: value when absent */
-    attr_type_t type;
-    uint32_t flags;
-} attr_def_t;
-
-
-static const char *const protocol_choices[] = {"ab_eip", "ab-eip", NULL};
+/* the index is the protocol (attr_protocol_t) */
+static const char *const protocol_choices[] = {"ab_eip", "ab-eip", "system", NULL};
 static const char *const plc_choices[] = {"controllogix", "compactlogix", "clgx", "lgx", "contrologix", "logix", NULL};
 
 static const attr_def_t attr_defs[ATTR_COUNT] = {
@@ -109,7 +100,27 @@ extern attr_id_t attr_find(byte_slice_t name)
         if(strcmp(canon, attr_defs[id].name) == 0) { return (attr_id_t)id; }
     }
 
+    for(size_t i = 0; i < sizeof(attr_aliases) / sizeof(attr_aliases[0]); i++) {
+        if(strcmp(canon, attr_aliases[i].name) == 0) { return attr_aliases[i].id; }
+    }
+
     return ATTR_NONE;
+}
+
+
+extern const attr_def_t *attr_def(attr_id_t id)
+{
+    if(id <= ATTR_NONE || id >= ATTR_COUNT) { return NULL; }
+
+    return &attr_defs[id];
+}
+
+
+extern attr_id_t attr_find_str(const char *name)
+{
+    if(!name) { return ATTR_NONE; }
+
+    return attr_find(byte_slice_make((uint8_t *)(uintptr_t)name, (int32_t)strlen(name)));
 }
 
 
@@ -156,6 +167,8 @@ extern plctag_error_code_t attr_check(const char *attrs)
             continue;
         }
 
+        if(id == ATTR_SHARE_SESSION) { pdebug(DEBUG_WARN, 0, "Attribute \"sharesession\" is deprecated."); }
+
         rc = attr_parse(id, value, &int_val, &str_val);
         if(rc != PLCTAG_STATUS_OK) {
             pdebug(DEBUG_WARN, 0, "Bad value \"%.*s\" for attribute \"%s\".", (int)byte_slice_len(value),
@@ -185,7 +198,8 @@ extern plctag_error_code_t attr_get_int(const char *attrs, attr_id_t id, int64_t
 
     *out = 0;
 
-    if(id <= ATTR_NONE || id >= ATTR_COUNT || attr_defs[id].type == ATTR_TYPE_STR || (attr_defs[id].flags & ATTR_IGNORED)) {
+    if(id <= ATTR_NONE || id >= ATTR_COUNT || (attr_defs[id].type != ATTR_TYPE_INT && attr_defs[id].type != ATTR_TYPE_CHOICE)
+       || (attr_defs[id].flags & ATTR_IGNORED)) {
         return PLCTAG_ERR_BAD_PARAM;
     }
 

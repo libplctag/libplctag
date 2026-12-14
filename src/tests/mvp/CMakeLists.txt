@@ -18,7 +18,7 @@ find_package(Python3 COMPONENTS Interpreter)
 # ab_server is defined later (src/tools), so it is named only in generator expressions
 if(Python3_FOUND)
     foreach(test S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24
-                 S25 S26 S27 S28 S29 S30 S31 S32)
+                 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34)
         add_test(NAME mvp_system_${test}
                  COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/run_mvp_tests.py
                          $<TARGET_FILE:ab_server> $<TARGET_FILE:mvp_system> ${test})
@@ -89,8 +89,33 @@ if(Python3_FOUND)
     mvp_old(thread_stress "" "${CLX}" thread_stress 20 "${T}&name=TestBigArray")
     mvp_old(parallel_write "" "${CLX}" test_parallel_write "--tag=${T}&name=TestBigArray[0]"
             "--tag=${T}&name=TestBigArray[1]" --rounds=20)
+    # Phase 10 (docs/simplified_libplctag_plan.md)
+    mvp_old(set_size_fixed_system "" "" test_set_size_fixed "--tag=protocol=system&name=version")
+    mvp_old(callback "" "${CLX}" test_callback
+            "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&cpu=LGX&elem_count=10&name=TestBigArray")
+    mvp_old(callback_ex_async "" "${CLX}" test_callback_ex_async
+            "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&cpu=LGX&elem_count=10&name=TestBigArray")
+    set(API_TAGS "--tag=TestReal:REAL[1] --tag=TestLReal:LREAL[1] --tag=TestLint:LINT[1] --tag=TestSint:SINT[1]")
+    set(API "protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&plc=ControlLogix&elem_count=1")
+    mvp_old(lib_api_coverage "" "${CLX} ${API_TAGS}" test_lib_api_coverage
+            "--real-tag=${API}&elem_type=REAL&name=TestReal" "--lreal-tag=${API}&elem_type=LREAL&name=TestLReal"
+            "--lint-tag=${API}&elem_type=LINT&name=TestLint" "--sint-tag=${API}&elem_type=SINT&name=TestSint"
+            "--byteorder-tag=${API}&name=TestBigArray")
+    mvp_old(array_notation "" "${CLX}" test_array_notation "127.0.0.1:{PORT}" "1,0" TestBigArray 5)
+
+    # these name 127.0.0.1 with the default port, so they run alone, as W1 does
+    mvp_old(callback_ex "" "${CLX} --port=44818" test_callback_ex)
+    mvp_old(simultaneous_rw "" "" test_simultaneous_rw_ab_server)
+    set_tests_properties(mvp_old_callback_ex PROPERTIES RUN_SERIAL TRUE)
+    # it starts ./ab_server itself
+    set_tests_properties(mvp_old_simultaneous_rw PROPERTIES RUN_SERIAL TRUE WORKING_DIRECTORY $<TARGET_FILE_DIR:ab_server>)
+
     if(BUILD_EXAMPLES)
+        set(CLX_EXAMPLES "${CLX} --tag=TestBOOL:BOOL[1] --tag=TestSTRINGArray:STRING[4]")
         mvp_old(example_simple "" "${CLX}" simple "--tag=${T}&elem_count=10&name=TestBigArray")
         mvp_old(example_async "" "${CLX}" async "--tag=${T}&name=TestBigArray[%d]")
+        mvp_old(example_bits "" "${CLX_EXAMPLES}" bits "--tag=${T}&name=TestBOOL")
+        mvp_old(example_strings "" "${CLX_EXAMPLES}" strings "--tag=${T}&elem_count=4&name=TestSTRINGArray" --write)
+        mvp_old(example_multithread "" "${CLX}" multithread "--tag=${T}&name=TestBigArray[0]" --seconds=2)
     endif()
 endif()

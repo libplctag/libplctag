@@ -36,7 +36,7 @@
 #define SLEEP_MS 100
 #define EXPECTED_VALUE 42
 
-static volatile int running = 1;
+static compat_atomic_int32_t running = {1}; /* main and the reader both stop the threads */
 static volatile int read_passed = 0;
 static volatile int write_passed = 0;
 
@@ -51,7 +51,7 @@ void *reader_thread(void *arg) {
         return NULL;
     }
 
-    while(running) {
+    while(compat_atomic_load_int32(&running)) {
         int rc = plc_tag_read(tag, TIMEOUT_MS);
         if(rc == PLCTAG_STATUS_OK) {
             int val = plc_tag_get_int32(tag, 0);
@@ -59,7 +59,7 @@ void *reader_thread(void *arg) {
                 // NOLINTNEXTLINE
                 fprintf(stdout, "[INFO ] Value is %d.\n", EXPECTED_VALUE);
                 read_passed = 1;
-                running = 0;
+                compat_atomic_store_int32(&running, 0);
             } else {
                 // Failed
                 // NOLINTNEXTLINE
@@ -158,7 +158,7 @@ int main(void) {
     compat_thread_create(&reader, reader_thread, (void *)(intptr_t)tag);
 
     compat_sleep_ms(RUN_TIME_MS, NULL);
-    running = 0;
+    compat_atomic_store_int32(&running, 0);
 
     compat_thread_join(reader, NULL);
     compat_thread_join(writer, NULL);

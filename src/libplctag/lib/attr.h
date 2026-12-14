@@ -48,6 +48,18 @@
 /* the longest attribute string create accepts (M10) */
 #define ATTR_STRING_MAX (4096)
 
+#define ATTR_IN_STRING (1u << 0) /* may appear in a tag string */
+#define ATTR_REQUIRED (1u << 1)  /* must appear in a tag string */
+#define ATTR_READABLE (1u << 2)  /* the attribute getters */
+#define ATTR_RUNTIME (1u << 3)   /* plc_tag_set_int_attribute() */
+#define ATTR_LIBRARY (1u << 4)   /* ID 0, not a tag */
+#define ATTR_IGNORED (1u << 5)   /* accepted in a tag string for compatibility; logged at WARN, value not used */
+
+typedef enum { ATTR_TYPE_INT, ATTR_TYPE_STR, ATTR_TYPE_CHOICE, ATTR_TYPE_BYTES } attr_type_t;
+
+/* the value of protocol: the index into its choices in attr.c */
+typedef enum { ATTR_PROTOCOL_AB_EIP = 0, ATTR_PROTOCOL_AB_EIP_DASH, ATTR_PROTOCOL_SYSTEM } attr_protocol_t;
+
 typedef enum {
     ATTR_NONE = -1,
 #define ATTR(id, name, type, choices, min, max, def, flags) ATTR_##id,
@@ -56,6 +68,22 @@ typedef enum {
     ATTR_COUNT
 } attr_id_t;
 
+
+typedef struct {
+    const char *name;           /* canonical: ASCII lowercase, no '_' */
+    const char *const *choices; /* CHOICE: NULL-terminated accepted values */
+    int64_t min, max;           /* INT: value range; STR: length range */
+    int64_t def;                /* INT and CHOICE: value when absent */
+    attr_type_t type;
+    uint32_t flags;
+} attr_def_t;
+
+
+/* the row for id; NULL for ATTR_NONE */
+extern const attr_def_t *attr_def(attr_id_t id);
+
+/* attr_find() of a C string, as the API passes names; ATTR_NONE for NULL */
+extern attr_id_t attr_find_str(const char *name);
 
 /* the ID for a name in any case, with or without '_' (R17); ATTR_NONE for an unknown name */
 extern attr_id_t attr_find(byte_slice_t name);

@@ -45,6 +45,7 @@
 #include <string.h>
 
 #include <libplctag/lib/attr.h>
+#include <libplctag/lib/encoding.h>
 #include <libplctag/lib/libplctag.h>
 #include <libplctag/lib/mvp_limits.h>
 #include <libplctag/lib/tag.h>
@@ -52,6 +53,7 @@
 #include <libplctag/protocols/cip/cip.h>
 #include <libplctag/protocols/cip/cip_ops.h>
 #include <libplctag/protocols/cip/io.h>
+#include <libplctag/protocols/system/system.h>
 #include <utils/byte_slice.h>
 #include <utils/byte_buf.h>
 #include <utils/debug.h>
@@ -64,11 +66,23 @@
 /* the longest single condition wait; every waiter checks its condition again after each wake (A4) */
 #define WAIT_SLICE_MS (1000)
 
-typedef enum { LIB_STOPPED = 0, LIB_RUNNING, LIB_SHUTTING_DOWN } lib_state_t;
+/* get_attr() width that matches either integer width */
+#define ATTR_WIDTH_ANY (0)
 
+/* the library_state values; the library starts under the lock, so STARTING is never seen (LS2) */
+typedef enum {
+    LIB_STOPPED = PLCTAG_LIB_STATE_STOPPED,
+    LIB_RUNNING = PLCTAG_LIB_STATE_RUNNING,
+    LIB_SHUTTING_DOWN = PLCTAG_LIB_STATE_SHUTTING_DOWN
+} lib_state_t;
+
+
+/* a string call that returns a count (encoding.h) */
+typedef int32_t (*str_count_fn_t)(const enc_string_t *s, byte_slice_t data, int32_t offset);
 
 typedef struct {
-    tag_callback_t fn; /* never NULL */
+    tag_callback_t fn;               /* exactly one of fn and legacy_fn is set */
+    tag_legacy_callback_t legacy_fn;
     void *userdata;
     int32_t id;
     int32_t event;
@@ -96,6 +110,9 @@ typedef plctag_error_code_t (*cond_wait_fn_t)(cond_t *c, mutex_t *m, int64_t tim
 
 
 static lib_t lib = {.mu = MUTEX_INIT};
+
+/* each protocol's operations, by attr_protocol_t; the one place lib.c chooses a protocol */
+static const tag_vtable_t *const protocol_ops[] = {&cip_tag_ops, &cip_tag_ops, &system_tag_ops};
 
 /* true on the IO and callback threads, where a call that waits could wait on itself (A1, R9) */
 static THREAD_LOCAL bool on_lib_thread = false;
@@ -151,7 +168,15 @@ static const struct {
 static plctag_error_code_t check_timeout(int32_t timeout);
 static int32_t create_impl(const char *attrs, tag_callback_t fn, void *userdata, int32_t timeout);
 static int32_t op_impl(int32_t id, int32_t timeout, bool write);
-static plctag_error_code_t get_attr(int32_t id, const char *name, int64_t *out);
+static plctag_error_code_t get_attr(int32_t id, const char *name, int32_t width, int64_t *out);
+static plctag_error_code_t lib_attr(attr_id_t attr, int64_t *out);
+static plctag_error_code_t tag_attr_locked(tag_t *t, attr_id_t attr, int64_t *out);
+static int32_t attr_width(const attr_def_t *def);
+static int32_t get_bytes(int32_t id, const char *name, uint8_t *buf, int32_t buf_len);
+static int32_t register_callback(int32_t id, tag_callback_t fn, tag_legacy_callback_t legacy_fn, void *userdata);
+static int32_t set_size_locked(tag_t *t, int32_t new_size);
+static plctag_error_code_t string_layout_locked(tag_t *t, enc_string_t *s);
+static int32_t string_count(int32_t id, int32_t offset, str_count_fn_t fn);
 static plctag_error_code_t start_locked(void);
 static bool running_locked(void);
 THREAD_FUNC(io_thread_main);
@@ -167,15 +192,17 @@ static void push_destroyed_locked(tag_t *t);
 static void ring_put_locked(tag_t *t, int32_t event, int32_t status);
 static bool ring_pop_locked(cb_entry_t *out);
 static bool ring_has_locked(int32_t id);
+static void ring_drop_locked(int32_t id);
+static void ring_dropped(int32_t id, int32_t event, int32_t status, void *userdata);
 static size_t tag_count_locked(void);
 static plctag_error_code_t wait_op_locked(int32_t id, uint64_t my_op_id, int64_t timeout_ms, cond_wait_fn_t wait);
 static plctag_error_code_t abort_locked(int32_t id);
 static void destroy_locked(tag_t *t);
 static void tag_free(tag_t *t);
-static plctag_error_code_t tag_read_bytes(int32_t id, int32_t offset, uint8_t *buf, int32_t n);
-static plctag_error_code_t tag_write_bytes(int32_t id, int32_t offset, const uint8_t *buf, int32_t n);
-static plctag_error_code_t get_le(int32_t id, int32_t offset, int32_t n, uint64_t *out);
-static int32_t set_le(int32_t id, int32_t offset, int32_t n, uint64_t val);
+static plctag_error_code_t tag_read_bytes(int32_t id, int32_t offset, uint8_t *buf, int32_t n, attr_id_t order_attr);
+static plctag_error_code_t tag_write_bytes(int32_t id, int32_t offset, const uint8_t *buf, int32_t n, attr_id_t order_attr);
+static plctag_error_code_t get_val(int32_t id, int32_t offset, int32_t n, attr_id_t order_attr, uint64_t *out);
+static int32_t set_val(int32_t id, int32_t offset, int32_t n, attr_id_t order_attr, uint64_t val);
 
 
 /*
@@ -386,9 +413,7 @@ extern int32_t plc_tag_get_int_attribute(int32_t id, const char *attrib_name, in
 
     int64_t value = 0;
 
-    if(get_attr(id, attrib_name, &value) != PLCTAG_STATUS_OK || value < INT32_MIN || value > INT32_MAX) {
-        return default_value;
-    }
+    if(get_attr(id, attrib_name, 4, &value) != PLCTAG_STATUS_OK) { return default_value; }
 
     return (int32_t)value;
 }
@@ -400,23 +425,31 @@ extern int64_t plc_tag_get_int64_attribute(int32_t id, const char *attrib_name, 
 
     int64_t value = 0;
 
-    return get_attr(id, attrib_name, &value) == PLCTAG_STATUS_OK ? value : default_value;
+    return get_attr(id, attrib_name, 8, &value) == PLCTAG_STATUS_OK ? value : default_value;
 }
 
 
-/* only the library's debug level can be set */
+/* the library's debug level, and a tag's size */
 extern int32_t plc_tag_set_int_attribute(int32_t id, const char *attrib_name, int32_t new_value)
 {
     if(id < 0) { return PLCTAG_ERR_NOT_FOUND; }
 
     int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
-    attr_id_t attr = attrib_name ? attr_find(byte_slice_make((uint8_t *)(uintptr_t)attrib_name, (int32_t)strlen(attrib_name)))
-                                 : ATTR_NONE;
+    attr_id_t attr = attr_find_str(attrib_name);
+    tag_t *t = NULL;
 
     if(id == 0) { return attr == ATTR_DEBUG ? debug_set_level(new_value) : PLCTAG_ERR_UNSUPPORTED; }
 
     critical_block(&lib.mu) {
-        rc = find_locked(id) ? PLCTAG_ERR_UNSUPPORTED : PLCTAG_ERR_NOT_FOUND;
+        t = find_locked(id);
+        if(!t) {
+            rc = PLCTAG_ERR_NOT_FOUND;
+        } else if(attr == ATTR_SIZE) {
+            rc = set_size_locked(t, new_value);
+            if(rc >= 0) { rc = PLCTAG_STATUS_OK; }
+        } else {
+            rc = PLCTAG_ERR_UNSUPPORTED;
+        }
     } else {
         pdebug(DEBUG_ERROR, id, "Unable to take the library lock.");
     }
@@ -426,7 +459,7 @@ extern int32_t plc_tag_set_int_attribute(int32_t id, const char *attrib_name, in
 
 
 /*
- * Functions outside the MVP (M9): they do nothing.
+ * Calls outside the MVP's first scope: create from tag stays out until connections can be shared by ID.
  */
 
 extern int32_t plc_tag_create_from_tag(int32_t src_tag_id, const char *attrib_str, tag_callback_t fn, void *userdata,
@@ -434,7 +467,6 @@ extern int32_t plc_tag_create_from_tag(int32_t src_tag_id, const char *attrib_st
 {
     if(src_tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    (void)src_tag_id;
     (void)attrib_str;
     (void)fn;
     (void)userdata;
@@ -442,164 +474,322 @@ extern int32_t plc_tag_create_from_tag(int32_t src_tag_id, const char *attrib_st
     return PLCTAG_ERR_NOT_IMPLEMENTED;
 }
 
-extern int32_t plc_tag_register_callback(int32_t tag_id, void (*fn)(int32_t tag_id, int32_t event, int32_t status))
+
+/*
+ * Deprecated callback registration (A15).  One callback per tag; events raised with none are dropped.
+ */
+
+extern int32_t plc_tag_register_callback(int32_t tag_id, tag_legacy_callback_t fn)
 {
     if(tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    (void)tag_id;
-    (void)fn;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    if(!fn) { return PLCTAG_ERR_NULL_PTR; }
+
+    return register_callback(tag_id, NULL, fn, NULL);
 }
+
 
 extern int32_t plc_tag_register_callback_ex(int32_t tag_id, tag_callback_t fn, void *userdata)
 {
     if(tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    (void)tag_id;
-    (void)fn;
-    (void)userdata;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    if(!fn) { return PLCTAG_ERR_NULL_PTR; }
+
+    return register_callback(tag_id, fn, NULL, userdata);
 }
 
+
+/* R10: on return the callback is not running and is never called again; from a callback it does not wait */
 extern int32_t plc_tag_unregister_callback(int32_t tag_id)
 {
     if(tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    (void)tag_id;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    tag_t *t = NULL;
+
+    critical_block(&lib.mu) {
+        t = find_locked(tag_id);
+        if(!t || (!t->fn && !t->legacy_fn)) {
+            rc = PLCTAG_ERR_NOT_FOUND;
+            break;
+        }
+
+        t->fn = NULL;
+        t->legacy_fn = NULL;
+        t->userdata = NULL;
+        ring_drop_locked(tag_id);
+
+        while(!on_lib_thread && lib.cb_running == tag_id) { cond_wait_ms(&lib.cv, &lib.mu, WAIT_SLICE_MS); }
+
+        rc = PLCTAG_STATUS_OK;
+    } else {
+        pdebug(DEBUG_ERROR, tag_id, "Unable to take the library lock.");
+    }
+
+    return rc;
 }
+
 
 extern int32_t plc_tag_register_logger(void (*fn)(int32_t tag_id, int32_t debug_level, const char *message))
 {
-    (void)fn;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    return debug_register_logger(fn);
 }
 
-extern int32_t plc_tag_unregister_logger(void) { return PLCTAG_ERR_NOT_IMPLEMENTED; }
+
+extern int32_t plc_tag_unregister_logger(void) { return debug_unregister_logger(); }
+
 
 extern int32_t plc_tag_set_debug_module_level(plctag_debug_module_t module, int32_t debug_level)
 {
-    (void)module;
-    (void)debug_level;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    return debug_set_module_level((int32_t)module, debug_level);
 }
 
-extern int32_t plc_tag_get_debug_module_level(plctag_debug_module_t module)
-{
-    (void)module;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
-}
+
+extern int32_t plc_tag_get_debug_module_level(plctag_debug_module_t module) { return debug_get_module_level((int32_t)module); }
+
+
+/*
+ * Deprecated app lock: it excludes only other plc_tag_lock() callers; the library never takes it.
+ */
 
 extern int32_t plc_tag_lock(int32_t tag)
 {
     if(tag <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    (void)tag;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    if(on_lib_thread) { return PLCTAG_ERR_NOT_ALLOWED; }
+
+    int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    tag_t *t = NULL;
+
+    critical_block(&lib.mu) {
+        for(;;) {
+            t = find_locked(tag);
+            if(!t) {
+                rc = PLCTAG_ERR_NOT_FOUND;
+                break;
+            }
+
+            if(!t->app_locked) {
+                t->app_locked = true;
+                rc = PLCTAG_STATUS_OK;
+                break;
+            }
+
+            cond_wait_ms(&lib.cv, &lib.mu, WAIT_SLICE_MS);
+        }
+    } else {
+        pdebug(DEBUG_ERROR, tag, "Unable to take the library lock.");
+    }
+
+    return rc;
 }
+
 
 extern int32_t plc_tag_unlock(int32_t tag)
 {
     if(tag <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    (void)tag;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    tag_t *t = NULL;
+
+    critical_block(&lib.mu) {
+        t = find_locked(tag);
+        if(!t) {
+            rc = PLCTAG_ERR_NOT_FOUND;
+        } else if(!t->app_locked) {
+            rc = PLCTAG_ERR_MUTEX_UNLOCK;
+        } else {
+            t->app_locked = false;
+            cond_broadcast(&lib.cv);
+            rc = PLCTAG_STATUS_OK;
+        }
+    } else {
+        pdebug(DEBUG_ERROR, tag, "Unable to take the library lock.");
+    }
+
+    return rc;
 }
 
+
+/* returns the previous size */
 extern int32_t plc_tag_set_size(int32_t tag, int32_t new_size)
 {
     if(tag <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    (void)tag;
-    (void)new_size;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    tag_t *t = NULL;
+
+    critical_block(&lib.mu) {
+        t = find_locked(tag);
+        rc = t ? set_size_locked(t, new_size) : PLCTAG_ERR_NOT_FOUND;
+    } else {
+        pdebug(DEBUG_ERROR, tag, "Unable to take the library lock.");
+    }
+
+    return rc;
 }
 
+
+/* bit offset_bit of the data, as it is stored: bit 0 is the low bit of byte 0 */
 extern int32_t plc_tag_get_bit(int32_t tag, int32_t offset_bit)
 {
     if(tag <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    (void)tag;
-    (void)offset_bit;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    uint8_t b = 0;
+    plctag_error_code_t rc = PLCTAG_STATUS_OK;
+
+    /* a negative bit goes to tag_read_bytes() as offset -1, so it sets the status as any failed getter does */
+    rc = tag_read_bytes(tag, offset_bit < 0 ? -1 : offset_bit / 8, &b, 1, ATTR_NONE);
+    if(rc != PLCTAG_STATUS_OK) { return rc; }
+
+    return (b >> (offset_bit % 8)) & 1;
 }
 
+
+/* one read-modify-write under the lock, so a concurrent setter of another bit in the byte is not lost */
 extern int32_t plc_tag_set_bit(int32_t tag, int32_t offset_bit, int32_t val)
 {
     if(tag <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    (void)tag;
-    (void)offset_bit;
-    (void)val;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    uint8_t mask = 0;
+    tag_t *t = NULL;
+
+    if(offset_bit < 0) { return PLCTAG_ERR_OUT_OF_BOUNDS; }
+
+    mask = (uint8_t)(1u << (offset_bit % 8));
+
+    critical_block(&lib.mu) {
+        t = find_locked(tag);
+        if(!t) {
+            rc = PLCTAG_ERR_NOT_FOUND;
+            break;
+        }
+
+        if(!byte_buf_check(t->data, offset_bit / 8, 1)) {
+            rc = PLCTAG_ERR_OUT_OF_BOUNDS;
+            break;
+        }
+
+        if(val) {
+            t->data->data[offset_bit / 8] |= mask;
+        } else {
+            t->data->data[offset_bit / 8] &= (uint8_t)~mask;
+        }
+
+        rc = PLCTAG_STATUS_OK;
+    } else {
+        pdebug(DEBUG_ERROR, tag, "Unable to take the library lock.");
+    }
+
+    return rc;
 }
+
+
+/*
+ * Strings (A35): the layout comes from the tag's str_* attributes over its protocol's defaults.
+ */
 
 extern int32_t plc_tag_get_string(int32_t tag_id, int32_t string_start_offset, char *buffer, int32_t buffer_length)
 {
     if(tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    (void)tag_id;
-    (void)string_start_offset;
-    (void)buffer;
-    (void)buffer_length;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    enc_string_t s;
+    tag_t *t = NULL;
+
+    if(!buffer) { return PLCTAG_ERR_NULL_PTR; }
+
+    critical_block(&lib.mu) {
+        t = find_locked(tag_id);
+        rc = string_layout_locked(t, &s);
+        if(rc != PLCTAG_STATUS_OK) { break; }
+
+        rc = enc_str_get(&s, byte_buf_slice(t->data), string_start_offset, buffer, buffer_length);
+    } else {
+        pdebug(DEBUG_ERROR, tag_id, "Unable to take the library lock.");
+    }
+
+    return rc;
 }
+
 
 extern int32_t plc_tag_set_string(int32_t tag_id, int32_t string_start_offset, const char *string_val)
 {
     if(tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    (void)tag_id;
-    (void)string_start_offset;
-    (void)string_val;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    enc_string_t s;
+    tag_t *t = NULL;
+
+    if(!string_val) { return PLCTAG_ERR_NULL_PTR; }
+
+    critical_block(&lib.mu) {
+        t = find_locked(tag_id);
+        rc = string_layout_locked(t, &s);
+        if(rc != PLCTAG_STATUS_OK) { break; }
+
+        rc = enc_str_set(&s, byte_buf_slice(t->data), string_start_offset, string_val);
+    } else {
+        pdebug(DEBUG_ERROR, tag_id, "Unable to take the library lock.");
+    }
+
+    return rc;
 }
+
 
 extern int32_t plc_tag_get_string_length(int32_t tag_id, int32_t string_start_offset)
 {
     if(tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    (void)tag_id;
-    (void)string_start_offset;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    return string_count(tag_id, string_start_offset, enc_str_length);
 }
+
 
 extern int32_t plc_tag_get_string_capacity(int32_t tag_id, int32_t string_start_offset)
 {
     if(tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    (void)tag_id;
-    (void)string_start_offset;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    return string_count(tag_id, string_start_offset, enc_str_capacity);
 }
+
 
 extern int32_t plc_tag_get_string_total_length(int32_t tag_id, int32_t string_start_offset)
 {
     if(tag_id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    (void)tag_id;
-    (void)string_start_offset;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    return string_count(tag_id, string_start_offset, enc_str_total_length);
 }
 
+
+/* the bytes copied; PLCTAG_ERR_TOO_SMALL when they do not fit */
 extern int32_t plc_tag_get_byte_array_attribute(int32_t tag, const char *attrib_name, uint8_t *buffer, int32_t buffer_length)
 {
-    if(tag <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+    if(tag < 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    (void)tag;
-    (void)attrib_name;
-    (void)buffer;
-    (void)buffer_length;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    if(!buffer || buffer_length <= 0) { return PLCTAG_ERR_BAD_PARAM; }
+
+    return get_bytes(tag, attrib_name, buffer, buffer_length);
 }
 
+
+/* 4 or 8 for an integer, the byte count for a byte array */
 extern int32_t plc_tag_get_attribute_size(int32_t tag, const char *attrib_name)
 {
-    if(tag <= 0) { return PLCTAG_ERR_NOT_FOUND; }
+    if(tag < 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    (void)tag;
-    (void)attrib_name;
-    return PLCTAG_ERR_NOT_IMPLEMENTED;
+    if(!attrib_name || !attrib_name[0]) { return PLCTAG_ERR_BAD_PARAM; }
+
+    const attr_def_t *def = attr_def(attr_find_str(attrib_name));
+    int64_t unused = 0;
+    plctag_error_code_t rc = PLCTAG_STATUS_OK;
+
+    if(def && def->type == ATTR_TYPE_BYTES) { return get_bytes(tag, attrib_name, NULL, 0); }
+
+    rc = get_attr(tag, attrib_name, ATTR_WIDTH_ANY, &unused);
+    if(rc != PLCTAG_STATUS_OK) { return rc; }
+
+    return attr_width(def);
 }
 
 
@@ -613,7 +803,7 @@ extern uint64_t plc_tag_get_uint64(int32_t id, int32_t offset)
 
     uint64_t v = 0;
 
-    return get_le(id, offset, 8, &v) == PLCTAG_STATUS_OK ? v : UINT64_MAX;
+    return get_val(id, offset, 8, ATTR_INT64_BYTE_ORDER, &v) == PLCTAG_STATUS_OK ? v : UINT64_MAX;
 }
 
 
@@ -623,7 +813,7 @@ extern int64_t plc_tag_get_int64(int32_t id, int32_t offset)
 
     uint64_t v = 0;
 
-    return get_le(id, offset, 8, &v) == PLCTAG_STATUS_OK ? (int64_t)v : INT64_MIN;
+    return get_val(id, offset, 8, ATTR_INT64_BYTE_ORDER, &v) == PLCTAG_STATUS_OK ? (int64_t)v : INT64_MIN;
 }
 
 
@@ -633,7 +823,7 @@ extern uint32_t plc_tag_get_uint32(int32_t id, int32_t offset)
 
     uint64_t v = 0;
 
-    return get_le(id, offset, 4, &v) == PLCTAG_STATUS_OK ? (uint32_t)v : UINT32_MAX;
+    return get_val(id, offset, 4, ATTR_INT32_BYTE_ORDER, &v) == PLCTAG_STATUS_OK ? (uint32_t)v : UINT32_MAX;
 }
 
 
@@ -643,7 +833,7 @@ extern int32_t plc_tag_get_int32(int32_t id, int32_t offset)
 
     uint64_t v = 0;
 
-    return get_le(id, offset, 4, &v) == PLCTAG_STATUS_OK ? (int32_t)(uint32_t)v : INT32_MIN;
+    return get_val(id, offset, 4, ATTR_INT32_BYTE_ORDER, &v) == PLCTAG_STATUS_OK ? (int32_t)(uint32_t)v : INT32_MIN;
 }
 
 
@@ -653,7 +843,7 @@ extern uint16_t plc_tag_get_uint16(int32_t id, int32_t offset)
 
     uint64_t v = 0;
 
-    return get_le(id, offset, 2, &v) == PLCTAG_STATUS_OK ? (uint16_t)v : UINT16_MAX;
+    return get_val(id, offset, 2, ATTR_INT16_BYTE_ORDER, &v) == PLCTAG_STATUS_OK ? (uint16_t)v : UINT16_MAX;
 }
 
 
@@ -663,7 +853,7 @@ extern int16_t plc_tag_get_int16(int32_t id, int32_t offset)
 
     uint64_t v = 0;
 
-    return get_le(id, offset, 2, &v) == PLCTAG_STATUS_OK ? (int16_t)(uint16_t)v : INT16_MIN;
+    return get_val(id, offset, 2, ATTR_INT16_BYTE_ORDER, &v) == PLCTAG_STATUS_OK ? (int16_t)(uint16_t)v : INT16_MIN;
 }
 
 
@@ -673,7 +863,7 @@ extern uint8_t plc_tag_get_uint8(int32_t id, int32_t offset)
 
     uint64_t v = 0;
 
-    return get_le(id, offset, 1, &v) == PLCTAG_STATUS_OK ? (uint8_t)v : UINT8_MAX;
+    return get_val(id, offset, 1, ATTR_NONE, &v) == PLCTAG_STATUS_OK ? (uint8_t)v : UINT8_MAX;
 }
 
 
@@ -683,7 +873,7 @@ extern int8_t plc_tag_get_int8(int32_t id, int32_t offset)
 
     uint64_t v = 0;
 
-    return get_le(id, offset, 1, &v) == PLCTAG_STATUS_OK ? (int8_t)(uint8_t)v : INT8_MIN;
+    return get_val(id, offset, 1, ATTR_NONE, &v) == PLCTAG_STATUS_OK ? (int8_t)(uint8_t)v : INT8_MIN;
 }
 
 
@@ -695,7 +885,7 @@ extern double plc_tag_get_float64(int32_t id, int32_t offset)
     uint64_t v = 0;
     double d = DBL_MIN;
 
-    if(get_le(id, offset, 8, &v) == PLCTAG_STATUS_OK) { memcpy(&d, &v, sizeof(d)); }
+    if(get_val(id, offset, 8, ATTR_FLOAT64_BYTE_ORDER, &v) == PLCTAG_STATUS_OK) { memcpy(&d, &v, sizeof(d)); }
 
     return d;
 }
@@ -709,7 +899,7 @@ extern float plc_tag_get_float32(int32_t id, int32_t offset)
     uint32_t bits = 0;
     float f = FLT_MIN;
 
-    if(get_le(id, offset, 4, &v) == PLCTAG_STATUS_OK) {
+    if(get_val(id, offset, 4, ATTR_FLOAT32_BYTE_ORDER, &v) == PLCTAG_STATUS_OK) {
         bits = (uint32_t)v;
         memcpy(&f, &bits, sizeof(f));
     }
@@ -722,7 +912,7 @@ extern int32_t plc_tag_set_uint64(int32_t id, int32_t offset, uint64_t val)
 {
     if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    return set_le(id, offset, 8, val);
+    return set_val(id, offset, 8, ATTR_INT64_BYTE_ORDER, val);
 }
 
 
@@ -730,7 +920,7 @@ extern int32_t plc_tag_set_int64(int32_t id, int32_t offset, int64_t val)
 {
     if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    return set_le(id, offset, 8, (uint64_t)val);
+    return set_val(id, offset, 8, ATTR_INT64_BYTE_ORDER, (uint64_t)val);
 }
 
 
@@ -738,7 +928,7 @@ extern int32_t plc_tag_set_uint32(int32_t id, int32_t offset, uint32_t val)
 {
     if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    return set_le(id, offset, 4, val);
+    return set_val(id, offset, 4, ATTR_INT32_BYTE_ORDER, val);
 }
 
 
@@ -746,7 +936,7 @@ extern int32_t plc_tag_set_int32(int32_t id, int32_t offset, int32_t val)
 {
     if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    return set_le(id, offset, 4, (uint32_t)val);
+    return set_val(id, offset, 4, ATTR_INT32_BYTE_ORDER, (uint32_t)val);
 }
 
 
@@ -754,7 +944,7 @@ extern int32_t plc_tag_set_uint16(int32_t id, int32_t offset, uint16_t val)
 {
     if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    return set_le(id, offset, 2, val);
+    return set_val(id, offset, 2, ATTR_INT16_BYTE_ORDER, val);
 }
 
 
@@ -762,7 +952,7 @@ extern int32_t plc_tag_set_int16(int32_t id, int32_t offset, int16_t val)
 {
     if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    return set_le(id, offset, 2, (uint16_t)val);
+    return set_val(id, offset, 2, ATTR_INT16_BYTE_ORDER, (uint16_t)val);
 }
 
 
@@ -770,7 +960,7 @@ extern int32_t plc_tag_set_uint8(int32_t id, int32_t offset, uint8_t val)
 {
     if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    return set_le(id, offset, 1, val);
+    return set_val(id, offset, 1, ATTR_NONE, val);
 }
 
 
@@ -778,7 +968,7 @@ extern int32_t plc_tag_set_int8(int32_t id, int32_t offset, int8_t val)
 {
     if(id <= 0) { return PLCTAG_ERR_NOT_FOUND; }
 
-    return set_le(id, offset, 1, (uint8_t)val);
+    return set_val(id, offset, 1, ATTR_NONE, (uint8_t)val);
 }
 
 
@@ -790,7 +980,7 @@ extern int32_t plc_tag_set_float64(int32_t id, int32_t offset, double val)
 
     memcpy(&bits, &val, sizeof(bits));
 
-    return set_le(id, offset, 8, bits);
+    return set_val(id, offset, 8, ATTR_FLOAT64_BYTE_ORDER, bits);
 }
 
 
@@ -802,7 +992,7 @@ extern int32_t plc_tag_set_float32(int32_t id, int32_t offset, float val)
 
     memcpy(&bits, &val, sizeof(bits));
 
-    return set_le(id, offset, 4, bits);
+    return set_val(id, offset, 4, ATTR_FLOAT32_BYTE_ORDER, bits);
 }
 
 
@@ -812,7 +1002,9 @@ extern int32_t plc_tag_get_raw_bytes(int32_t id, int32_t offset, uint8_t *buffer
 
     if(!buffer) { return PLCTAG_ERR_NULL_PTR; }
 
-    return tag_read_bytes(id, offset, buffer, buffer_length);
+    if(buffer_length == 0) { return PLCTAG_ERR_BAD_PARAM; }
+
+    return tag_read_bytes(id, offset, buffer, buffer_length, ATTR_NONE);
 }
 
 
@@ -822,7 +1014,9 @@ extern int32_t plc_tag_set_raw_bytes(int32_t id, int32_t offset, uint8_t *buffer
 
     if(!buffer) { return PLCTAG_ERR_NULL_PTR; }
 
-    return tag_write_bytes(id, offset, buffer, buffer_length);
+    if(buffer_length == 0) { return PLCTAG_ERR_BAD_PARAM; }
+
+    return tag_write_bytes(id, offset, buffer, buffer_length, ATTR_NONE);
 }
 
 
@@ -908,6 +1102,8 @@ static void op_start_locked(tag_t *t, const op_kind_t *op)
     t->op_id = lib.next_op_id;
 
     if(op->started_event) { push_locked(t, op->started_event, PLCTAG_STATUS_OK); }
+
+    if(op->run) { op_end_locked(t, op->run(t)); }
 }
 
 
@@ -929,7 +1125,7 @@ static void push_locked(tag_t *t, int32_t event, int32_t status)
 {
     size_t need = t->events_lost ? 2 : 1;
 
-    if(!t->fn) { return; }
+    if(!t->fn && !t->legacy_fn) { return; }
 
     if(lib.ring_count + need > MVP_RING_SIZE - RING_RESERVE) {
         t->events_lost = true;
@@ -948,7 +1144,7 @@ static void push_locked(tag_t *t, int32_t event, int32_t status)
 /* never dropped: it may use the reserve, which holds 2 entries for each of at most MVP_MAX_TAGS tags */
 static void push_destroyed_locked(tag_t *t)
 {
-    if(!t->fn) { return; }
+    if(!t->fn && !t->legacy_fn) { return; }
 
     if(t->events_lost) {
         ring_put_locked(t, PLCTAG_EVENT_EVENTS_LOST, PLCTAG_STATUS_OK);
@@ -965,6 +1161,7 @@ static void ring_put_locked(tag_t *t, int32_t event, int32_t status)
     cb_entry_t *e = &lib.ring[(lib.ring_head + lib.ring_count) % MVP_RING_SIZE];
 
     e->fn = t->fn;
+    e->legacy_fn = t->legacy_fn;
     e->userdata = t->userdata;
     e->id = t->id;
     e->event = event;
@@ -992,6 +1189,31 @@ static bool ring_has_locked(int32_t id)
     }
 
     return false;
+}
+
+
+/* the entries of a callback just unregistered call nothing; DESTROYED entries belong to tags already gone */
+static void ring_drop_locked(int32_t id)
+{
+    cb_entry_t *e = NULL;
+
+    for(size_t i = 0; i < lib.ring_count; i++) {
+        e = &lib.ring[(lib.ring_head + i) % MVP_RING_SIZE];
+        if(e->id == id && e->event != PLCTAG_EVENT_DESTROYED) {
+            e->fn = ring_dropped;
+            e->legacy_fn = NULL;
+            e->userdata = NULL;
+        }
+    }
+}
+
+
+static void ring_dropped(int32_t id, int32_t event, int32_t status, void *userdata)
+{
+    (void)id;
+    (void)event;
+    (void)status;
+    (void)userdata;
 }
 
 
@@ -1042,7 +1264,7 @@ static plctag_error_code_t wait_op_locked(int32_t id, uint64_t my_op_id, int64_t
 }
 
 
-/* the operation ends with its own completion event; the connection is not touched (A20) */
+/* the operation ends with its own completion event; ABORTED is never sent; the connection is not touched (A20) */
 static plctag_error_code_t abort_locked(int32_t id)
 {
     tag_t *t = find_locked(id);
@@ -1077,9 +1299,54 @@ static void tag_free(tag_t *t)
 }
 
 
-static plctag_error_code_t tag_read_bytes(int32_t id, int32_t offset, uint8_t *buf, int32_t n)
+/*
+ * n bytes at offset, in the order of order_attr (A35): buf holds a value's bytes least significant first.  With
+ * ATTR_NONE the bytes are copied as they are.
+ */
+static plctag_error_code_t tag_read_bytes(int32_t id, int32_t offset, uint8_t *buf, int32_t n, attr_id_t order_attr)
 {
     plctag_error_code_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    uint8_t order[ENC_ORDER_MAX];
+    tag_t *t = NULL;
+
+    critical_block(&lib.mu) {
+        t = find_locked(id);
+        if(!t) {
+            rc = PLCTAG_ERR_NOT_FOUND;
+            break;
+        }
+
+        /*
+         * A getter returns a value, so its status is only in plc_tag_status(): every getter on a created, idle tag
+         * sets it.  An operation or create in flight, or a failed create, keeps its own status.
+         */
+        if(!byte_buf_check(t->data, offset, n)) {
+            rc = PLCTAG_ERR_OUT_OF_BOUNDS;
+            if(t->data && !t->op) { t->last_rc = rc; }
+            break;
+        }
+
+        if(order_attr == ATTR_NONE) {
+            memcpy(buf, t->data->data + offset, (size_t)n);
+        } else {
+            enc_order((const char *)t->attrs->data, t->ops->defaults, order_attr, n, order);
+            for(int32_t i = 0; i < n; i++) { buf[i] = t->data->data[offset + order[i]]; }
+        }
+
+        rc = PLCTAG_STATUS_OK;
+        if(!t->op) { t->last_rc = rc; }
+    } else {
+        pdebug(DEBUG_ERROR, id, "Unable to take the library lock.");
+    }
+
+    return rc;
+}
+
+
+static plctag_error_code_t tag_write_bytes(int32_t id, int32_t offset, const uint8_t *buf, int32_t n, attr_id_t order_attr)
+{
+    plctag_error_code_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    uint8_t order[ENC_ORDER_MAX];
     tag_t *t = NULL;
 
     critical_block(&lib.mu) {
@@ -1094,7 +1361,13 @@ static plctag_error_code_t tag_read_bytes(int32_t id, int32_t offset, uint8_t *b
             break;
         }
 
-        memcpy(buf, t->data->data + offset, (size_t)n);
+        if(order_attr == ATTR_NONE) {
+            memcpy(t->data->data + offset, buf, (size_t)n);
+        } else {
+            enc_order((const char *)t->attrs->data, t->ops->defaults, order_attr, n, order);
+            for(int32_t i = 0; i < n; i++) { t->data->data[offset + order[i]] = buf[i]; }
+        }
+
         rc = PLCTAG_STATUS_OK;
     } else {
         pdebug(DEBUG_ERROR, id, "Unable to take the library lock.");
@@ -1104,38 +1377,10 @@ static plctag_error_code_t tag_read_bytes(int32_t id, int32_t offset, uint8_t *b
 }
 
 
-static plctag_error_code_t tag_write_bytes(int32_t id, int32_t offset, const uint8_t *buf, int32_t n)
-{
-    plctag_error_code_t rc = PLCTAG_ERR_MUTEX_LOCK;
-    tag_t *t = NULL;
-
-    critical_block(&lib.mu) {
-        t = find_locked(id);
-        if(!t) {
-            rc = PLCTAG_ERR_NOT_FOUND;
-            break;
-        }
-
-        if(!byte_buf_check(t->data, offset, n)) {
-            rc = PLCTAG_ERR_OUT_OF_BOUNDS;
-            break;
-        }
-
-        memcpy(t->data->data + offset, buf, (size_t)n);
-        rc = PLCTAG_STATUS_OK;
-    } else {
-        pdebug(DEBUG_ERROR, id, "Unable to take the library lock.");
-    }
-
-    return rc;
-}
-
-
-/* n little-endian bytes at offset, as ControlLogix stores them */
-static plctag_error_code_t get_le(int32_t id, int32_t offset, int32_t n, uint64_t *out)
+static plctag_error_code_t get_val(int32_t id, int32_t offset, int32_t n, attr_id_t order_attr, uint64_t *out)
 {
     uint8_t buf[8] = {0};
-    plctag_error_code_t rc = tag_read_bytes(id, offset, buf, n);
+    plctag_error_code_t rc = tag_read_bytes(id, offset, buf, n, order_attr);
 
     *out = 0;
 
@@ -1147,13 +1392,13 @@ static plctag_error_code_t get_le(int32_t id, int32_t offset, int32_t n, uint64_
 }
 
 
-static int32_t set_le(int32_t id, int32_t offset, int32_t n, uint64_t val)
+static int32_t set_val(int32_t id, int32_t offset, int32_t n, attr_id_t order_attr, uint64_t val)
 {
     uint8_t buf[8] = {0};
 
     byte_slice_write_uint(byte_slice_make(buf, n), n, false, val);
 
-    return tag_write_bytes(id, offset, buf, n);
+    return tag_write_bytes(id, offset, buf, n, order_attr);
 }
 
 
@@ -1178,7 +1423,9 @@ static int32_t create_impl(const char *attrs, tag_callback_t fn, void *userdata,
     int32_t result = PLCTAG_ERR_MUTEX_LOCK;
     int32_t id = 0;
     int64_t level = 0;
+    int64_t protocol = 0;
     uint64_t my_op_id = 0;
+    const tag_vtable_t *ops = NULL;
     tag_t *t = NULL;
     struct conn_t *c_new = NULL;
     plctag_error_code_t rc = PLCTAG_STATUS_OK;
@@ -1187,7 +1434,13 @@ static int32_t create_impl(const char *attrs, tag_callback_t fn, void *userdata,
 
     rc = check_timeout(timeout);
     if(rc == PLCTAG_STATUS_OK) { rc = attr_check(attrs); }
-    if(rc == PLCTAG_STATUS_OK) { rc = cip_attr_check(attrs); }
+    if(rc == PLCTAG_STATUS_OK) {
+        /* attr_check() passed protocol, so it is one of the choices */
+        (void)attr_get_int(attrs, ATTR_PROTOCOL, &protocol);
+        ops = protocol_ops[protocol];
+        rc = ops->attr_check(attrs);
+    }
+    if(rc == PLCTAG_STATUS_OK) { rc = enc_check(attrs, ops->defaults); }
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_WARN, 0, "Create refused, error %s.", plc_tag_decode_error(rc));
         return rc;
@@ -1199,10 +1452,10 @@ static int32_t create_impl(const char *attrs, tag_callback_t fn, void *userdata,
     }
 
     t = (tag_t *)mem_alloc(sizeof(tag_t));
-    c_new = conn_new();
+    if(ops->needs_conn) { c_new = conn_new(); }
     if(t) { t->attrs = byte_buf_from_str(attrs); }
 
-    if(!t || !t->attrs || !c_new) {
+    if(!t || !t->attrs || (ops->needs_conn && !c_new)) {
         if(t) { tag_free(t); }
         conn_free(c_new);
         return PLCTAG_ERR_NO_MEM;
@@ -1228,17 +1481,22 @@ static int32_t create_impl(const char *attrs, tag_callback_t fn, void *userdata,
         }
 
         /* publish: from here the tag is the list's, and t is not used again */
-        t->conn = conn_get_locked(attrs, &c_new);
-        t->ops = &cip_tag_ops;
+        t->conn = ops->needs_conn ? conn_get_locked(attrs, &c_new) : NULL;
+        t->ops = ops;
         t->id = next_id_locked();
         id = t->id;
+
+        /* before the create starts: a local create ends inside op_start_locked() with CREATED */
+        if(timeout == 0) {
+            t->fn = fn;
+            t->userdata = userdata;
+        }
+
         link_locked(t);
         op_start_locked(t, t->ops->create);
         my_op_id = t->op_id;
 
         if(timeout == 0) {
-            t->fn = fn;
-            t->userdata = userdata;
             t = NULL;
             result = id;
             break;
@@ -1320,29 +1578,96 @@ static int32_t op_impl(int32_t id, int32_t timeout, bool write)
 }
 
 
-/* the value of a readable attribute; PLCTAG_ERR_UNSUPPORTED for any other name, NOT_FOUND for a dead ID */
-static plctag_error_code_t get_attr(int32_t id, const char *name, int64_t *out)
+/*
+ * Attributes (A28).  An integer attribute has the width its range needs; each integer getter refuses the other
+ * width (R17).
+ */
+
+static int32_t attr_width(const attr_def_t *def) { return def->max > INT32_MAX ? 8 : 4; }
+
+
+/* a readable integer attribute of the width asked; PLCTAG_ERR_UNSUPPORTED for any other, NOT_FOUND for a dead ID */
+static plctag_error_code_t get_attr(int32_t id, const char *name, int32_t width, int64_t *out)
 {
     plctag_error_code_t rc = PLCTAG_ERR_MUTEX_LOCK;
-    attr_id_t attr = ATTR_NONE;
-    int64_t elem_count = 1;
+    attr_id_t attr = attr_find_str(name);
+    const attr_def_t *def = attr_def(attr);
     tag_t *t = NULL;
 
     *out = 0;
 
     if(!name) { return PLCTAG_ERR_NULL_PTR; }
 
-    attr = attr_find(byte_slice_make((uint8_t *)(uintptr_t)name, (int32_t)strlen(name)));
-
-    if(id == 0) {
-        switch(attr) {
-            case ATTR_DEBUG: *out = debug_get_level(); return PLCTAG_STATUS_OK;
-            case ATTR_VERSION_MAJOR: *out = LIB_VER_MAJOR; return PLCTAG_STATUS_OK;
-            case ATTR_VERSION_MINOR: *out = LIB_VER_MINOR; return PLCTAG_STATUS_OK;
-            case ATTR_VERSION_PATCH: *out = LIB_VER_PATCH; return PLCTAG_STATUS_OK;
-            default: return PLCTAG_ERR_UNSUPPORTED;
-        }
+    if(!def || def->type != ATTR_TYPE_INT || !(def->flags & ATTR_READABLE) || (id == 0) != ((def->flags & ATTR_LIBRARY) != 0)) {
+        return PLCTAG_ERR_UNSUPPORTED;
     }
+
+    if(width != ATTR_WIDTH_ANY && width != attr_width(def)) { return PLCTAG_ERR_UNSUPPORTED; }
+
+    if(id == 0 && attr != ATTR_LIBRARY_STATE) { return lib_attr(attr, out); }
+
+    critical_block(&lib.mu) {
+        if(id == 0) {
+            *out = lib.state;
+            rc = PLCTAG_STATUS_OK;
+            break;
+        }
+
+        t = find_locked(id);
+        rc = t ? tag_attr_locked(t, attr, out) : PLCTAG_ERR_NOT_FOUND;
+    } else {
+        pdebug(DEBUG_ERROR, id, "Unable to take the library lock.");
+    }
+
+    return rc;
+}
+
+
+/* the library attributes that need no lock */
+static plctag_error_code_t lib_attr(attr_id_t attr, int64_t *out)
+{
+    switch(attr) {
+        case ATTR_DEBUG: *out = debug_get_level(); return PLCTAG_STATUS_OK;
+        case ATTR_VERSION_MAJOR: *out = LIB_VER_MAJOR; return PLCTAG_STATUS_OK;
+        case ATTR_VERSION_MINOR: *out = LIB_VER_MINOR; return PLCTAG_STATUS_OK;
+        case ATTR_VERSION_PATCH: *out = LIB_VER_PATCH; return PLCTAG_STATUS_OK;
+        default: return PLCTAG_ERR_UNSUPPORTED;
+    }
+}
+
+
+/* derived from the tag's data and strings; any other readable integer is in the strings (A28, A35) */
+static plctag_error_code_t tag_attr_locked(tag_t *t, attr_id_t attr, int64_t *out)
+{
+    const char *attrs = (const char *)t->attrs->data;
+    int64_t elem_count = 1;
+
+    /* attr_check() passed the string at create, so this cannot fail */
+    (void)attr_get_int(attrs, ATTR_ELEM_COUNT, &elem_count);
+
+    switch(attr) {
+        case ATTR_SIZE: *out = t->data ? t->data->len : 0; break;
+        case ATTR_ELEM_SIZE: *out = t->data ? t->data->len / elem_count : 0; break;
+        case ATTR_RAW_TAG_TYPE_BYTES_LENGTH: *out = t->type ? t->type->len : 0; break;
+        default: *out = enc_get_int(attrs, t->ops->defaults, attr); break;
+    }
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/*
+ * A byte array attribute: the bytes copied into buf, or with buf NULL its size.  raw_tag_type_bytes is the only
+ * one: the type from the create read, empty until the create has read it.
+ */
+static int32_t get_bytes(int32_t id, const char *name, uint8_t *buf, int32_t buf_len)
+{
+    int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    const attr_def_t *def = attr_def(attr_find_str(name));
+    tag_t *t = NULL;
+    int32_t len = 0;
+
+    if(!def || def->type != ATTR_TYPE_BYTES || !(def->flags & ATTR_READABLE) || id == 0) { return PLCTAG_ERR_UNSUPPORTED; }
 
     critical_block(&lib.mu) {
         t = find_locked(id);
@@ -1351,15 +1676,114 @@ static plctag_error_code_t get_attr(int32_t id, const char *name, int64_t *out)
             break;
         }
 
-        /* attr_check() passed the string at create, so this cannot fail */
-        attr_get_int((const char *)t->attrs->data, ATTR_ELEM_COUNT, &elem_count);
+        len = t->type ? (int32_t)t->type->len : 0;
 
-        switch(attr) {
-            case ATTR_ELEM_COUNT: *out = elem_count; rc = PLCTAG_STATUS_OK; break;
-            case ATTR_SIZE: *out = t->data ? t->data->len : 0; rc = PLCTAG_STATUS_OK; break;
-            case ATTR_ELEM_SIZE: *out = t->data ? t->data->len / elem_count : 0; rc = PLCTAG_STATUS_OK; break;
-            default: rc = PLCTAG_ERR_UNSUPPORTED; break;
+        if(!buf) {
+            rc = len;
+        } else if(buf_len < len) {
+            rc = PLCTAG_ERR_TOO_SMALL;
+        } else {
+            if(len > 0) { memcpy(buf, t->type->data, (size_t)len); }
+            rc = len;
         }
+    } else {
+        pdebug(DEBUG_ERROR, id, "Unable to take the library lock.");
+    }
+
+    return rc;
+}
+
+
+/*
+ * Deprecated calls' helpers.
+ */
+
+static int32_t register_callback(int32_t id, tag_callback_t fn, tag_legacy_callback_t legacy_fn, void *userdata)
+{
+    int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    tag_t *t = NULL;
+
+    critical_block(&lib.mu) {
+        t = find_locked(id);
+        if(!t) {
+            rc = PLCTAG_ERR_NOT_FOUND;
+        } else if(t->fn || t->legacy_fn) {
+            rc = PLCTAG_ERR_DUPLICATE;
+        } else {
+            t->fn = fn;
+            t->legacy_fn = legacy_fn;
+            t->userdata = userdata;
+            rc = PLCTAG_STATUS_OK;
+        }
+    } else {
+        pdebug(DEBUG_ERROR, id, "Unable to take the library lock.");
+    }
+
+    return rc;
+}
+
+
+/* the previous size; new buffers are made before the old ones are freed, so a failure changes nothing (A18) */
+static int32_t set_size_locked(tag_t *t, int32_t new_size)
+{
+    byte_buf_t *data = NULL;
+    byte_buf_t *write_buf = NULL;
+    int32_t old_size = 0;
+
+    if(new_size < 0) { return PLCTAG_ERR_BAD_PARAM; }
+
+    if(t->op) { return PLCTAG_ERR_BUSY; }
+
+    /* the create failed; final */
+    if(!t->data) { return t->last_rc; }
+
+    if(t->ops->fixed_size) { return PLCTAG_ERR_UNSUPPORTED; }
+
+    data = byte_buf_alloc((size_t)new_size);
+    write_buf = byte_buf_alloc((size_t)new_size);
+    if(!data || !write_buf) {
+        byte_buf_free(data);
+        byte_buf_free(write_buf);
+        return PLCTAG_ERR_NO_MEM;
+    }
+
+    old_size = (int32_t)t->data->len;
+    memcpy(data->data, t->data->data, (size_t)(old_size < new_size ? old_size : new_size));
+
+    byte_buf_free(t->data);
+    byte_buf_free(t->write_buf);
+    t->data = data;
+    t->write_buf = write_buf;
+
+    return old_size;
+}
+
+
+/* the tag's string layout; PLCTAG_ERR_NO_DATA before its create has filled the data */
+static plctag_error_code_t string_layout_locked(tag_t *t, enc_string_t *s)
+{
+    if(!t) { return PLCTAG_ERR_NOT_FOUND; }
+
+    if(!t->data) { return PLCTAG_ERR_NO_DATA; }
+
+    enc_string((const char *)t->attrs->data, t->ops->defaults, s);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+static int32_t string_count(int32_t id, int32_t offset, str_count_fn_t fn)
+{
+    int32_t rc = PLCTAG_ERR_MUTEX_LOCK;
+    enc_string_t s;
+    tag_t *t = NULL;
+
+    critical_block(&lib.mu) {
+        t = find_locked(id);
+        rc = string_layout_locked(t, &s);
+        if(rc != PLCTAG_STATUS_OK) { break; }
+
+        rc = fn(&s, byte_buf_slice(t->data), offset);
     } else {
         pdebug(DEBUG_ERROR, id, "Unable to take the library lock.");
     }
@@ -1447,7 +1871,11 @@ THREAD_FUNC(cb_thread_main)
 
             lib.cb_running = e.id;
             mutex_unlock(&lib.mu);
-            e.fn(e.id, e.event, e.status, e.userdata);
+            if(e.legacy_fn) {
+                e.legacy_fn(e.id, e.event, e.status);
+            } else {
+                e.fn(e.id, e.event, e.status, e.userdata);
+            }
             if(mutex_lock(&lib.mu) != PLCTAG_STATUS_OK) { pdebug(DEBUG_ERROR, e.id, "Unable to take the library lock again."); }
             lib.cb_running = 0;
             cond_broadcast(&lib.cv);

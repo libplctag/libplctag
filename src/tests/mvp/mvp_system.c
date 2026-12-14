@@ -32,7 +32,7 @@
  ***************************************************************************/
 
 /*
- * The MVP system tests (docs/MVP_tests.md, S1 to S32): the public API only, against ab_server on 127.0.0.1.
+ * The MVP system tests (docs/MVP_tests.md, S1 to S34): the public API only, against ab_server on 127.0.0.1.
  * One program; run_mvp_tests.py starts ab_server with each test's flags and runs "mvp_system <test> <port> [<port>]".
  * A test starts or stops a server through the runner with server_cmd().  Exits 0 on pass.
  *
@@ -123,6 +123,8 @@ static void test_s29(void);
 static void test_s30(void);
 static void test_s31(void);
 static void test_s32(void);
+static void test_s33(void);
+static void test_s34(void);
 
 static const char *attrs(const char *name);
 static const char *attrs_on(int32_t p, const char *name);
@@ -146,7 +148,7 @@ static const struct {
     {"S16", test_s16}, {"S17", test_s17}, {"S18", test_s18}, {"S19", test_s19}, {"S20", test_s20},
     {"S21", test_s21}, {"S22", test_s22}, {"S22child", test_s22_child}, {"S23", test_s23}, {"S24", test_s24},
     {"S25", test_s25}, {"S26", test_s26}, {"S27", test_s27}, {"S28", test_s28}, {"S29", test_s29},
-    {"S30", test_s30}, {"S31", test_s31}, {"S32", test_s32},
+    {"S30", test_s30}, {"S31", test_s31}, {"S32", test_s32}, {"S33", test_s33}, {"S34", test_s34},
 };
 
 static const char *self = NULL;
@@ -968,6 +970,7 @@ static void test_s22_child(void) { printf("%" PRId32 "\n", create_sync("TestDINT
 
 static void test_s23(void)
 {
+    uint8_t type[4];
     int32_t id = 0;
 
     CHECK(plc_tag_get_int_attribute(0, "version_major", -1) == LIB_VER_MAJOR);
@@ -991,47 +994,147 @@ static void test_s23(void)
     CHECK(plc_tag_get_int_attribute(id, "no_such_attribute", -7) == -7);
     CHECK(plc_tag_set_int_attribute(id, "elem_count", 5) == PLCTAG_ERR_UNSUPPORTED);
 
-    CHECK(plc_tag_get_int64_attribute(id, "elem_count", -1) == 10);
-    CHECK(plc_tag_get_int64_attribute(id, "size", -1) == 40);
-    CHECK(plc_tag_get_int64_attribute(id, "elem_size", -1) == 4);
-    CHECK(plc_tag_get_int64_attribute(0, "version_major", -1) == LIB_VER_MAJOR);
+    /* every attribute is 32 bits wide, so the 64-bit getter refuses them all */
+    CHECK(plc_tag_get_int64_attribute(id, "elem_count", -1) == -1);
+    CHECK(plc_tag_get_int64_attribute(id, "size", -1) == -1);
+    CHECK(plc_tag_get_int64_attribute(0, "version_major", -1) == -1);
+    CHECK(plc_tag_get_attribute_size(id, "size") == 4);
+    CHECK(plc_tag_get_attribute_size(0, "version_major") == 4);
+    CHECK(plc_tag_get_attribute_size(id, "no_such_attribute") == PLCTAG_ERR_UNSUPPORTED);
+    CHECK(plc_tag_get_attribute_size(id, "") == PLCTAG_ERR_BAD_PARAM);
+    CHECK(plc_tag_get_attribute_size(0, "size") == PLCTAG_ERR_UNSUPPORTED);
+
+    /* the DINT type from the create read */
+    CHECK(plc_tag_get_attribute_size(id, "raw_tag_type_bytes") == 2);
+    CHECK(plc_tag_get_int_attribute(id, "raw_tag_type_bytes.length", -1) == 2);
+    CHECK(plc_tag_get_byte_array_attribute(id, "raw_tag_type_bytes", type, (int32_t)sizeof(type)) == 2);
+    CHECK(type[0] == 0xC4 && type[1] == 0x00);
+    CHECK(plc_tag_get_byte_array_attribute(id, "raw_tag_type_bytes", type, 1) == PLCTAG_ERR_TOO_SMALL);
+    CHECK(plc_tag_get_byte_array_attribute(id, "raw_tag_type_bytes", NULL, 4) == PLCTAG_ERR_BAD_PARAM);
+    CHECK(plc_tag_get_byte_array_attribute(id, "elem_count", type, (int32_t)sizeof(type)) == PLCTAG_ERR_UNSUPPORTED);
+
+    /* the encoding attributes read back with the protocol's defaults */
+    CHECK(plc_tag_get_int_attribute(id, "str_count_word_bytes", -1) == 4);
+    CHECK(plc_tag_get_int_attribute(id, "str_max_capacity", -1) == 82);
+    CHECK(plc_tag_get_int_attribute(id, "write_pad_alignment_bytes", -1) == 1);
+    CHECK(plc_tag_set_int_attribute(id, "str_max_capacity", 5) == PLCTAG_ERR_UNSUPPORTED);
+
+    /* the deprecated spelling of debug, and the library state */
+    CHECK(plc_tag_get_int_attribute(0, "debug_level", -1) == 1);
+    CHECK(plc_tag_set_int_attribute(0, "Debug_Level", 0) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_debug_level() == 0);
+    CHECK(plc_tag_get_int_attribute(0, "library_state", -1) == PLCTAG_LIB_STATE_RUNNING);
 
     CHECK(plc_tag_destroy(id) == PLCTAG_STATUS_OK);
     CHECK(plc_tag_set_int_attribute(id, "elem_count", 5) == PLCTAG_ERR_NOT_FOUND);
 }
 
 
-static void s24_callback(int32_t id, int32_t event, int32_t status) { (void)id; (void)event; (void)status; }
+static atomic_i32_t s24_events = 0;
+static atomic_i32_t s24_lines = 0;
+static atomic_i32_t s24_locked = 0;
+static int32_t s24_id = 0;
 
-static void s24_logger(int32_t id, int32_t level, const char *message) { (void)id; (void)level; (void)message; }
+static void s24_callback(int32_t id, int32_t event, int32_t status)
+{
+    (void)id;
+    (void)event;
+    (void)status;
+    atomic_i32_add(&s24_events, 1);
+}
 
+static void s24_logger(int32_t id, int32_t level, const char *message)
+{
+    (void)id;
+    (void)level;
+    CHECK(message && message[0]);
+    atomic_i32_add(&s24_lines, 1);
+}
+
+/* takes the app lock, which the test holds, and records that it got it */
+THREAD_FUNC(s24_locker)
+{
+    (void)arg;
+    CHECK(plc_tag_lock(s24_id) == PLCTAG_STATUS_OK);
+    atomic_i32_store(&s24_locked, 1);
+    CHECK(plc_tag_unlock(s24_id) == PLCTAG_STATUS_OK);
+    THREAD_RETURN;
+}
+
+/* the deprecated calls, the logger, module levels, bits and set_size on a CIP tag */
 static void test_s24(void)
 {
     int32_t id = create_sync("TestDINT");
-    char buf[16];
-    uint8_t bytes[16];
+    int32_t status = 0;
+    int32_t n = 0;
+    thread_t locker;
 
     CHECK(plc_tag_create_from_tag(id, "", NULL, NULL, 0) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_register_callback(id, s24_callback) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_register_callback_ex(id, record, NULL) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_unregister_callback(id) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_register_logger(s24_logger) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_unregister_logger() == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_set_debug_module_level(PLCTAG_MODULE_SYSTEM, 1) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_get_debug_module_level(PLCTAG_MODULE_SYSTEM) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_lock(id) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_unlock(id) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_set_size(id, 8) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_get_bit(id, 0) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_set_bit(id, 0, 1) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_get_string(id, 0, buf, (int32_t)sizeof(buf)) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_set_string(id, 0, "x") == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_get_string_length(id, 0) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_get_string_capacity(id, 0) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_get_string_total_length(id, 0) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_get_byte_array_attribute(id, "x", bytes, (int32_t)sizeof(bytes)) == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_get_attribute_size(id, "x") == PLCTAG_ERR_NOT_IMPLEMENTED);
-    CHECK(plc_tag_get_size(id) == 4);
+
+    /* one callback per tag; after unregister it is never called again */
+    CHECK(plc_tag_unregister_callback(id) == PLCTAG_ERR_NOT_FOUND);
+    CHECK(plc_tag_register_callback(id, s24_callback) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_register_callback_ex(id, record, NULL) == PLCTAG_ERR_DUPLICATE);
+    CHECK(plc_tag_read(id, TIMEOUT) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_unregister_callback(id) == PLCTAG_STATUS_OK);
+    n = atomic_i32_load(&s24_events);
+    CHECK(n <= 2);
+    CHECK(plc_tag_read(id, TIMEOUT) == PLCTAG_STATUS_OK);
+    sleep_ms(200);
+    CHECK(atomic_i32_load(&s24_events) == n);
+    CHECK(plc_tag_register_callback_ex(id, record, NULL) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_read(id, TIMEOUT) == PLCTAG_STATUS_OK);
+    CHECK(rec_wait(id, PLCTAG_EVENT_READ_COMPLETED, TIMEOUT, &status) && status == PLCTAG_STATUS_OK);
+
+    /* one logger; it gets the lines while registered, and none after */
+    CHECK(plc_tag_unregister_logger() == PLCTAG_ERR_NOT_FOUND);
+    CHECK(plc_tag_register_logger(s24_logger) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_register_logger(s24_logger) == PLCTAG_ERR_DUPLICATE);
+    plc_tag_set_debug_level(4);
+    CHECK(plc_tag_read(id, TIMEOUT) == PLCTAG_STATUS_OK);
+    plc_tag_set_debug_level(0);
+    CHECK(plc_tag_unregister_logger() == PLCTAG_STATUS_OK);
+    n = atomic_i32_load(&s24_lines);
+    CHECK(n > 0);
+    plc_tag_set_debug_level(1);
+    plc_tag_set_debug_level(9);
+    plc_tag_set_debug_level(0);
+    CHECK(atomic_i32_load(&s24_lines) == n);
+
+    CHECK(plc_tag_set_debug_module_level(PLCTAG_MODULE_SYSTEM, 3) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_debug_module_level(PLCTAG_MODULE_SYSTEM) == 3);
+    CHECK(plc_tag_set_debug_module_level(PLCTAG_MODULE_SYSTEM, 6) == PLCTAG_ERR_BAD_PARAM);
+    CHECK(plc_tag_set_debug_module_level((plctag_debug_module_t)99, 1) == PLCTAG_ERR_BAD_PARAM);
+    CHECK(plc_tag_get_debug_module_level((plctag_debug_module_t)-1) == PLCTAG_ERR_BAD_PARAM);
+
+    /* the app lock excludes only other plc_tag_lock() callers */
+    s24_id = id;
+    CHECK(plc_tag_unlock(id) == PLCTAG_ERR_MUTEX_UNLOCK);
+    CHECK(plc_tag_lock(id) == PLCTAG_STATUS_OK);
+    CHECK(thread_start(&locker, s24_locker, NULL) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_read(id, TIMEOUT) == PLCTAG_STATUS_OK);
+    sleep_ms(200);
+    CHECK(atomic_i32_load(&s24_locked) == 0);
+    CHECK(plc_tag_unlock(id) == PLCTAG_STATUS_OK);
+    CHECK(thread_join(locker) == PLCTAG_STATUS_OK);
+    CHECK(atomic_i32_load(&s24_locked) == 1);
+
+    /* bits of the data as stored */
+    CHECK(plc_tag_set_int32(id, 0, 0) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_set_bit(id, 9, 1) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_int32(id, 0) == 0x200);
+    CHECK(plc_tag_get_bit(id, 9) == 1 && plc_tag_get_bit(id, 8) == 0);
+    CHECK(plc_tag_set_bit(id, 9, 0) == PLCTAG_STATUS_OK && plc_tag_get_int32(id, 0) == 0);
+    CHECK(plc_tag_get_bit(id, 32) == PLCTAG_ERR_OUT_OF_BOUNDS && plc_tag_get_bit(id, -1) == PLCTAG_ERR_OUT_OF_BOUNDS);
+    CHECK(plc_tag_set_bit(id, 32, 1) == PLCTAG_ERR_OUT_OF_BOUNDS);
+
+    /* set_size returns the previous size; the size attribute is the same */
+    CHECK(plc_tag_set_size(id, 8) == 4 && plc_tag_get_size(id) == 8);
+    CHECK(plc_tag_set_int_attribute(id, "size", 4) == PLCTAG_STATUS_OK && plc_tag_get_size(id) == 4);
+    CHECK(plc_tag_set_size(id, -1) == PLCTAG_ERR_BAD_PARAM && plc_tag_get_size(id) == 4);
+
+    CHECK(plc_tag_destroy(id) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_lock(id) == PLCTAG_ERR_NOT_FOUND);
 }
 
 
@@ -1197,4 +1300,99 @@ static void test_s32(void)
 {
     CHECK(s32_stderr_bytes(0) == 0);
     CHECK(s32_stderr_bytes(4) > 0);
+}
+
+
+/* no server: the system tags */
+static void test_s33(void)
+{
+    char buf[32];
+    int32_t version = plc_tag_create("protocol=system&name=version", TIMEOUT);
+    int32_t debug = plc_tag_create_ex("PROTOCOL=system&Name=Debug", record, NULL, 0);
+    int32_t status = 0;
+
+    CHECK(version > 0 && debug > 0);
+    CHECK(rec_wait(debug, PLCTAG_EVENT_CREATED, TIMEOUT, &status) && status == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_status(debug) == PLCTAG_STATUS_OK);
+
+    /* the version string, as a C string */
+    CHECK(plc_tag_get_size(version) == (int32_t)sizeof(LIB_VER_STRING));
+    CHECK(plc_tag_get_string(version, 0, buf, (int32_t)sizeof(buf)) == PLCTAG_STATUS_OK);
+    CHECK(strcmp(buf, LIB_VER_STRING) == 0);
+    CHECK(plc_tag_get_string_length(version, 0) == (int32_t)strlen(LIB_VER_STRING));
+    CHECK(plc_tag_get_int_attribute(version, "str_is_zero_terminated", -1) == 1);
+    CHECK(plc_tag_write(version, TIMEOUT) == PLCTAG_ERR_NOT_IMPLEMENTED);
+    CHECK(plc_tag_set_size(version, 64) == PLCTAG_ERR_UNSUPPORTED);
+    CHECK(plc_tag_get_size(version) == (int32_t)sizeof(LIB_VER_STRING));
+
+    /* the debug level: a read gets it, a write sets it */
+    plc_tag_set_debug_level(2);
+    CHECK(plc_tag_read(debug, TIMEOUT) == PLCTAG_STATUS_OK && plc_tag_get_int32(debug, 0) == 2);
+    CHECK(plc_tag_set_int32(debug, 0, 1) == PLCTAG_STATUS_OK && plc_tag_write(debug, TIMEOUT) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_debug_level() == 1);
+    CHECK(plc_tag_set_int32(debug, 0, 9) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_write(debug, TIMEOUT) == PLCTAG_ERR_OUT_OF_BOUNDS && plc_tag_get_debug_level() == 1);
+    CHECK(rec_wait(debug, PLCTAG_EVENT_WRITE_COMPLETED, TIMEOUT, &status));
+    plc_tag_set_debug_level(0);
+
+    CHECK(plc_tag_create("protocol=system&name=bogus", TIMEOUT) == PLCTAG_ERR_BAD_PARAM);
+    CHECK(plc_tag_create("protocol=system", TIMEOUT) == PLCTAG_ERR_BAD_PARAM);
+
+    CHECK(plc_tag_destroy(version) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_destroy(debug) == PLCTAG_STATUS_OK);
+    CHECK(rec_last(debug).event == PLCTAG_EVENT_DESTROYED);
+}
+
+
+/* --tag=TestSTRING:STRING[2]: Logix strings, byte orders, the encoding checks and the old spellings */
+static void test_s34(void)
+{
+    char buf[100];
+    char long_str[84];
+    uint8_t raw[4];
+    int32_t str = create_sync("TestSTRING&elem_count=2");
+    int32_t be = create_sync("TestDINT&int32_byte_order=3210");
+    int32_t le = create_sync("TestDINT");
+    int32_t old = 0;
+
+    /* two 88-byte STRINGs */
+    CHECK(plc_tag_get_size(str) == 176);
+    CHECK(plc_tag_get_string_capacity(str, 0) == 82);
+    CHECK(plc_tag_get_string_total_length(str, 0) == 88);
+    CHECK(plc_tag_set_string(str, 0, "hello") == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_set_string(str, 88, "world!") == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_write(str, TIMEOUT) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_set_string(str, 0, "") == PLCTAG_STATUS_OK && plc_tag_get_string_length(str, 0) == 0);
+    CHECK(plc_tag_read(str, TIMEOUT) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_string_length(str, 0) == 5);
+    CHECK(plc_tag_get_string(str, 0, buf, (int32_t)sizeof(buf)) == PLCTAG_STATUS_OK && strcmp(buf, "hello") == 0);
+    CHECK(plc_tag_get_string(str, 88, buf, 4) == PLCTAG_STATUS_OK && strcmp(buf, "wor") == 0);
+    memset(long_str, 'x', sizeof(long_str) - 1);
+    long_str[sizeof(long_str) - 1] = 0;
+    CHECK(plc_tag_set_string(str, 0, long_str) == PLCTAG_ERR_TOO_LARGE);
+    CHECK(plc_tag_get_string(str, 170, buf, (int32_t)sizeof(buf)) == PLCTAG_ERR_OUT_OF_BOUNDS);
+    CHECK(plc_tag_get_string(str, 0, NULL, 4) == PLCTAG_ERR_NULL_PTR);
+
+    /* a big-endian view of a DINT */
+    CHECK(plc_tag_set_int32(be, 0, 0x01020304) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_raw_bytes(be, 0, raw, 4) == PLCTAG_STATUS_OK && raw[0] == 1 && raw[3] == 4);
+    CHECK(plc_tag_get_int32(be, 0) == 0x01020304);
+    CHECK(plc_tag_set_raw_bytes(le, 0, raw, 4) == PLCTAG_STATUS_OK && plc_tag_get_int32(le, 0) == 0x04030201);
+
+    /* bad encoding attributes fail the create */
+    CHECK(plc_tag_create(attrs("TestDINT&int32_byte_order=3211"), TIMEOUT) == PLCTAG_ERR_BAD_PARAM);
+    CHECK(plc_tag_create(attrs("TestDINT&int16_byte_order=012"), TIMEOUT) == PLCTAG_ERR_BAD_PARAM);
+    CHECK(plc_tag_create(attrs("TestDINT&write_pad_alignment_bytes=3"), TIMEOUT) == PLCTAG_ERR_BAD_PARAM);
+    CHECK(plc_tag_create(attrs("TestDINT&str_count_word_bytes=0"), TIMEOUT) == PLCTAG_ERR_BAD_PARAM);
+
+    /* the old spellings: cpu, elem_type, share_session */
+    snprintf(attr_buf, sizeof(attr_buf),
+             "protocol=ab_eip&cpu=lgx&gateway=127.0.0.1:%d&path=1,0&name=TestDINT&elem_type=DINT&share_session=0", (int)port);
+    old = plc_tag_create(attr_buf, CREATE_TIMEOUT);
+    CHECK(old > 0 && plc_tag_read(old, TIMEOUT) == PLCTAG_STATUS_OK);
+
+    CHECK(plc_tag_destroy(old) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_destroy(str) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_destroy(be) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_destroy(le) == PLCTAG_STATUS_OK);
 }

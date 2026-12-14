@@ -263,6 +263,11 @@ extern plctag_error_code_t cip_attr_check(const char *attrs)
     uint16_t port = 0;
     plctag_error_code_t rc = PLCTAG_STATUS_OK;
 
+    if(!attr_present(attrs, ATTR_PLC) || !attr_present(attrs, ATTR_GATEWAY) || !attr_present(attrs, ATTR_PATH)) {
+        pdebug(DEBUG_WARN, 0, "A CIP tag needs plc, gateway and path.");
+        return PLCTAG_ERR_BAD_PARAM;
+    }
+
     rc = attr_get_str(attrs, ATTR_GATEWAY, &value);
     if(rc != PLCTAG_STATUS_OK) { return rc; }
 
@@ -467,6 +472,7 @@ extern byte_slice_t cip_encode_write(byte_slice_t out, uint32_t session, uint32_
     byte_slice_t cip = start;
     byte_slice_t name;
     int64_t elem_count = 0;
+    int64_t align = 1;
     plctag_error_code_t rc = PLCTAG_STATUS_OK;
 
     rc = attr_get_str(attrs, ATTR_NAME, &name);
@@ -475,11 +481,17 @@ extern byte_slice_t cip_encode_write(byte_slice_t out, uint32_t session, uint32_
     rc = attr_get_int(attrs, ATTR_ELEM_COUNT, &elem_count);
     if(rc != PLCTAG_STATUS_OK) { return byte_slice_fail(out, rc); }
 
+    /* 0, 1, 2 or 4 (enc_check()); 0 and 1 pad nothing */
+    rc = attr_get_int(attrs, ATTR_WRITE_PAD_ALIGNMENT_BYTES, &align);
+    if(rc != PLCTAG_STATUS_OK) { return byte_slice_fail(out, rc); }
+
     cip = byte_slice_write_u8(cip, CIP_SERVICE_WRITE);
     cip = encode_name_path(cip, name);
     cip = byte_slice_write_bytes(cip, byte_slice_get_data(type), byte_slice_len(type));
     cip = byte_slice_write_u16_le(cip, (uint16_t)elem_count);
     cip = byte_slice_write_bytes(cip, byte_slice_get_data(data), byte_slice_len(data));
+
+    for(int64_t i = byte_slice_len(data); align > 1 && i % align != 0; i++) { cip = byte_slice_write_u8(cip, 0); }
 
     return encode_unit_data(out, session, conn_id_ot, seq, byte_slice_used(start, cip));
 }

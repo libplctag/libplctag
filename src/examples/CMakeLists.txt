@@ -13,13 +13,13 @@ endif()
 
  set(EXAMPLE_EXECUTABLES
   async
-#  bits         (bit tags, plc_tag_get_bit(): out of the MVP)
+  bits
 #  data_dumper  (in backup/)
 #  get_identity (@identity: out of the MVP)
-#  multithread  (plc_tag_lock(): out of the MVP)
+  multithread
 #  shared_tag   (find_or_create_tag, destroy_tag_after_idle_sec: out of the MVP)
   simple
-#  strings      (string calls: out of the MVP)
+  strings
 )
 
 if(TARGET plctag_static)

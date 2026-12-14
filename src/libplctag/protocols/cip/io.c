@@ -135,6 +135,7 @@ static plctag_error_code_t forward_open_finish(conn_t *c, byte_slice_t frame);
 static tag_t *conn_any_tag(conn_t *c);
 static bool conn_key(const char *attrs, conn_key_t *k);
 static bool conn_matches(conn_t *c, const char *attrs);
+static bool conn_shared(const char *attrs);
 static void conn_fail(conn_t *c, int64_t now, plctag_error_code_t why);
 static void conn_tick(conn_t *c, const char *attrs, int64_t now);
 static void conn_events(conn_t *c, int16_t revents, int64_t now);
@@ -438,8 +439,19 @@ static bool conn_matches(conn_t *c, const char *attrs)
 
     if(!t || !conn_key((const char *)t->attrs->data, &mine) || !conn_key(attrs, &theirs)) { return false; }
 
+    if(!conn_shared((const char *)t->attrs->data) || !conn_shared(attrs)) { return false; }
+
     return mine.ipv4 == theirs.ipv4 && mine.port == theirs.port && mine.path_len == theirs.path_len
            && memcmp(mine.path, theirs.path, (size_t)mine.path_len) == 0;
+}
+
+
+/* share_session=0 (deprecated) is a group of its own: such a tag never shares its connection */
+static bool conn_shared(const char *attrs)
+{
+    int64_t share = 1;
+
+    return attr_get_int(attrs, ATTR_SHARE_SESSION, &share) == PLCTAG_STATUS_OK && share != 0;
 }
 
 

@@ -60,6 +60,8 @@ typedef struct {
     /* the request into out, as the CIP encoders do: returns what is left, or an error slice */
     byte_slice_t (*encode)(const struct tag_t *t, byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq);
     plctag_error_code_t (*complete)(struct tag_t *t, const struct cip_reply_t *reply);
+    /* a local operation, with no IO: op_start_locked() ends it at once with this result; NULL for IO */
+    plctag_error_code_t (*run)(struct tag_t *t);
 } op_kind_t;
 
 /* a protocol's operations; a tag points to its protocol's set from create on */
@@ -67,7 +69,14 @@ typedef struct {
     const op_kind_t *create;
     const op_kind_t *read;
     const op_kind_t *write;
+    plctag_error_code_t (*attr_check)(const char *attrs); /* the protocol's attributes, at create */
+    const char *defaults; /* the encoding attributes' defaults, as a tag string (A35) */
+    bool needs_conn;      /* false: no connection (system tags) */
+    bool fixed_size;      /* plc_tag_set_size() refused */
 } tag_vtable_t;
+
+/* the deprecated callback without userdata (plc_tag_register_callback()) */
+typedef void (*tag_legacy_callback_t)(int32_t tag_id, int32_t event, int32_t status);
 
 typedef struct tag_t {
     struct tag_t *next;     /* lib.tags */
@@ -78,12 +87,14 @@ typedef struct tag_t {
     byte_buf_t *data;          /* the app's view; NULL until the create succeeds */
     byte_buf_t *write_buf;     /* the commit: data as it was at plc_tag_write() */
     byte_buf_t *type;          /* from the create read; sent back in writes */
-    tag_callback_t fn;      /* NULL: no events (A15) */
+    tag_callback_t fn;      /* NULL with legacy_fn NULL: no events (A15) */
+    tag_legacy_callback_t legacy_fn; /* never set with fn */
     void *userdata;
     uint64_t op_id;         /* the current or last operation, unique (A32) */
     int32_t id;
     int32_t last_rc;        /* result of the last operation */
     bool events_lost;
+    bool app_locked;        /* plc_tag_lock(); only plc_tag_lock() waits on it */
 } tag_t;
 
 

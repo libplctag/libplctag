@@ -162,6 +162,16 @@ static inline void atomic_i32_add(atomic_i32_t *a, int32_t delta)
 #endif
 }
 
+/* sets *a to desired if it holds expected; true when it did */
+static inline bool atomic_i32_cas(atomic_i32_t *a, int32_t expected, int32_t desired)
+{
+#ifdef _WIN32
+    return InterlockedCompareExchange(a, (LONG)desired, (LONG)expected) == (LONG)expected;
+#else
+    return atomic_compare_exchange_strong(a, &expected, desired);
+#endif
+}
+
 
 /* a second take by the same thread returns PLCTAG_ERR_MUTEX_LOCK instead of deadlocking (A27) */
 static inline plctag_error_code_t mutex_lock(mutex_t *m)

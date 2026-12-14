@@ -37,6 +37,7 @@
  * status was mapped to PLCTAG_STATUS_OK (A14), so it sees only a successful, already checked reply.
  */
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -59,11 +60,16 @@ static byte_buf_t *byte_buf_from_slice(byte_slice_t s);
 
 
 /* a create is a read: its reply gives the type and the data size */
-static const op_kind_t cip_create_op = {0, PLCTAG_EVENT_CREATED, read_encode, create_complete};
-static const op_kind_t cip_read_op = {PLCTAG_EVENT_READ_STARTED, PLCTAG_EVENT_READ_COMPLETED, read_encode, read_complete};
-static const op_kind_t cip_write_op = {PLCTAG_EVENT_WRITE_STARTED, PLCTAG_EVENT_WRITE_COMPLETED, write_encode, write_complete};
+static const op_kind_t cip_create_op = {0, PLCTAG_EVENT_CREATED, read_encode, create_complete, NULL};
+static const op_kind_t cip_read_op = {PLCTAG_EVENT_READ_STARTED, PLCTAG_EVENT_READ_COMPLETED, read_encode, read_complete, NULL};
+static const op_kind_t cip_write_op = {PLCTAG_EVENT_WRITE_STARTED, PLCTAG_EVENT_WRITE_COMPLETED, write_encode, write_complete,
+                                       NULL};
 
-const tag_vtable_t cip_tag_ops = {&cip_create_op, &cip_read_op, &cip_write_op};
+/* the Logix STRING: a DINT count, 82 characters and 2 pad bytes */
+const tag_vtable_t cip_tag_ops = {
+    &cip_create_op, &cip_read_op, &cip_write_op, cip_attr_check,
+    "str_is_counted=1&str_is_fixed_length=1&str_count_word_bytes=4&str_max_capacity=82&str_total_length=88&str_pad_bytes=2",
+    true, false};
 
 
 static byte_slice_t read_encode(const tag_t *t, byte_slice_t out, uint32_t session, uint32_t conn_id_ot, uint16_t seq)

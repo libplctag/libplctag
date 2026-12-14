@@ -57,8 +57,10 @@
 #include <utils/native.c>
 #include <utils/debug.c>
 #include <libplctag/lib/attr.c>
+#include <libplctag/lib/encoding.c>
 #include <libplctag/protocols/cip/cip.c>
 #include <libplctag/protocols/cip/cip_ops.c>
+#include <libplctag/protocols/system/system.c>
 #include <libplctag/lib/lib.c>
 #include <libplctag/protocols/cip/io.c>
 
@@ -117,6 +119,7 @@ static void test_u25_attr_table(void);
 static void test_u26_logging(void);
 static void test_u27_critical_block(void);
 static void test_u29_frame(void);
+static void test_u30_data_encoding(void);
 
 static plctag_error_code_t u9_check(const char *attrs);
 static uint32_t u25_rand(void);
@@ -181,6 +184,7 @@ extern int main(void)
     test_u26_logging();
     test_u27_critical_block();
     test_u29_frame();
+    test_u30_data_encoding();
 
     printf("mvp_unit: all tests passed.\n");
 
@@ -701,7 +705,7 @@ static size_t u25_spell(char *out, size_t out_size, attr_id_t id, uint32_t form)
     size_t len = 0;
 
     for(size_t i = 0; name[i] && len + 3 < out_size; i++) {
-        out[len++] = (form == 1) ? (char)(name[i] - 'a' + 'A') : name[i];
+        out[len++] = (form == 1 && name[i] >= 'a' && name[i] <= 'z') ? (char)(name[i] - 'a' + 'A') : name[i];
         if(form == 2) { out[len++] = '_'; }
     }
     out[len] = 0;
@@ -725,7 +729,10 @@ static void test_u25_attr_table(void)
 
         CHECK(def->name && def->name[0]);
         CHECK(strlen(def->name) < ATTR_NAME_MAX);
-        for(size_t c = 0; def->name[c]; c++) { CHECK(def->name[c] >= 'a' && def->name[c] <= 'z'); }
+        for(size_t c = 0; def->name[c]; c++) {
+            CHECK((def->name[c] >= 'a' && def->name[c] <= 'z') || (def->name[c] >= '0' && def->name[c] <= '9')
+                  || def->name[c] == '.');
+        }
         for(size_t j = 0; j < i; j++) { CHECK(strcmp(def->name, attr_defs[j].name) != 0); }
 
         CHECK(!(def->flags & ATTR_REQUIRED) || (def->flags & ATTR_IN_STRING));
@@ -780,10 +787,10 @@ static void test_u25_attr_table(void)
 
         passed++;
         for(size_t i = 0; i < ATTR_COUNT; i++) {
-            if(attr_defs[i].flags & ATTR_IGNORED) { continue; }
+            if((attr_defs[i].flags & ATTR_IGNORED) || attr_defs[i].type == ATTR_TYPE_BYTES) { continue; }
 
             if(attr_defs[i].type == ATTR_TYPE_STR) {
-                CHECK(attr_get_str(buf, (attr_id_t)i, &str_val) == PLCTAG_STATUS_OK);
+                CHECK(attr_get_str(buf, (attr_id_t)i, &str_val) == PLCTAG_STATUS_OK || !attr_present(buf, (attr_id_t)i));
             } else {
                 CHECK(attr_get_int(buf, (attr_id_t)i, &int_val) == PLCTAG_STATUS_OK);
             }
@@ -1588,6 +1595,16 @@ static void test_u19_data(void)
     CHECK(plc_tag_get_raw_bytes(60, 1, raw, 16) == PLCTAG_ERR_OUT_OF_BOUNDS);
     CHECK(plc_tag_set_raw_bytes(60, 0, raw, 17) == PLCTAG_ERR_OUT_OF_BOUNDS);
     CHECK(plc_tag_get_raw_bytes(60, 0, raw, -1) == PLCTAG_ERR_OUT_OF_BOUNDS);
+    CHECK(plc_tag_get_raw_bytes(60, 0, raw, 0) == PLCTAG_ERR_BAD_PARAM);
+
+    /* every getter sets the status */
+    find_locked(60)->last_rc = PLCTAG_STATUS_OK;
+    CHECK(plc_tag_status(60) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_uint16(60, 15) == UINT16_MAX && plc_tag_status(60) == PLCTAG_ERR_OUT_OF_BOUNDS);
+    CHECK(plc_tag_get_uint8(60, 0) == 4 && plc_tag_status(60) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_get_bit(60, -1) == PLCTAG_ERR_OUT_OF_BOUNDS && plc_tag_status(60) == PLCTAG_ERR_OUT_OF_BOUNDS);
+    CHECK(plc_tag_get_bit(60, 0) == 0 && plc_tag_status(60) == PLCTAG_STATUS_OK);
+    CHECK(plc_tag_set_raw_bytes(60, 0, raw, 0) == PLCTAG_ERR_BAD_PARAM);
     CHECK(plc_tag_get_raw_bytes(60, 0, NULL, 4) == PLCTAG_ERR_NULL_PTR);
     CHECK(plc_tag_set_raw_bytes(60, 0, NULL, 4) == PLCTAG_ERR_NULL_PTR);
     memset(raw, 0xab, sizeof(raw));
@@ -2039,4 +2056,78 @@ static void test_u16_setup(void)
     debug_set_level((int32_t)level);
     tags_clear();
     io_close_all_locked();
+}
+
+
+/* U30: byte orders, the encoding checks, strings and write padding (encoding.c, cip_encode_write) */
+static void test_u30_data_encoding(void)
+{
+    static const char *logix = "str_is_counted=1&str_is_fixed_length=1&str_count_word_bytes=4&str_max_capacity=82"
+                               "&str_total_length=88&str_pad_bytes=2";
+    static uint8_t space[MVP_FRAME_MAX];
+    static const uint8_t dint_type[2] = {0xC4, 0x00};
+    uint8_t order[ENC_ORDER_MAX];
+    uint8_t data[200];
+    uint8_t three[3] = {1, 2, 3};
+    static const uint8_t swapped[6] = {2, 0, 'b', 'a', 'c', 'd'};
+    char buf[100];
+    enc_string_t str;
+    byte_slice_t d = byte_slice_make(data, (int32_t)sizeof(data));
+    byte_slice_t out = byte_slice_make(space, (int32_t)sizeof(space));
+    int32_t plain = 0;
+
+    /* identity by default; "3210" is big-endian */
+    enc_order("", "", ATTR_INT32_BYTE_ORDER, 4, order);
+    CHECK(order[0] == 0 && order[3] == 3);
+    enc_write_uint(data, 4, order, 0x01020304);
+    CHECK(data[0] == 4 && data[3] == 1 && enc_read_uint(data, 4, order) == 0x01020304);
+    enc_order("int32_byte_order=3210", "", ATTR_INT32_BYTE_ORDER, 4, order);
+    enc_write_uint(data, 4, order, 0x01020304);
+    CHECK(data[0] == 1 && data[3] == 4 && enc_read_uint(data, 4, order) == 0x01020304);
+    enc_order("int16_byte_order=10", "", ATTR_INT16_BYTE_ORDER, 2, order);
+    enc_write_uint(data, 2, order, 0x0102);
+    CHECK(data[0] == 1 && data[1] == 2);
+
+    /* the checks at create; the user's value wins over the protocol's */
+    CHECK(enc_check("", logix) == PLCTAG_STATUS_OK);
+    CHECK(enc_check("int32_byte_order=3201", "") == PLCTAG_STATUS_OK);
+    CHECK(enc_check("int32_byte_order=3200", "") == PLCTAG_ERR_BAD_PARAM);
+    CHECK(enc_check("int64_byte_order=01234568", "") == PLCTAG_ERR_BAD_PARAM);
+    CHECK(enc_check("write_pad_alignment_bytes=3", "") == PLCTAG_ERR_BAD_PARAM);
+    CHECK(enc_check("str_count_word_bytes=3", logix) == PLCTAG_ERR_BAD_PARAM);
+    CHECK(enc_check("str_total_length=80", logix) == PLCTAG_ERR_BAD_PARAM);
+    CHECK(enc_check("str_is_counted=1", "") == PLCTAG_ERR_BAD_PARAM);
+    CHECK(enc_get_int("str_max_capacity=10", logix, ATTR_STR_MAX_CAPACITY) == 10);
+    CHECK(enc_get_int("", logix, ATTR_STR_MAX_CAPACITY) == 82);
+
+    /* a Logix STRING: a 4-byte count, 82 characters, 2 pad bytes */
+    memset(data, 0xFF, sizeof(data));
+    enc_string("", logix, &str);
+    CHECK(enc_str_set(&str, d, 0, "abc") == PLCTAG_STATUS_OK);
+    CHECK(data[0] == 3 && data[1] == 0 && data[4] == 'a' && data[6] == 'c' && data[7] == 0);
+    CHECK(enc_str_length(&str, d, 0) == 3 && enc_str_capacity(&str, d, 0) == 82);
+    CHECK(enc_str_total_length(&str, d, 0) == 88);
+    CHECK(enc_str_get(&str, d, 0, buf, 3) == PLCTAG_STATUS_OK && strcmp(buf, "ab") == 0);
+    CHECK(enc_str_get(&str, d, 150, buf, (int32_t)sizeof(buf)) == PLCTAG_ERR_OUT_OF_BOUNDS);
+    data[0] = 200;
+    CHECK(enc_str_get(&str, d, 0, buf, (int32_t)sizeof(buf)) == PLCTAG_ERR_BAD_DATA);
+    CHECK(enc_str_set(&str, d, 0, "abc") == PLCTAG_STATUS_OK);
+
+    /* a zero-terminated string that is not fixed cannot change length; byte swapped pairs */
+    memcpy(data, "hello", 6);
+    enc_string("str_is_zero_terminated=1", "", &str);
+    CHECK(enc_str_length(&str, d, 0) == 5);
+    CHECK(enc_str_set(&str, d, 0, "HELLO") == PLCTAG_STATUS_OK && memcmp(data, "HELLO", 6) == 0);
+    CHECK(enc_str_set(&str, d, 0, "hi") == PLCTAG_ERR_NOT_ALLOWED);
+    memcpy(data, swapped, sizeof(swapped));
+    enc_string("str_is_counted=1&str_count_word_bytes=2&str_is_byte_swapped=1", "", &str);
+    CHECK(enc_str_get(&str, d, 0, buf, (int32_t)sizeof(buf)) == PLCTAG_STATUS_OK && strcmp(buf, "ab") == 0);
+
+    /* write padding: 3 data bytes go out as 4 */
+    plain = byte_slice_len(byte_slice_used(out, cip_encode_write(out, 1, 2, 3, "name=T", byte_slice_make((uint8_t *)dint_type, 2),
+                                                                  byte_slice_make(three, 3))));
+    CHECK(plain > 0);
+    out = byte_slice_used(out, cip_encode_write(out, 1, 2, 3, "name=T&write_pad_alignment_bytes=4",
+                                                 byte_slice_make((uint8_t *)dint_type, 2), byte_slice_make(three, 3)));
+    CHECK(byte_slice_len(out) == plain + 1 && byte_slice_get_data(out)[plain] == 0);
 }

@@ -344,7 +344,8 @@ LIB_EXPORT int32_t plc_tag_shutdown(void);
  * - PLCTAG_EVENT_READ_COMPLETED: Tag read operation has completed.
  * - PLCTAG_EVENT_WRITE_STARTED: Tag write operation has started.
  * - PLCTAG_EVENT_WRITE_COMPLETED: Tag write operation has completed.
- * - PLCTAG_EVENT_ABORTED: Tag operation has been aborted.
+ * - PLCTAG_EVENT_ABORTED: Never sent; kept so existing code compiles. An aborted operation ends with its own
+ *   *_COMPLETED event carrying PLCTAG_ERR_ABORT; an abort of an idle tag sends no event.
  * - PLCTAG_EVENT_DESTROYED: Tag is being destroyed.
  * - PLCTAG_EVENT_CREATED: Tag has been created.
  * - PLCTAG_EVENT_EVENTS_LOST: Events for this tag were dropped because the callback queue was full; delivered
@@ -356,7 +357,7 @@ typedef enum {
     PLCTAG_EVENT_READ_COMPLETED = 2,  /* Read operation completed */
     PLCTAG_EVENT_WRITE_STARTED = 3,   /* Write operation started */
     PLCTAG_EVENT_WRITE_COMPLETED = 4, /* Write operation completed */
-    PLCTAG_EVENT_ABORTED = 5,         /* Operation aborted */
+    PLCTAG_EVENT_ABORTED = 5,         /* Never sent: an aborted operation ends with *_COMPLETED and PLCTAG_ERR_ABORT */
     PLCTAG_EVENT_DESTROYED = 6,       /* Tag destroyed */
     PLCTAG_EVENT_CREATED = 7,         /* Tag created */
     PLCTAG_EVENT_EVENTS_LOST = 8,     /* Events dropped; precedes the tag's next event */
@@ -374,6 +375,18 @@ typedef enum {
 } plctag_event_t;
 
 /**
+ * @brief The library state, read with plc_tag_get_int_attribute(0, "library_state", default).
+ *
+ * The library starts on the first create and stops when plc_tag_shutdown() returns.
+ */
+typedef enum {
+    PLCTAG_LIB_STATE_STOPPED = 0,       /* Not started, or shut down */
+    PLCTAG_LIB_STATE_STARTING = 1,      /* Starting its threads */
+    PLCTAG_LIB_STATE_RUNNING = 2,       /* Running */
+    PLCTAG_LIB_STATE_SHUTTING_DOWN = 3  /* In plc_tag_shutdown() */
+} plctag_lib_state_t;
+
+/**
  * @brief Register a callback function for tag events.
  *
  * Registers the passed callback function with the tag. Only one callback function
@@ -384,7 +397,7 @@ typedef enum {
  * - PLCTAG_EVENT_READ_COMPLETED: When a tag read operation completes.
  * - PLCTAG_EVENT_WRITE_STARTED: When a tag write operation starts.
  * - PLCTAG_EVENT_WRITE_COMPLETED: When a tag write operation completes.
- * - PLCTAG_EVENT_ABORTED: When a tag operation is aborted.
+ * - PLCTAG_EVENT_ABORTED: Never sent (see plctag_event_t).
  * - PLCTAG_EVENT_DESTROYED: When a tag is being destroyed.
  * - PLCTAG_EVENT_CREATED: When a tag is created.
  *

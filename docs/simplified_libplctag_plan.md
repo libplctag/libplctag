@@ -15,7 +15,10 @@ How to take the MVP on `simplified_implementation` to the functions of the `prer
 
 ## Phase 10: Remaining API calls
 
-No protocol work; most of these calls are stubs today.
+**Done.** Running against ab_server: test_callback, test_callback_ex, test_set_size_fixed, test_array_notation,
+test_simultaneous_rw_ab_server, and the examples bits, strings and multithread. Still waiting: test_attr_core (Phases
+11 to 13), test_tag_type_attribute and test_string (hardware), test_data_format (`data_format`). The rest are in
+[MVP_TODO.md](MVP_TODO.md).
 
 | Work | Turns back on |
 | --- | --- |
@@ -23,10 +26,10 @@ No protocol work; most of these calls are stubs today.
 | `plc_tag_get_int64_attribute()`, `plc_tag_get_byte_array_attribute()`, `plc_tag_get_attribute_size()`; the `library_state` and `debug_level` attributes | test_attr_core, test_tag_type_attribute |
 | The old attribute spellings (`cpu`, `elem_type`) and `share_session` accepted | the `cpu` and `elem_type` rows |
 | `plc_tag_lock()`, `plc_tag_unlock()`; `plc_tag_register_callback()`, `plc_tag_register_callback_ex()`, `plc_tag_unregister_callback()` | multithread |
-| `plc_tag_set_size()`; the `ABORTED` event | test_set_size_fixed |
+| `plc_tag_set_size()`. `ABORTED` stays unsent: an aborted operation ends with its own completion event and `PLCTAG_ERR_ABORT` | test_set_size_fixed, test_callback_ex_async |
 | `*_byte_order` attributes; `str_*` attributes and the string calls; `write_pad_alignment_bytes` | strings, test_string, test_data_format (part) |
 | `plc_tag_get_bit()`, `plc_tag_set_bit()` on integer tags | bits (part) |
-| The `system` protocol: `@version`, `@debug` and the other system tags; local, no connection | |
+| The `system` protocol: `version` and `debug`; local, no connection | test_set_size_fixed |
 
 ## Phase 11: Connections
 
@@ -44,7 +47,7 @@ No protocol work; most of these calls are stubs today.
 
 | Work | Turns back on |
 | --- | --- |
-| Fragmented reads and writes (0x52, 0x53): a tag's data no longer has to fit in one packet | |
+| Fragmented reads and writes (0x52, 0x53): a tag's data no longer has to fit in one packet; a read after `plc_tag_set_size()` to a different size works | test_indexed_tags |
 | Logix: read the tag's type before its first write; `raw_tag_type_bytes` | |
 | Bit tags: `bit_num` and the `name.N` form | the bit tag row |
 | Request packing (Multiple Service Packet) with `allow_packing`; reply matching is no longer one tag per request. The largest change | |
@@ -94,6 +97,6 @@ through one lookup table and names no protocol elsewhere. Each protocol has its 
 
 ## Decisions
 
-1. The `system` protocol (`@version`, `@debug` and the other system tags) comes back, in Phase 10.
+1. The `system` protocol (`version`, `debug`) comes back, in Phase 10.
 2. The requirements' **Change** items are kept.
 3. The phase order stays as above.
