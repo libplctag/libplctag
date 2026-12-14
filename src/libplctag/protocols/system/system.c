@@ -44,7 +44,7 @@
 #include <utils/rc.h>
 
 
-static void system_tag_destroy(plc_tag_p tag);
+static void system_tag_destroy(void *tag_arg);
 
 
 static int system_tag_abort(plc_tag_p tag);
@@ -110,7 +110,7 @@ plc_tag_p system_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_
      * we have a vehicle for returning status.
      */
 
-    tag = (system_tag_p)rc_alloc(sizeof(struct system_tag_t), (rc_cleanup_func)system_tag_destroy);
+    tag = (system_tag_p)rc_alloc(sizeof(struct system_tag_t), system_tag_destroy);
 
     if(!tag) {
         pdebug(DEBUG_MODULE_SYSTEM, DEBUG_ERROR, 0, "Unable to allocate memory for system tag!");
@@ -193,8 +193,9 @@ static int system_tag_abort(plc_tag_p tag) {
 }
 
 
-static void system_tag_destroy(plc_tag_p ptag) {
-    system_tag_p tag = (system_tag_p)ptag;
+static void system_tag_destroy(void *tag_arg) {
+    plc_tag_p ptag = (plc_tag_p)tag_arg;
+    system_tag_p tag = (system_tag_p)tag_arg;
 
     if(!tag) { return; }
 

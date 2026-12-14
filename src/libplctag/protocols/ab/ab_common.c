@@ -89,7 +89,7 @@ static int deferred_busy(plc_tag_p tag);
 static int deferred_status(plc_tag_p tag);
 static int deferred_tickler(plc_tag_p tag);
 
-static void ab_tag_destroy(ab_tag_p tag);
+static void ab_tag_destroy(void *tag_arg);
 static int default_abort(plc_tag_p tag);
 static int default_read(plc_tag_p tag);
 static int default_status(plc_tag_p tag);
@@ -298,7 +298,7 @@ plc_tag_p ab_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_id, 
      * we have a vehicle for returning status.
      */
 
-    tag = (ab_tag_p)rc_alloc(sizeof(struct ab_tag_t), (rc_cleanup_func)ab_tag_destroy);
+    tag = (ab_tag_p)rc_alloc(sizeof(struct ab_tag_t), ab_tag_destroy);
     if(!tag) {
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_ERROR, 0, "Unable to allocate memory for AB EIP tag!");
         return (plc_tag_p)NULL;
@@ -1055,7 +1055,8 @@ int ab_tag_status(plc_tag_p tag_arg) {
  * the primary concern.
  */
 
-void ab_tag_destroy(ab_tag_p tag) {
+void ab_tag_destroy(void *tag_arg) {
+    ab_tag_p tag = (ab_tag_p)tag_arg;
     cip_conn_p session = NULL;
 
     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, tag ? tag->tag_id : 0, "Starting.");
