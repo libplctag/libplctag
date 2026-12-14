@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.7.4 (changes since 2.7.3)
+
+### Changed
+
+- On PLC types that support the Multiple Service Packet (ControlLogix, CompactLogix, Omron NJ/NX), every request that allows packing is sent inside one, even when it is the only request ready.  2.7.2 sent a lone request bare; 2.7.3 already packed it, but its notes did not say so.  A tag with `allow_packing=0` is always sent bare.
+- `@raw` tags default to `allow_packing=0`: the request is sent exactly as built, and whatever the PLC answers, a CIP error included, comes back as the tag's data, as in 2.7.2.  Add `allow_packing=1` to let a `@raw` request be packed with others.
+
+### Fixed
+
+- A PLC that refused a whole Multiple Service Packet (for example with status 0x08, service not supported) had the packet sent again on a new session until the tags timed out.  Each request in the packet now fails once with the PLC's error, and the connection stays up.  (#697)
+- AB and system tags were destroyed through a function pointer of the wrong type, which is undefined behavior and which Clang's UBSan function check reports.  Their destructors now have the type they are called through.  (#694, PR #695; thanks to @aleks-f for the report and the fix)
+
 ## 2.7.3 (changes since 2.7.2)
 
 ### New

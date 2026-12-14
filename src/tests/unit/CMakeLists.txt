@@ -312,6 +312,23 @@ if(NOT WIN32)
 
     set(EXTRA_UNIT_TESTS test_eip_response_validation)
 
+    # test_eip_refused_request: issue #697.  A raw tag's request goes bare by default, and a CIP refusal
+    # of a whole Multiple Service Packet reaches the tags once, without a retry.  POSIX sockets, so not on Windows.
+    add_executable(test_eip_refused_request test_eip_refused_request.c)
+
+    target_include_directories(test_eip_refused_request PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag/modules
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
+        ${PLATFORM_SHIM_PATH}
+    )
+
+    target_link_libraries(test_eip_refused_request PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
+
+    add_test(NAME unit_test_eip_refused_request COMMAND test_eip_refused_request)
+
+    set(EXTRA_UNIT_TESTS ${EXTRA_UNIT_TESTS} test_eip_refused_request)
+
     # test_eip_forward_open_peer_close: checks that a peer close (FIN) at Forward Open
     # errors the session instead of livelocking the session handler. Same POSIX-socket
     # hostile-server pattern, so likewise skipped on Windows.

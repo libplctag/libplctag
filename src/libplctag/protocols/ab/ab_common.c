@@ -751,6 +751,8 @@ int cip_tag_data_type(ab_tag_p tag, attr attribs) {
 
         /* check for special tags. */
         if(str_cmp_i(tmp_tag_name, "@raw") == 0) {
+            /* the caller built the request: it goes out as built unless the caller asks for packing (#697). */
+            if(tag->allow_packing) { tag->allow_packing = attr_get_int(attribs, "allow_packing", 0); }
             special_tag_rc = setup_raw_tag(tag);
         } else if(tag->plc_type == AB_PLC_OMRON_NJNX && str_cmp_i(tmp_tag_name, "@tags") == 0) {
             special_tag_rc = omron_setup_listing_tag(tag);

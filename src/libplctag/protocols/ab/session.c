@@ -2093,7 +2093,7 @@ int purge_aborted_requests_unsafe(cip_conn_p session) {
  * The Multiple Service Packet reply as a whole: its status, then a count and offsets that are
  * inside the packet.  Each request's own status is that request's business.
  */
-static int check_packed_reply(cip_conn_p session, req_batch_t *b) {
+static int check_packed_reply(cip_conn_p session, req_batch_t *b, int *refused_rc) {
     int rc = PLCTAG_STATUS_OK;
     cip_multi_resp_header *multi_resp = NULL;
     size_t reply_offset = 0;
@@ -2102,13 +2102,14 @@ static int check_packed_reply(cip_conn_p session, req_batch_t *b) {
 
     multi_resp = (cip_multi_resp_header *)(session->data + reply_offset);
 
-    /* punt if we got an overall error or it is not a partial/bundled error. */
+    /* the PLC refused the whole packet: a well-formed answer, so it is every request's error. */
     if(multi_resp->status != AB_EIP_OK && multi_resp->status != AB_CIP_ERR_PARTIAL_ERROR) {
         size_t status_size = cip_error_data_size(&multi_resp->status, session->data + session->data_size);
 
         pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, 0, "Received CIP error %s.",
                decode_cip_error_short(&multi_resp->status, status_size));
-        return decode_cip_error_code(&multi_resp->status, status_size);
+        *refused_rc = decode_cip_error_code(&multi_resp->status, status_size);
+        return PLCTAG_STATUS_OK;
     }
 
     /*
@@ -2342,6 +2343,34 @@ static int deliver_batch(cip_conn_p session, req_batch_t *b) {
 }
 
 
+/* the PLC refused the whole batch: each request gets the error, once.  The connection stays up. */
+static void fail_batch(cip_conn_p session, req_batch_t *b, int error) {
+    int32_t aborted = 0;
+
+    for(int i = 0; i < b->count; i++) {
+        if(atomic_get_int32(&b->reqs[i]->abort_request)) { aborted++; }
+
+        spin_block(&b->reqs[i]->lock) {
+            b->reqs[i]->status = error;
+            b->reqs[i]->request_size = 0;
+            b->reqs[i]->resp_received = 1;
+        }
+
+        pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_DETAIL, b->reqs[i]->tag_id, "rc_dec: Releasing request reference.");
+        atomic_set_bool(&b->reqs[i]->in_session, false);
+        b->reqs[i] = rc_dec(b->reqs[i]);
+    }
+
+    conn_stats_tag_ops(&session->stats, 0, b->count);
+    conn_stats_aborted_in_flight(&session->stats, aborted);
+
+    plc_tag_tickler_wake();
+
+    b->count = 0;
+    b->state = REQ_START;
+}
+
+
 /*
  * One request, bare.  REQ_START takes it and sends it; REQ_EXCHANGE waits for the reply and
  * hands it over.  PLCTAG_STATUS_PENDING while one is in flight.
@@ -2374,11 +2403,13 @@ static int requests_single_step(cip_conn_p session, session_sm_t *sm) {
 /*
  * Requests inside a Multiple Service Packet, one or more.  REQ_START fills and sends it;
  * REQ_EXCHANGE waits for the reply, checks the packet as a whole, and hands each request its
- * reply.  A bad packet sends the batch back to the queue and drops the connection.
+ * reply.  A refused packet fails each request; a bad one sends the batch back to the queue and
+ * drops the connection.
  */
 static int requests_packed_step(cip_conn_p session, session_sm_t *sm) {
     req_batch_t *b = &sm->batch;
     int rc = PLCTAG_STATUS_OK;
+    int refused_rc = PLCTAG_STATUS_OK;
 
     if(b->state == REQ_START) {
         if(!take_batch(session, b)) { return PLCTAG_STATUS_OK; }
@@ -2397,10 +2428,15 @@ static int requests_packed_step(cip_conn_p session, session_sm_t *sm) {
         case EX_DONE: break;
     }
 
-    if((rc = check_packed_reply(session, b)) != PLCTAG_STATUS_OK) {
+    if((rc = check_packed_reply(session, b, &refused_rc)) != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, 0, "Bad packed reply, %s!", plc_tag_decode_error(rc));
         requeue_batch(session, b);
         return rc;
+    }
+
+    if(refused_rc != PLCTAG_STATUS_OK) {
+        fail_batch(session, b, refused_rc);
+        return PLCTAG_STATUS_OK;
     }
 
     return deliver_batch(session, b);
