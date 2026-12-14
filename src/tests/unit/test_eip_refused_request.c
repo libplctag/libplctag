@@ -59,6 +59,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #define EIP_HEADER_SIZE (24)
@@ -70,7 +71,7 @@
 #define CIP_MULTI_SERVICE (0x0A)
 
 /* hold the registration reply so that every write is queued before the first batch is taken. */
-#define REGISTER_DELAY_US (500 * 1000)
+#define REGISTER_DELAY_NS (500L * 1000L * 1000L)
 
 #define WRITE_TIMEOUT_MS (3000)
 
@@ -165,7 +166,8 @@ static void *server_thread(void *arg) {
         return NULL;
     }
 
-    usleep(REGISTER_DELAY_US);
+    struct timespec delay = {0, REGISTER_DELAY_NS};
+    nanosleep(&delay, NULL);
 
     memset(reply, 0, sizeof(reply));
     put_u16(reply + 0, EIP_REGISTER_SESSION);
@@ -297,7 +299,8 @@ static void write_all(int32_t *ids, int count, int *results) {
 
         if(!pending) { return; }
 
-        usleep(10 * 1000);
+        struct timespec poll_wait = {0, 10L * 1000L * 1000L};
+        nanosleep(&poll_wait, NULL);
     }
 
     for(int i = 0; i < count; i++) {
