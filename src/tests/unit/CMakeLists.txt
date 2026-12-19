@@ -226,6 +226,18 @@ target_include_directories(test_udt_size PRIVATE
 
 target_link_libraries(test_udt_size PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
 
+# test_omron_udt_walk: an Omron UDT's next member instance must go up, or the walk can loop.
+add_executable(test_omron_udt_walk test_omron_udt_walk.c)
+
+target_include_directories(test_omron_udt_walk PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag/modules
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
+    ${PLATFORM_SHIM_PATH}
+)
+
+target_link_libraries(test_omron_udt_walk PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
+
 # test_special_json: data_format=json, the @tags and @udt/N encoders on hand-built data.
 add_executable(test_special_json test_special_json.c)
 
@@ -433,6 +445,7 @@ add_test(NAME unit_test_byte_slice COMMAND test_byte_slice)
 add_test(NAME unit_test_byte_buffer COMMAND test_byte_buffer)
 add_test(NAME unit_test_udt_size COMMAND test_udt_size)
 add_test(NAME unit_test_special_json COMMAND test_special_json)
+add_test(NAME unit_test_omron_udt_walk COMMAND test_omron_udt_walk)
 # add_test(NAME unit_test_tag_schedule COMMAND test_tag_schedule)
 add_test(NAME unit_test_debug_limit COMMAND test_debug_limit)
 

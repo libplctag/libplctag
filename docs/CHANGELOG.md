@@ -2,6 +2,10 @@
 
 ## 2.7.4 (changes since 2.7.3)
 
+### Security
+
+- The library checks the replies to `@tags` and `@udt/N` reads more strictly on ControlLogix, CompactLogix, Micro800 and Omron NJ/NX.  A malformed or malicious reply now fails the read with an error instead of being used.  All users of 2.7.3 should upgrade, especially those who read `@tags`, use `data_format=json` or run `list_tags_cip`.
+
 ### Changed
 
 - On PLC types that support the Multiple Service Packet (ControlLogix, CompactLogix, Omron NJ/NX), every request that allows packing is sent inside one, even when it is the only request ready.  2.7.2 sent a lone request bare; 2.7.3 already packed it, but its notes did not say so.  A tag with `allow_packing=0` is always sent bare.
@@ -9,6 +13,7 @@
 
 ### Fixed
 
+- `@udt/N` on Omron NJ/NX could not read a UDT with more than 255 members.
 - A PLC that refused a whole Multiple Service Packet (for example with status 0x08, service not supported) had the packet sent again on a new session until the tags timed out.  Each request in the packet now fails once with the PLC's error, and the connection stays up.  (#697)
 - AB and system tags were destroyed through a function pointer of the wrong type, which is undefined behavior and which Clang's UBSan function check reports.  Their destructors now have the type they are called through.  (#694, PR #695; thanks to @aleks-f for the report and the fix)
 

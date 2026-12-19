@@ -50,6 +50,14 @@
 /* byte offset of the UDT handle/type attribute within a Get_Attributes_List response payload */
 #define UDT_METADATA_HANDLE_OFFSET (28)
 
+/* the Get_Attributes_List reply: a count, then ID, status and value for attributes 4, 5, 2 and 1. */
+#define UDT_METADATA_REPLY_SIZE (30)
+#define UDT_METADATA_DEF_SIZE_OFFSET (6)
+#define UDT_METADATA_MEMBERS_OFFSET (22)
+
+/* the longest UDT or member name, in bytes, without its zero terminator. */
+#define UDT_MAX_NAME_LEN ((int32_t)255)
+
 
 /* UDT tag functions. */
 static int udt_tag_read_start(plc_tag_p tag_arg);
@@ -60,6 +68,8 @@ static int udt_tag_build_read_metadata_request(ab_tag_p tag);
 static int udt_tag_check_read_fields_status(ab_tag_p tag);
 static int udt_tag_build_read_fields_request(ab_tag_p tag);
 static uint32_t udt_fields_size(uint32_t words);
+static plctag_error_code_t check_udt_metadata(int32_t tag_id, const uint8_t *payload, int32_t size);
+static plctag_error_code_t check_udt_definition(int32_t tag_id, const uint8_t *def, int32_t size, uint16_t num_members);
 static int32_t append_udt_name(json_buf_t *buf, const uint8_t *data, int32_t size, int32_t offset);
 static int32_t append_udt_field(json_buf_t *buf, const uint8_t *data, int32_t size, const uint8_t *member, int32_t names);
 static void append_field_count(json_buf_t *buf, uint16_t type, uint16_t metadata);
@@ -303,7 +313,6 @@ int udt_tag_check_read_metadata_status(ab_tag_p tag) {
             uint32_le tmp_u32;
             uint16_le tmp_u16;
             uint8_t *payload = (uint8_t *)(cip_resp + 1);
-            int min_payload_size = UDT_METADATA_HANDLE_OFFSET + (int)sizeof(uint16_le);
 
             /*
              * We are going to build a 14-byte fake header in the buffer:
@@ -316,13 +325,8 @@ int udt_tag_check_read_metadata_status(ab_tag_p tag) {
              * 12-13   16-bit UDT handle/type.
              */
 
-            if(payload_size < min_payload_size) {
-                pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
-                       "UDT metadata response is too short, got %d bytes but need at least %d!", (int)payload_size,
-                       min_payload_size);
-                rc = PLCTAG_ERR_TOO_SMALL;
-                break;
-            }
+            rc = check_udt_metadata(tag->tag_id, payload, (int32_t)payload_size);
+            if(rc != PLCTAG_STATUS_OK) { break; }
 
             pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "Increasing tag buffer size to %d bytes.",
                    new_size); /* MAGIC */
@@ -596,6 +600,16 @@ int udt_tag_check_read_fields_status(ab_tag_p tag) {
 
             uint8_t *new_buffer = NULL;
             int new_size = (int)(tag->size) + (int)payload_size;
+            uint32_t def_size = udt_fields_size(special_get_u32(tag->data + 2));
+
+            /* the PLC sends no more than the definition size that was asked for. */
+            if((ptrdiff_t)tag->offset + payload_size > (ptrdiff_t)def_size) {
+                pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
+                       "UDT definition reply of %d bytes at offset %d runs past the %u bytes asked for!", (int)payload_size,
+                       tag->offset, (unsigned int)def_size);
+                rc = PLCTAG_ERR_BAD_REPLY;
+                break;
+            }
 
             /* a PLC can keep returning fragments forever.  Do not grow without bound. */
             if(((ptrdiff_t)tag->size + payload_size) > (ptrdiff_t)AB_MAX_TAG_DATA_SIZE) {
@@ -669,7 +683,10 @@ int udt_tag_check_read_fields_status(ab_tag_p tag) {
             tag->read_in_progress = 0;
             tag->offset = 0;
 
-            rc = special_udt_to_json(tag);
+            /* the definition bytes after the header are exactly as the PLC sent them. */
+            rc = check_udt_definition(tag->tag_id, tag->data + UDT_HEADER_SIZE, tag->size - UDT_HEADER_SIZE,
+                                      special_get_u16(tag->data + UDT_HEADER_MEMBERS_OFFSET));
+            if(rc == PLCTAG_STATUS_OK) { rc = special_udt_to_json(tag); }
         }
     }
 
@@ -703,6 +720,92 @@ static uint32_t udt_fields_size(uint32_t words) {
     bytes = (((uint64_t)words * 4) - 23 + 3) & ~(uint64_t)3;
 
     return (bytes > UINT16_MAX) ? 0 : (uint32_t)bytes;
+}
+
+
+/*
+ * The Get_Attributes_List reply as the PLC sent it: four attributes, each the one asked for in
+ * order and each with a good status.  The member descriptions, the UDT's name and a name per
+ * member must fit in the definition size it gives.
+ */
+static plctag_error_code_t check_udt_metadata(int32_t tag_id, const uint8_t *payload, int32_t size) {
+    static const uint16_t attr_ids[] = {4, 5, 2, 1};
+    static const int32_t attr_offsets[] = {2, 10, 18, 24};
+    uint32_t def_size = 0;
+    uint16_t num_members = 0;
+
+    if(size != UDT_METADATA_REPLY_SIZE) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag_id, "UDT metadata reply is %d bytes, not %d!", size,
+               UDT_METADATA_REPLY_SIZE);
+        return PLCTAG_ERR_BAD_REPLY;
+    }
+
+    if(special_get_u16(payload) != 4) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag_id, "UDT metadata reply has %u attributes, not 4!",
+               (unsigned int)special_get_u16(payload));
+        return PLCTAG_ERR_BAD_REPLY;
+    }
+
+    for(int32_t i = 0; i < 4; i++) {
+        uint16_t id = special_get_u16(payload + attr_offsets[i]);
+        uint16_t status = special_get_u16(payload + attr_offsets[i] + 2);
+
+        if(id != attr_ids[i] || status != 0) {
+            pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag_id,
+                   "UDT metadata attribute %d is ID %u with status 0x%04x, expected ID %u with status 0!", i,
+                   (unsigned int)id, (unsigned int)status, (unsigned int)attr_ids[i]);
+            return PLCTAG_ERR_BAD_REPLY;
+        }
+    }
+
+    def_size = udt_fields_size(special_get_u32(payload + UDT_METADATA_DEF_SIZE_OFFSET));
+    num_members = special_get_u16(payload + UDT_METADATA_MEMBERS_OFFSET);
+
+    /* each member takes a description and at least a name terminator; the UDT name takes one more. */
+    if((uint64_t)num_members * (uint64_t)(UDT_MEMBER_SIZE + 1) + 1 > (uint64_t)def_size) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag_id,
+               "UDT definition of %u bytes cannot hold %u members!", (unsigned int)def_size, (unsigned int)num_members);
+        return PLCTAG_ERR_BAD_REPLY;
+    }
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/*
+ * The Read Template data as the PLC sent it: a description per member, then the UDT's name and
+ * one name per member, each zero terminated and at most UDT_MAX_NAME_LEN bytes.  Bytes after the
+ * last name are padding.
+ */
+static plctag_error_code_t check_udt_definition(int32_t tag_id, const uint8_t *def, int32_t size, uint16_t num_members) {
+    int32_t offset = (int32_t)num_members * UDT_MEMBER_SIZE;
+
+    if(size < offset) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag_id,
+               "UDT definition of %d bytes is too short for %u member descriptions!", size, (unsigned int)num_members);
+        return PLCTAG_ERR_BAD_REPLY;
+    }
+
+    for(int32_t i = 0; i <= (int32_t)num_members; i++) {
+        int32_t len = 0;
+        int32_t next = next_string(def, size, offset, &len);
+
+        if(offset + len >= size) {
+            pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag_id,
+                   "UDT name %d at offset %d is not terminated in the %d bytes of the definition!", i, offset, size);
+            return PLCTAG_ERR_BAD_REPLY;
+        }
+
+        if(len > UDT_MAX_NAME_LEN) {
+            pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag_id, "UDT name %d is %d bytes, longer than %d!", i, len,
+                   UDT_MAX_NAME_LEN);
+            return PLCTAG_ERR_BAD_REPLY;
+        }
+
+        offset = next;
+    }
+
+    return PLCTAG_STATUS_OK;
 }
 
 
