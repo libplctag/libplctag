@@ -200,7 +200,8 @@ extern void perf_mutex_wait_stats(int64_t *blocked, int64_t *waited_ns) __attrib
 
 static compat_atomic_int32_t go = {0};   /* set to 1 to start measuring */
 static compat_atomic_int32_t done = {0}; /* set to 1 to stop */
-static int32_t poll_ms = 1;              /* async: sleep between status passes; 0 just yields */
+static int32_t poll_ms = 1;              /* async: sleep between status passes; 0 just yields, < 0 busy waits */
+static bool tag_index = false;           /* append the tag index to the base path: one server tag per client tag */
 static bool interleave = false;          /* create tags round-robin across thread slices */
 static bool group_by_tag = false;        /* sync/async: groups round-robin over tags, not threads */
 static int64_t run_start_us = 0;         /* written before go is set, read after */
@@ -465,7 +466,7 @@ static void *thread_func(void *arg) {
                 if(pending > 0) {
                     if(poll_ms > 0) {
                         compat_sleep_ms((uint32_t)poll_ms, NULL);
-                    } else {
+                    } else if(poll_ms == 0) {
                         compat_thread_yield();
                     }
                 }
@@ -517,7 +518,9 @@ static void usage(const char *prog) {
             "                repeated: group g uses base (g - 1) mod <number of bases>\n"
             "  --op          read or write (default: read; auto supports read only)\n"
             "  --auto-ms     auto_sync_read_ms for auto mode (default: %d)\n"
-            "  --poll-ms     async: sleep this long between status passes (default: 1; 0 yields in a loop)\n"
+            "  --poll-ms     async: sleep this long between status passes (default: 1; 0 yields in a loop;\n"
+            "                -1 busy waits)\n"
+            "  --tag-index   sync/async: append the tag index to the base, one server tag per client tag\n"
             "  --duration    test duration in seconds (default: %d)\n"
             "  --interleave  sync/async: create tags round-robin across threads (tags must divide evenly)\n"
             "  --group-by    sync/async: thread (default; a thread's tags share a group) or tag\n"
@@ -585,6 +588,8 @@ int main(int argc, char **argv) {
             duration_s = (int32_t)atoi(argv[i] + 11);
         } else if(strncmp(argv[i], "--poll-ms=", 10) == 0) {
             poll_ms = (int32_t)atoi(argv[i] + 10);
+        } else if(strcmp(argv[i], "--tag-index") == 0) {
+            tag_index = true;
         } else if(strcmp(argv[i], "--interleave") == 0) {
             interleave = true;
         } else if(strcmp(argv[i], "--group-by=tag") == 0) {
@@ -676,7 +681,11 @@ int main(int argc, char **argv) {
 
         tag_group[i] = group_id - 1;
 
-        if(mode == MODE_AUTO) {
+        if(tag_index) {
+            /* The base ends in the name, e.g. "...&name=perfTag", so tag i reads server tag perfTag<i>. */
+            snprintf(path, sizeof(path), "%s%" PRId32 "&connection_group_id=%" PRId32,
+                     base_tag_paths[(group_id - 1) % num_bases], i, group_id);
+        } else if(mode == MODE_AUTO) {
             snprintf(path, sizeof(path), TAG_PATH_AUTO_FMT, base_tag_paths[(group_id - 1) % num_bases], group_id, auto_ms);
         } else {
             snprintf(path, sizeof(path), TAG_PATH_FMT, base_tag_paths[(group_id - 1) % num_bases], group_id);
