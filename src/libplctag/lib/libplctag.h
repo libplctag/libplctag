@@ -339,6 +339,22 @@ LIB_EXPORT int32_t plc_tag_shutdown(void);
 
 
 /**
+ * @brief Connection Status Values.
+ *
+ * Values returned by plc_tag_get_int_attribute() when querying
+ * the "connection_status" attribute on a tag.
+ */
+typedef enum {
+    PLCTAG_CONN_STATUS_UP = 0,            /* Connected and ready for operations */
+    PLCTAG_CONN_STATUS_DOWN = 1,          /* Not connected */
+    PLCTAG_CONN_STATUS_DISCONNECTING = 2, /* In process of disconnecting */
+    PLCTAG_CONN_STATUS_CONNECTING = 3,    /* In process of connecting */
+    PLCTAG_CONN_STATUS_IDLE_WAIT = 4,     /* Waiting to reconnect after idle disconnect */
+    PLCTAG_CONN_STATUS_ERR_WAIT = 5       /* Waiting to reconnect after error */
+} plc_tag_conn_status_t;
+
+
+/**
  * @brief Tag event type enumeration.
  *
  * Event types that trigger tag callbacks:
@@ -361,15 +377,17 @@ typedef enum {
     PLCTAG_EVENT_CREATED = 7,         /* Tag created */
 
     /* Connection status events */
-    PLCTAG_EVENT_CONN_STATUS_OFFSET = 100,        /* Base offset for connection status change events */
-    PLCTAG_EVENT_CONN_STATUS_UP = 100,            /* Connected and ready for operations */
-    PLCTAG_EVENT_CONN_STATUS_DOWN = 101,          /* Not connected */
-    PLCTAG_EVENT_CONN_STATUS_DISCONNECTING = 102, /* In process of disconnecting */
-    PLCTAG_EVENT_CONN_STATUS_CONNECTING = 103,    /* In process of connecting */
-    PLCTAG_EVENT_CONN_STATUS_IDLE_WAIT = 104,     /* Waiting to reconnect after idle disconnect */
-    PLCTAG_EVENT_CONN_STATUS_ERR_WAIT = 105,      /* Waiting to reconnect after error */
+    /* Connection status events: PLCTAG_EVENT_CONN_STATUS_OFFSET plus the plc_tag_conn_status_t value.
+     * A new connection status needs its event here, and PLCTAG_EVENT_MAX moved to it. */
+    PLCTAG_EVENT_CONN_STATUS_OFFSET = 100, /* Base offset for connection status change events */
+    PLCTAG_EVENT_CONN_STATUS_UP = PLCTAG_EVENT_CONN_STATUS_OFFSET + PLCTAG_CONN_STATUS_UP,
+    PLCTAG_EVENT_CONN_STATUS_DOWN = PLCTAG_EVENT_CONN_STATUS_OFFSET + PLCTAG_CONN_STATUS_DOWN,
+    PLCTAG_EVENT_CONN_STATUS_DISCONNECTING = PLCTAG_EVENT_CONN_STATUS_OFFSET + PLCTAG_CONN_STATUS_DISCONNECTING,
+    PLCTAG_EVENT_CONN_STATUS_CONNECTING = PLCTAG_EVENT_CONN_STATUS_OFFSET + PLCTAG_CONN_STATUS_CONNECTING,
+    PLCTAG_EVENT_CONN_STATUS_IDLE_WAIT = PLCTAG_EVENT_CONN_STATUS_OFFSET + PLCTAG_CONN_STATUS_IDLE_WAIT,
+    PLCTAG_EVENT_CONN_STATUS_ERR_WAIT = PLCTAG_EVENT_CONN_STATUS_OFFSET + PLCTAG_CONN_STATUS_ERR_WAIT,
 
-    PLCTAG_EVENT_MAX = 105 /* Maximum event type value */
+    PLCTAG_EVENT_MAX = PLCTAG_EVENT_CONN_STATUS_ERR_WAIT /* Maximum event type value */
 } plctag_event_t;
 
 /**
@@ -571,21 +589,6 @@ LIB_EXPORT int plc_tag_write(int32_t tag, int timeout);
 /*
  * Tag data accessors.
  */
-
-/**
- * @brief Connection Status Values.
- *
- * Values returned by plc_tag_get_int_attribute() when querying
- * the "connection_status" attribute on a tag.
- */
-typedef enum {
-    PLCTAG_CONN_STATUS_UP = 0,            /* Connected and ready for operations */
-    PLCTAG_CONN_STATUS_DOWN = 1,          /* Not connected */
-    PLCTAG_CONN_STATUS_DISCONNECTING = 2, /* In process of disconnecting */
-    PLCTAG_CONN_STATUS_CONNECTING = 3,    /* In process of connecting */
-    PLCTAG_CONN_STATUS_IDLE_WAIT = 4,     /* Waiting to reconnect after idle disconnect */
-    PLCTAG_CONN_STATUS_ERR_WAIT = 5       /* Waiting to reconnect after error */
-} plc_tag_conn_status_t;
 
 /* attributes */
 LIB_EXPORT int plc_tag_get_int_attribute(int32_t tag, const char *attrib_name, int default_value);
