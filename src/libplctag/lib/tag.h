@@ -368,6 +368,7 @@ extern void plc_tag_generic_tickler(plc_tag_p tag);
 /* Destroy a tag that has idled past destroy_tag_after_idle_sec.  Call holding no tag or PLC lock. */
 extern void plc_tag_generic_auto_destroy(plc_tag_p tag);
 extern void plc_tag_generic_handle_event_callbacks(plc_tag_p tag);
+extern void plc_tag_generic_handle_event_callbacks_unsafe(plc_tag_p tag);
 /* Queue an event.  False only when the ring is full; with no callback the event is dropped. */
 extern bool tag_event_push(plc_tag_p tag, int event, int status);
 /* Queue a connection tag event; false when the ring is full so the caller retries next pass. */

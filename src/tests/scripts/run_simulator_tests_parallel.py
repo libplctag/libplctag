@@ -342,7 +342,7 @@ REQUIRED_EXECUTABLES = [
     "test_callback_destroy", "test_timeout_next", "test_create_fail_callback", "test_cip_ops", "test_modbus_ops", "test_modbus_split_write",
     "test_connection_tag_late_join", "test_fairness", "test_auto_sync", "test_callback",
     "test_callback_ex", "test_callback_ex_async", "test_idle_disconnect", "test_retry_attr", "test_conn_settings",
-    "test_modbus_multiple", "test_omron_destroy", "test_omron_frag", "test_raw_cip", "test_reconnect_after_outage_async",
+    "test_modbus_multiple", "test_string_size_change", "test_omron_destroy", "test_omron_frag", "test_raw_cip", "test_reconnect_after_outage_async",
     "test_reconnect_after_outage_sync", "test_idle_peer_close", "test_shutdown", "test_shutdown_drain", "test_ab_server_framing", "test_modbus_server_framing",
     "test_set_size_fixed", "test_shutdown_restart", "test_special", "test_string", "test_tag_attributes",
     "test_tag_type_attribute", "thread_stress", "stress_rc_mem", "test_indexed_tags",
@@ -1531,6 +1531,11 @@ def build_manifest() -> Manifest:
                "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&plc=micro800&elem_count=4"
                "&allow_field_resize=1&name=VarShort",
                "--debug=4", "--write=w0,ww1,www2,wwww3"], F)
+    # One tag writes strings that grow, shrink and empty the packed array; a second tag reads it
+    # back.  The reader's size must follow each change, and its strings and bytes must match.
+    sec.test("Micro800 packed SHORT_STRING size change seen by a second tag",
+              [exe("test_string_size_change"),
+               "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&plc=micro800&elem_count=4&name=VarShort"], F)
 
     # --- Omron section ---------------------------------------------------------
     omron_server = ServerSpec(
@@ -1583,6 +1588,9 @@ def build_manifest() -> Manifest:
               check=CheckSpec(log_file=var_str_test.log_file,
                               pattern=r'^data\[0\]="a"$|^data\[1\]="bb"$|^data\[2\]="ccc"$|^data\[3\]="dddd"$',
                               expected=4))
+    sec.test("Omron variable-length CIP STRING size change seen by a second tag",
+              [exe("test_string_size_change"),
+               f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=4&name=VarStrings"], F)
 
     # discovery: ab_server answers ListIdentity with the interface that faces the scanner.
     list_identity(sec, "Omron", 47, 14, 142, "NX102-9000")

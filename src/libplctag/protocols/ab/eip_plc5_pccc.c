@@ -34,11 +34,11 @@
 #include <libplctag/protocols/ab/tag.h>
 
 
-struct tag_vtable_t plc5_vtable = {.abort = ab_tag_vtable_abort, /* shared */
-                                   .read = pccc_tag_read_start,
-                                   .status = pccc_tag_status,
-                                   .tickler = pccc_tag_tickler,
-                                   .write = pccc_tag_write_start,
+struct tag_vtable_t plc5_vtable = {.abort = ab_tag_vtable_abort_unsafe, /* shared */
+                                   .read = pccc_tag_read_start_unsafe,
+                                   .status = pccc_tag_status_unsafe,
+                                   .tickler = pccc_tag_tickler_unsafe,
+                                   .write = pccc_tag_write_start_unsafe,
                                    .wake_plc = NULL, /* wake_plc */
 
                                    /* data accessors */

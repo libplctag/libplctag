@@ -4,7 +4,7 @@
 
 ### Security
 
-- The library checks the replies to `@tags` and `@udt/N` reads more strictly on ControlLogix, CompactLogix, Micro800 and Omron NJ/NX.  A malformed or malicious reply now fails the read with an error instead of being used.  All users of 2.7.3 should upgrade, especially those who read `@tags`, use `data_format=json` or run `list_tags_cip`.
+- The library checks the replies to `@tags` and `@udt/N` reads, and to large tag reads, more strictly on ControlLogix, CompactLogix, Micro800 and Omron NJ/NX.  A malformed or malicious reply now fails the read with an error instead of being used.  All users of 2.7.3 should upgrade, especially those who read `@tags`, use `data_format=json` or run `list_tags_cip`.
 
 ### Changed
 
@@ -14,6 +14,7 @@
 ### Fixed
 
 - `@udt/N` on Omron NJ/NX could not read a UDT with more than 255 members.
+- A tag whose data got smaller in the PLC, such as a packed string array on Micro800 or Omron NJ/NX after a string got shorter, kept its old size when read: `plc_tag_get_size()` reported the old size, the end of the buffer held stale bytes, and a later write sent them back to the PLC.  A read now sets the tag's size to the data the PLC returned, smaller as well as larger.
 - A PLC that refused a whole Multiple Service Packet (for example with status 0x08, service not supported) had the packet sent again on a new session until the tags timed out.  Each request in the packet now fails once with the PLC's error, and the connection stays up.  (#697)
 - AB and system tags were destroyed through a function pointer of the wrong type, which is undefined behavior and which Clang's UBSan function check reports.  Their destructors now have the type they are called through.  (#694, PR #695; thanks to @aleks-f for the report and the fix)
 

@@ -170,8 +170,8 @@ static int parse_pccc_bit_num(const char **str, pccc_addr_t *address);
 
 static int pccc_check_read_status(ab_tag_p tag);
 static int pccc_check_write_status(ab_tag_p tag);
-static int plc5_tag_write_bit_start(ab_tag_p tag);
-static int slc_tag_write_bit_start(ab_tag_p tag);
+static int plc5_tag_write_bit_start_unsafe(ab_tag_p tag);
+static int slc_tag_write_bit_start_unsafe(ab_tag_p tag);
 
 static uint8_t *pccc_write_prefix(ab_tag_p tag, uint8_t *buf);
 static size_t pccc_prefix_size(ab_tag_p tag);
@@ -1251,7 +1251,7 @@ int encode_data(uint8_t *data, int *index, int buf_size, int val) {
  * pccc_check_response_header
  *
  * Every PCCC response handler casts the request buffer to a chain of headers and
- * then reads fields out of it.  The generic check in check_request_status() only
+ * then reads fields out of it.  The generic check in check_request_status_unsafe() only
  * knows about the CIP response headers, so validate the PCCC-specific chain here,
  * in one place, before any handler dereferences it.
  *
@@ -1455,7 +1455,7 @@ static plctag_error_code_t pccc_fragment_size(ab_tag_p tag, int32_t space, int32
  *
  * get the tag status.
  */
-int pccc_tag_status(plc_tag_p tag_arg) {
+int pccc_tag_status_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     if(!tag->session) {
         /* this is not OK.  This is fatal! */
@@ -1478,15 +1478,15 @@ int pccc_tag_status(plc_tag_p tag_arg) {
 }
 
 
-int pccc_tag_tickler(plc_tag_p tag_arg) {
+int pccc_tag_tickler_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
     pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_SPEW, 0, "Starting.");
 
-    rc = check_request_status(tag);
+    rc = check_request_status_unsafe(tag);
     if(rc != PLCTAG_STATUS_OK) {
-        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, 0, "check_request_status returned %s.", plc_tag_decode_error(rc));
+        pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, 0, "check_request_status_unsafe returned %s.", plc_tag_decode_error(rc));
         return rc;
     }
 
@@ -1540,7 +1540,7 @@ int pccc_tag_tickler(plc_tag_p tag_arg) {
  * Start a PCCC tag read (PLC5).
  */
 
-int pccc_tag_read_start(plc_tag_p tag_arg) {
+int pccc_tag_read_start_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
     uint16_t conn_seq_id = session_get_new_seq_id(tag->session);
@@ -1611,7 +1611,7 @@ int pccc_tag_read_start(plc_tag_p tag_arg) {
         }
 
         /* create the request */
-        rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
+        rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
         if(rc != PLCTAG_STATUS_OK) {
             pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request.  rc=%d", rc);
             break;
@@ -1703,22 +1703,20 @@ int pccc_tag_read_start(plc_tag_p tag_arg) {
 
     /* set tag->req if successful, else clean up */
     if(rc == PLCTAG_STATUS_OK) {
-        critical_block(&tag->api_mutex) {
-            if(tag->req) {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Request already set! This should not happen!");
-                rc = PLCTAG_ERR_BAD_DATA;
-            } else {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Setting request for tag %d", tag->tag_id);
-                tag->req = req;
-                rc = PLCTAG_STATUS_PENDING;
-            }
+        if(tag->req) {
+            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Request already set! This should not happen!");
+            rc = PLCTAG_ERR_BAD_DATA;
+        } else {
+            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Setting request for tag %d", tag->tag_id);
+            tag->req = req;
+            rc = PLCTAG_STATUS_PENDING;
         }
     } else {
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Failed to generate new read request rc=%s",
                plc_tag_decode_error(rc));
         tag->read_in_progress = 0;
         req = rc_dec(req);
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return rc;
     }
 
@@ -1742,7 +1740,7 @@ int pccc_check_read_status(ab_tag_p tag) {
 
     rc = pccc_check_response_header(tag, (uint8_t **)&pccc_cmd);
     if(rc != PLCTAG_STATUS_OK) {
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         tag->read_in_progress = 0;
         tag->read_complete = 1;
         return rc;
@@ -1787,13 +1785,13 @@ int pccc_check_read_status(ab_tag_p tag) {
         rc = PLCTAG_STATUS_OK;
     } while(0);
 
-    ab_tag_abort_request_only(tag);
+    ab_tag_abort_request_only_unsafe(tag);
 
     /* more of the tag to read: start the next request. */
     if(rc == PLCTAG_STATUS_OK && tag->offset < tag->size) {
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "Read %d of %d bytes, reading the next part.", tag->offset,
                tag->size);
-        rc = pccc_tag_read_start((plc_tag_p)tag);
+        rc = pccc_tag_read_start_unsafe((plc_tag_p)tag);
         if(rc == PLCTAG_STATUS_PENDING) { return rc; }
     }
 
@@ -1808,7 +1806,7 @@ int pccc_check_read_status(ab_tag_p tag) {
 }
 
 
-int pccc_tag_write_start(plc_tag_p tag_arg) {
+int pccc_tag_write_start_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
     ab_request_p req = NULL;
@@ -1827,9 +1825,9 @@ int pccc_tag_write_start(plc_tag_p tag_arg) {
 
     if(tag->is_bit) {
         if(tag->plc_type == AB_PLC_PLC5) {
-            return plc5_tag_write_bit_start(tag);
+            return plc5_tag_write_bit_start_unsafe(tag);
         } else {
-            return slc_tag_write_bit_start(tag);
+            return slc_tag_write_bit_start_unsafe(tag);
         }
     }
 
@@ -1888,7 +1886,7 @@ int pccc_tag_write_start(plc_tag_p tag_arg) {
         }
 
         /* get a request buffer */
-        rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
+        rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
         if(rc != PLCTAG_STATUS_OK) {
             pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request.  rc=%d", rc);
             tag->write_in_progress = 0;
@@ -1968,15 +1966,13 @@ int pccc_tag_write_start(plc_tag_p tag_arg) {
 
     /* set tag->req if successful, else clean up */
     if(rc == PLCTAG_STATUS_OK) {
-        critical_block(&tag->api_mutex) {
-            if(tag->req) {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Request already set! This should not happen!");
-                rc = PLCTAG_ERR_BAD_DATA;
-            } else {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Setting write request for tag %d", tag->tag_id);
-                tag->req = req;
-                rc = PLCTAG_STATUS_PENDING;
-            }
+        if(tag->req) {
+            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Request already set! This should not happen!");
+            rc = PLCTAG_ERR_BAD_DATA;
+        } else {
+            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Setting write request for tag %d", tag->tag_id);
+            tag->req = req;
+            rc = PLCTAG_STATUS_PENDING;
         }
     } else {
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Failed to generate new write request rc=%s",
@@ -1984,7 +1980,7 @@ int pccc_tag_write_start(plc_tag_p tag_arg) {
         req = rc_dec(req);
         tag->write_in_progress = 0;
         tag->write_complete = 1;
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return rc;
     }
 
@@ -1992,7 +1988,7 @@ int pccc_tag_write_start(plc_tag_p tag_arg) {
     return rc;
 }
 
-int plc5_tag_write_bit_start(ab_tag_p tag) {
+int plc5_tag_write_bit_start_unsafe(ab_tag_p tag) {
     int rc = PLCTAG_STATUS_OK;
     ab_request_p req = NULL;
     uint16_t conn_seq_id = session_get_new_seq_id(tag->session);
@@ -2056,7 +2052,7 @@ int plc5_tag_write_bit_start(ab_tag_p tag) {
         }
 
         /* get a request buffer */
-        rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
+        rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
         if(rc != PLCTAG_STATUS_OK) {
             pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request.  rc=%d", rc);
             tag->write_in_progress = 0;
@@ -2146,15 +2142,13 @@ int plc5_tag_write_bit_start(ab_tag_p tag) {
 
     /* set tag->req if successful, else clean up */
     if(rc == PLCTAG_STATUS_OK) {
-        critical_block(&tag->api_mutex) {
-            if(tag->req) {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Request already set! This should not happen!");
-                rc = PLCTAG_ERR_BAD_DATA;
-            } else {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Setting write request for tag %d", tag->tag_id);
-                tag->req = req;
-                rc = PLCTAG_STATUS_PENDING;
-            }
+        if(tag->req) {
+            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Request already set! This should not happen!");
+            rc = PLCTAG_ERR_BAD_DATA;
+        } else {
+            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Setting write request for tag %d", tag->tag_id);
+            tag->req = req;
+            rc = PLCTAG_STATUS_PENDING;
         }
     } else {
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Failed to generate new write request rc=%s",
@@ -2162,7 +2156,7 @@ int plc5_tag_write_bit_start(ab_tag_p tag) {
         req = rc_dec(req);
         tag->write_in_progress = 0;
         tag->write_complete = 1;
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return rc;
     }
 
@@ -2171,7 +2165,7 @@ int plc5_tag_write_bit_start(ab_tag_p tag) {
 }
 
 
-int slc_tag_write_bit_start(ab_tag_p tag) {
+int slc_tag_write_bit_start_unsafe(ab_tag_p tag) {
     int rc = PLCTAG_STATUS_OK;
     ab_request_p req = NULL;
     uint16_t conn_seq_id = session_get_new_seq_id(tag->session);
@@ -2243,7 +2237,7 @@ int slc_tag_write_bit_start(ab_tag_p tag) {
         }
 
         /* get a request buffer */
-        rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
+        rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
         if(rc != PLCTAG_STATUS_OK) {
             pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request.  rc=%d", rc);
             tag->write_in_progress = 0;
@@ -2326,15 +2320,13 @@ int slc_tag_write_bit_start(ab_tag_p tag) {
 
     /* set tag->req if successful, else clean up */
     if(rc == PLCTAG_STATUS_OK) {
-        critical_block(&tag->api_mutex) {
-            if(tag->req) {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Request already set! This should not happen!");
-                rc = PLCTAG_ERR_BAD_DATA;
-            } else {
-                pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Setting write request for tag %d", tag->tag_id);
-                tag->req = req;
-                rc = PLCTAG_STATUS_PENDING;
-            }
+        if(tag->req) {
+            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Request already set! This should not happen!");
+            rc = PLCTAG_ERR_BAD_DATA;
+        } else {
+            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_INFO, tag->tag_id, "Setting write request for tag %d", tag->tag_id);
+            tag->req = req;
+            rc = PLCTAG_STATUS_PENDING;
         }
     } else {
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Failed to generate new write request rc=%s",
@@ -2342,7 +2334,7 @@ int slc_tag_write_bit_start(ab_tag_p tag) {
         req = rc_dec(req);
         tag->write_in_progress = 0;
         tag->write_complete = 1;
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return rc;
     }
 
@@ -2365,7 +2357,7 @@ int pccc_check_write_status(ab_tag_p tag) {
 
     rc = pccc_check_response_header(tag, (uint8_t **)&pccc);
     if(rc != PLCTAG_STATUS_OK) {
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         tag->write_in_progress = 0;
         return rc;
     }
@@ -2384,13 +2376,13 @@ int pccc_check_write_status(ab_tag_p tag) {
         rc = PLCTAG_STATUS_OK;
     } while(0);
 
-    ab_tag_abort_request_only(tag);
+    ab_tag_abort_request_only_unsafe(tag);
 
     /* more of the tag to write: start the next request.  A bit write is always one request. */
     if(rc == PLCTAG_STATUS_OK && !tag->is_bit && tag->offset < tag->size) {
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "Wrote %d of %d bytes, writing the next part.", tag->offset,
                tag->size);
-        rc = pccc_tag_write_start((plc_tag_p)tag);
+        rc = pccc_tag_write_start_unsafe((plc_tag_p)tag);
         if(rc == PLCTAG_STATUS_PENDING) { return rc; }
     }
 

@@ -134,8 +134,8 @@ START_PACK typedef struct {
 
 
 /* listing tag functions. */
-static int listing_tag_read_start(plc_tag_p tag_arg);
-static int listing_tag_tickler(plc_tag_p tag_arg);
+static int listing_tag_read_start_unsafe(plc_tag_p tag_arg);
+static int listing_tag_tickler_unsafe(plc_tag_p tag_arg);
 // static int listing_tag_write_start(ab_tag_p tag);
 static int listing_tag_check_read_status(ab_tag_p tag);
 static int listing_tag_build_read_request(ab_tag_p tag);
@@ -166,10 +166,10 @@ static void append_dims(json_buf_t *buf, const uint8_t *dims, uint16_t num_dims)
 
 /* define the vtable for listing tag type. */
 struct tag_vtable_t listing_tag_vtable = {
-    .abort = ab_tag_vtable_abort,
-    .read = listing_tag_read_start,
-    .status = ab_tag_status,
-    .tickler = listing_tag_tickler,
+    .abort = ab_tag_vtable_abort_unsafe,
+    .read = listing_tag_read_start_unsafe,
+    .status = ab_tag_status_unsafe,
+    .tickler = listing_tag_tickler_unsafe,
     .write = NULL,
     .wake_plc = NULL,
     .tag_data_written = NULL,
@@ -303,7 +303,7 @@ int setup_tag_listing_tag(ab_tag_p tag, const char *name) {
 
 
 /*
- * listing_tag_read_start
+ * listing_tag_read_start_unsafe
  *
  * This function must be called only from within one thread, or while
  * the tag's mutex is locked.
@@ -311,7 +311,7 @@ int setup_tag_listing_tag(ab_tag_p tag, const char *name) {
  * The function starts the process of getting tag data from the PLC.
  */
 
-int listing_tag_read_start(plc_tag_p tag_arg) {
+int listing_tag_read_start_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
@@ -358,20 +358,20 @@ int listing_tag_read_start(plc_tag_p tag_arg) {
 }
 
 
-int listing_tag_tickler(plc_tag_p tag_arg) {
+int listing_tag_tickler_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_SPEW, tag->tag_id, "Starting.");
 
-    rc = check_request_status(tag);
+    rc = check_request_status_unsafe(tag);
     if(rc != PLCTAG_STATUS_OK) { return rc; }
 
     if(tag->write_in_progress) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
                "Something started a write on a listing tag.   This is not supported!");
 
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
 
         /* fire the event anyway. */
         tag->write_complete = 1;
@@ -499,7 +499,7 @@ int listing_tag_check_read_status(ab_tag_p tag) {
     } while(0);
 
     /* clean up the request as we are done with it. */
-    ab_tag_abort_request_only(tag);
+    ab_tag_abort_request_only_unsafe(tag);
 
     /* a program that cannot be listed is left out with a warning, and the walk goes on. */
     if(rc_is_error(rc) && tag->program_entry >= 0) {
@@ -553,7 +553,7 @@ int listing_tag_check_read_status(ab_tag_p tag) {
         tag->next_id = 0;
 
         /* clean up everything in case we left something dangling. */
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
     }
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_SPEW, tag->tag_id, "Done.");
@@ -642,7 +642,7 @@ int listing_tag_build_read_request(ab_tag_p tag) {
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_INFO, tag->tag_id, "Starting.");
 
     /* get a request buffer */
-    rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
+    rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_ERROR, tag->tag_id, "Unable to get new request.  rc=%d", rc);
         return rc;
@@ -733,7 +733,7 @@ int listing_tag_build_read_request(ab_tag_p tag) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
                "Request payload (%d bytes) exceeds available space (%d bytes)!", packet_payload_size, available_payload);
         rc_dec(req); /* the new request is still only ours. */
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return PLCTAG_ERR_TOO_LARGE;
     }
 
@@ -750,7 +750,7 @@ int listing_tag_build_read_request(ab_tag_p tag) {
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_ERROR, tag->tag_id, "Unable to add request to session! rc=%d", rc);
         rc_dec(req); /* the new request is still only ours. */
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return rc;
     }
 

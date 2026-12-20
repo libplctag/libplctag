@@ -57,9 +57,9 @@ typedef struct ab_connection_tag_s {
 
 typedef ab_connection_tag_t *ab_connection_tag_p;
 
-static int connection_tag_abort(plc_tag_p tag);
-static int connection_tag_status(plc_tag_p tag);
-static int connection_tag_tickler(plc_tag_p tag);
+static int connection_tag_abort_unsafe(plc_tag_p tag);
+static int connection_tag_status_unsafe(plc_tag_p tag);
+static int connection_tag_tickler_unsafe(plc_tag_p tag);
 static int32_t connection_get_connection_status(plc_tag_p tag, int32_t *result);
 static int32_t connection_get_inactivity_timeout_ms(plc_tag_p tag, int32_t *result);
 static int32_t connection_set_inactivity_timeout_ms(plc_tag_p tag, int32_t value);
@@ -125,10 +125,10 @@ static const attr_def_t connection_tag_attribs[] = {
 };
 
 static struct tag_vtable_t connection_tag_vtable = {
-    .abort = connection_tag_abort,               /* Not used */
+    .abort = connection_tag_abort_unsafe,               /* Not used */
     .read = NULL,                                /* Not used */
-    .status = connection_tag_status,             /* returns last connection status value */
-    .tickler = connection_tag_tickler,           /* polls connection_status, raises events */
+    .status = connection_tag_status_unsafe,             /* returns last connection status value */
+    .tickler = connection_tag_tickler_unsafe,           /* polls connection_status, raises events */
     .write = NULL,                               /* Not used */
     .wake_plc = NULL,                            /* Not used */
     .tag_data_written = NULL,                    /* Not used */
@@ -239,15 +239,15 @@ extern plc_tag_p ab_connection_tag_create(attr attribs,
 }
 
 
-static int connection_tag_abort(plc_tag_p tag) {
+static int connection_tag_abort_unsafe(plc_tag_p tag) {
     (void)tag;
     return PLCTAG_STATUS_OK;
 }
 
-static int connection_tag_status(plc_tag_p tag) {
+static int connection_tag_status_unsafe(plc_tag_p tag) {
     ab_connection_tag_t *conn_tag = (ab_connection_tag_t *)tag;
 
-    /* Do NOT tickle here. connection_tag_tickler() must have exactly one caller --
+    /* Do NOT tickle here. connection_tag_tickler_unsafe() must have exactly one caller --
      * the generic tag_tickler_func() loop -- since it advances
      * conn_tag->status_ring_read_idx past whatever is currently in the ring on
      * every call. plc_tag_create_impl() calls ->status() synchronously, in a
@@ -258,7 +258,7 @@ static int connection_tag_status(plc_tag_p tag) {
     return conn_tag->status;
 }
 
-static int connection_tag_tickler(plc_tag_p raw_tag) {
+static int connection_tag_tickler_unsafe(plc_tag_p raw_tag) {
     ab_connection_tag_p conn_tag = (ab_connection_tag_p)raw_tag;
 
     if(!conn_tag->session) { return PLCTAG_STATUS_OK; }

@@ -48,14 +48,14 @@ typedef struct cip_conn_t *cip_conn_p;
 typedef struct ab_request_t *ab_request_p;
 #define AB_REQUEST_NULL ((ab_request_p)NULL)
 
-extern int ab_tag_abort_request_only(ab_tag_p tag);
+extern int ab_tag_abort_request_only_unsafe(ab_tag_p tag);
 /* hands over the tag's spare request, or NULL. */
-extern ab_request_p ab_tag_take_spare_request(ab_tag_p tag);
-extern int ab_tag_abort_request(ab_tag_p tag);
-/* ab_tag_abort_request() with the vtable signature. */
-extern int ab_tag_vtable_abort(plc_tag_p tag);
-extern int ab_tag_abort(ab_tag_p tag);
-extern int ab_tag_status(plc_tag_p tag_arg);
+extern ab_request_p ab_tag_take_spare_request_unsafe(ab_tag_p tag);
+extern int ab_tag_abort_request_unsafe(ab_tag_p tag);
+/* ab_tag_abort_request_unsafe() with the vtable signature. */
+extern int ab_tag_vtable_abort_unsafe(plc_tag_p tag);
+extern int ab_tag_abort_unsafe(ab_tag_p tag);
+extern int ab_tag_status_unsafe(plc_tag_p tag_arg);
 
 
 /* Runtime attributes shared by every AB tag type. */
@@ -137,7 +137,7 @@ extern vector_p find_read_group_tags(ab_tag_p tag);
 // THREAD_FUNC(request_handler_func);
 
 /* helpers for checking request status. */
-extern int check_request_status(ab_tag_p tag);
+extern int check_request_status_unsafe(ab_tag_p tag);
 // extern int check_write_request_status(ab_tag_p tag);
 
 #define rc_is_error(rc) (rc < PLCTAG_STATUS_OK)

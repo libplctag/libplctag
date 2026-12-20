@@ -78,32 +78,32 @@
 
 /* forward declarations*/
 static int cip_tag_data_type(ab_tag_p tag, attr attribs);
-static int pccc_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src);
-static int cip_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src);
-static int generic_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src);
-static int finish_tag_create(ab_tag_p tag, attr attribs, bool sized);
+static int pccc_plc_tag_create_unsafe(ab_tag_p tag, attr attribs, bool from_src);
+static int cip_plc_tag_create_unsafe(ab_tag_p tag, attr attribs, bool from_src);
+static int generic_plc_tag_create_unsafe(ab_tag_p tag, attr attribs, bool from_src);
+static int finish_tag_create_unsafe(ab_tag_p tag, attr attribs, bool sized);
 static int set_data_format(ab_tag_p tag, attr attribs);
 static int finish_identified_tag(ab_tag_p tag, attr attribs, plc_type_t plc_type);
-static int deferred_abort(plc_tag_p tag);
-static int deferred_busy(plc_tag_p tag);
-static int deferred_status(plc_tag_p tag);
-static int deferred_tickler(plc_tag_p tag);
+static int deferred_abort_unsafe(plc_tag_p tag);
+static int deferred_busy_unsafe(plc_tag_p tag);
+static int deferred_status_unsafe(plc_tag_p tag);
+static int deferred_tickler_unsafe(plc_tag_p tag);
 
 static void ab_tag_destroy(void *tag_arg);
-static int default_abort(plc_tag_p tag);
-static int default_read(plc_tag_p tag);
-static int default_status(plc_tag_p tag);
-static int default_tickler(plc_tag_p tag);
-static int default_write(plc_tag_p tag);
+static int default_abort_unsafe(plc_tag_p tag);
+static int default_read_unsafe(plc_tag_p tag);
+static int default_status_unsafe(plc_tag_p tag);
+static int default_tickler_unsafe(plc_tag_p tag);
+static int default_write_unsafe(plc_tag_p tag);
 
 
 /* a tag waiting for identify to name the PLC type; the tickler finishes it. */
 static struct tag_vtable_t deferred_vtable = {
-    .abort = deferred_abort,
-    .read = deferred_busy,
-    .status = deferred_status,
-    .tickler = deferred_tickler,
-    .write = deferred_busy,
+    .abort = deferred_abort_unsafe,
+    .read = deferred_busy_unsafe,
+    .status = deferred_status_unsafe,
+    .tickler = deferred_tickler_unsafe,
+    .write = deferred_busy_unsafe,
     .wake_plc = NULL,
     .tag_data_written = NULL,
     .attribs = ab_attribs,
@@ -111,11 +111,11 @@ static struct tag_vtable_t deferred_vtable = {
 
 /* vtables for different kinds of tags */
 struct tag_vtable_t default_vtable = {
-    .abort = default_abort,
-    .read = default_read,
-    .status = default_status,
-    .tickler = default_tickler,
-    .write = default_write,
+    .abort = default_abort_unsafe,
+    .read = default_read_unsafe,
+    .status = default_status_unsafe,
+    .tickler = default_tickler_unsafe,
+    .write = default_write_unsafe,
     .wake_plc = NULL,
     .tag_data_written = NULL,
 
@@ -157,26 +157,26 @@ static const char *const generic_aliases[] = {"generic", "cip", NULL};
 /* The first alias is how the plc attribute reads back. */
 static const cip_plc_type_t plc_types[] = {
     {.id = AB_PLC_PLC5, .name = "PLC/5", .aliases = plc5_aliases, .max_msg_size = MAX_CIP_PCCC_MSG_SIZE,
-     .fo_conn_size = MAX_CIP_PCCC_MSG_SIZE, .tag_create = pccc_plc_tag_create},
+     .fo_conn_size = MAX_CIP_PCCC_MSG_SIZE, .tag_create = pccc_plc_tag_create_unsafe},
     {.id = AB_PLC_SLC, .name = "SLC 500", .aliases = slc_aliases, .max_msg_size = MAX_CIP_PCCC_MSG_SIZE,
-     .fo_conn_size = MAX_CIP_PCCC_MSG_SIZE, .tag_create = pccc_plc_tag_create},
+     .fo_conn_size = MAX_CIP_PCCC_MSG_SIZE, .tag_create = pccc_plc_tag_create_unsafe},
     {.id = AB_PLC_MLGX, .name = "MicroLogix", .aliases = mlgx_aliases, .max_msg_size = MAX_CIP_PCCC_MSG_SIZE,
-     .fo_conn_size = MAX_CIP_PCCC_MSG_SIZE, .tag_create = pccc_plc_tag_create},
+     .fo_conn_size = MAX_CIP_PCCC_MSG_SIZE, .tag_create = pccc_plc_tag_create_unsafe},
     {.id = AB_PLC_LGX_PCCC, .name = "Logix PCCC", .aliases = lgx_pccc_aliases, .max_msg_size = MAX_CIP_PCCC_MSG_SIZE,
-     .fo_conn_size = MAX_CIP_PCCC_MSG_SIZE, .tag_create = pccc_plc_tag_create},
+     .fo_conn_size = MAX_CIP_PCCC_MSG_SIZE, .tag_create = pccc_plc_tag_create_unsafe},
     {.id = AB_PLC_MICRO800, .name = "Micro800", .aliases = micro800_aliases, .max_msg_size = MAX_CIP_MICRO800_MSG_SIZE_EX,
-     .fo_conn_size = MAX_CIP_MICRO800_MSG_SIZE, .connected = 1, .fragmented = true, .tag_create = cip_plc_tag_create},
+     .fo_conn_size = MAX_CIP_MICRO800_MSG_SIZE, .connected = 1, .fragmented = true, .tag_create = cip_plc_tag_create_unsafe},
     {.id = AB_PLC_LGX, .name = "Logix", .aliases = lgx_aliases, .max_msg_size = MAX_CIP_LGX_MSG_SIZE_EX,
      .fo_conn_size = MAX_CIP_LGX_MSG_SIZE, .fo_ex_conn_size = MAX_CIP_LGX_MSG_SIZE_EX, .connected = -1,
      .allow_packing = true, .needs_path = true, .fragmented = true,
-     .tag_create = cip_plc_tag_create},
+     .tag_create = cip_plc_tag_create_unsafe},
     /* Omron packs only requests whose reply size is known; see ab_request_t's reply_size. */
     {.id = AB_PLC_OMRON_NJNX, .name = "Omron NJ/NX", .aliases = omron_aliases, .max_msg_size = MAX_CIP_OMRON_MSG_SIZE_EX,
      .fo_conn_size = MAX_CIP_OMRON_MSG_SIZE, .fo_ex_conn_size = MAX_CIP_OMRON_MSG_SIZE_EX, .connected = -1, .allow_packing = true,
-     .needs_path = true, .tag_create = cip_plc_tag_create},
+     .needs_path = true, .tag_create = cip_plc_tag_create_unsafe},
     {.id = AB_PLC_GENERIC, .name = "generic CIP", .aliases = generic_aliases, .max_msg_size = MAX_CIP_LGX_MSG_SIZE_EX,
      .fo_conn_size = MAX_CIP_LGX_MSG_SIZE, .fo_ex_conn_size = MAX_CIP_LGX_MSG_SIZE_EX, .fragmented = true,
-     .tag_create = generic_plc_tag_create},
+     .tag_create = generic_plc_tag_create_unsafe},
 };
 
 
@@ -436,7 +436,8 @@ plc_tag_p ab_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_id, 
     }
 
     /* the PLC type finishes the tag. */
-    rc = plc->tag_create(tag, attribs, src_tag != NULL);
+    /* tag_create runs with the API mutex held, as it does after a deferred identify.  No other thread can see the tag yet. */
+    critical_block(&tag->api_mutex) { rc = plc->tag_create(tag, attribs, src_tag != NULL); }
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Error %s creating tag!", plc_tag_decode_error(rc));
         tag->status = (int8_t)rc;
@@ -449,7 +450,7 @@ plc_tag_p ab_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_id, 
 
 
 /* PLC/5, SLC, MicroLogix and PCCC-mapped Logix: data files, sized by the address. */
-int pccc_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src) {
+int pccc_plc_tag_create_unsafe(ab_tag_p tag, attr attribs, bool from_src) {
     bool is_dhp = (tag->session->is_dhp != 0);
     const char *name = attr_get_str(attribs, "name", "");
     pccc_addr_t file_addr = {0};
@@ -469,7 +470,7 @@ int pccc_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src) {
 
         tag->use_connected_msg = 0;
         tag->allow_packing = 0;
-        return finish_tag_create(tag, attribs, false);
+        return finish_tag_create_unsafe(tag, attribs, false);
     }
 
     if((rc = parse_pccc_logical_address(name, &file_addr)) != PLCTAG_STATUS_OK) {
@@ -507,12 +508,12 @@ int pccc_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src) {
     tag->allow_packing = 0;
     tag->first_read = 1; /* the create read finds a missing data file. */
 
-    return finish_tag_create(tag, attribs, true);
+    return finish_tag_create_unsafe(tag, attribs, true);
 }
 
 
 /* Logix, Micro800 and Omron: symbolic tags, sized by the first read. */
-int cip_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src) {
+int cip_plc_tag_create_unsafe(ab_tag_p tag, attr attribs, bool from_src) {
     const cip_plc_type_t *plc = ab_plc_type_get(tag->plc_type);
     int rc = (str_cmp_i(attr_get_str(attribs, "name", ""), "@identity") == 0) ? setup_identity_tag(tag)
                                                                              : cip_tag_data_type(tag, attribs);
@@ -542,12 +543,12 @@ int cip_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src) {
 
     tag->first_read = 1; /* the first read gets the type. */
 
-    return finish_tag_create(tag, attribs, false);
+    return finish_tag_create_unsafe(tag, attribs, false);
 }
 
 
 /* generic CIP: @identity only. */
-int generic_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src) {
+int generic_plc_tag_create_unsafe(ab_tag_p tag, attr attribs, bool from_src) {
     const char *name = attr_get_str(attribs, "name", "");
     int rc = PLCTAG_STATUS_OK;
 
@@ -562,7 +563,7 @@ int generic_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src) {
 
     if(!tag->byte_order) { tag->byte_order = &logix_tag_byte_order; }
 
-    return finish_tag_create(tag, attribs, false);
+    return finish_tag_create_unsafe(tag, attribs, false);
 }
 
 
@@ -570,7 +571,7 @@ int generic_plc_tag_create(ab_tag_p tag, attr attribs, bool from_src) {
  * What every PLC type does last: the element count and, for a sized tag, its buffer; the name
  * check; and the create read, or CREATED when there is none.
  */
-int finish_tag_create(ab_tag_p tag, attr attribs, bool sized) {
+int finish_tag_create_unsafe(ab_tag_p tag, attr attribs, bool sized) {
     int rc = set_data_format(tag, attribs);
 
     if(rc != PLCTAG_STATUS_OK) { return rc; }
@@ -637,6 +638,7 @@ int finish_tag_create(ab_tag_p tag, attr attribs, bool sized) {
     if((!tag->special_tag || tag->elem_type == AB_TYPE_TAG_UDT) && tag->vtable->read && tag->first_read) {
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Kicking off initial read.");
         tag->read_in_flight = 1;
+
         rc = tag->vtable->read((plc_tag_p)tag);
 
         /* a read refused before it reaches the wire fails the create instead of staying in flight. */
@@ -812,7 +814,7 @@ int finish_identified_tag(ab_tag_p tag, attr attribs, plc_type_t plc_type) {
 }
 
 
-int deferred_abort(plc_tag_p tag) {
+int deferred_abort_unsafe(plc_tag_p tag) {
     (void)tag;
 
     return PLCTAG_STATUS_OK;
@@ -820,18 +822,18 @@ int deferred_abort(plc_tag_p tag) {
 
 
 /* nothing can be read or written until the PLC type is known. */
-int deferred_busy(plc_tag_p tag) {
+int deferred_busy_unsafe(plc_tag_p tag) {
     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, tag->tag_id, "The tag is waiting for its PLC to be identified.");
 
     return PLCTAG_ERR_BUSY;
 }
 
 
-int deferred_status(plc_tag_p tag) { return tag->status; }
+int deferred_status_unsafe(plc_tag_p tag) { return tag->status; }
 
 
 /* Runs under the tag's API mutex.  Finishes the tag once identify ends. */
-int deferred_tickler(plc_tag_p p_tag) {
+int deferred_tickler_unsafe(plc_tag_p p_tag) {
     ab_tag_p tag = (ab_tag_p)p_tag;
     int32_t refused_rc = PLCTAG_STATUS_OK;
     plc_type_t plc_type = session_plc_type(tag->session, &refused_rc);
@@ -857,7 +859,7 @@ int deferred_tickler(plc_tag_p p_tag) {
 }
 
 
-int default_abort(plc_tag_p tag) {
+int default_abort_unsafe(plc_tag_p tag) {
     (void)tag;
 
     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "This should be overridden by a PLC-specific function!");
@@ -866,7 +868,7 @@ int default_abort(plc_tag_p tag) {
 }
 
 
-int default_read(plc_tag_p tag) {
+int default_read_unsafe(plc_tag_p tag) {
     (void)tag;
 
     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "This should be overridden by a PLC-specific function!");
@@ -874,7 +876,7 @@ int default_read(plc_tag_p tag) {
     return PLCTAG_ERR_NOT_IMPLEMENTED;
 }
 
-int default_status(plc_tag_p tag) {
+int default_status_unsafe(plc_tag_p tag) {
     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "This should be overridden by a PLC-specific function!");
 
     if(tag) {
@@ -885,7 +887,7 @@ int default_status(plc_tag_p tag) {
 }
 
 
-int default_tickler(plc_tag_p tag) {
+int default_tickler_unsafe(plc_tag_p tag) {
     (void)tag;
 
     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "This should be overridden by a PLC-specific function!");
@@ -894,7 +896,7 @@ int default_tickler(plc_tag_p tag) {
 }
 
 
-int default_write(plc_tag_p tag) {
+int default_write_unsafe(plc_tag_p tag) {
     (void)tag;
 
     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "This should be overridden by a PLC-specific function!");
@@ -903,41 +905,37 @@ int default_write(plc_tag_p tag) {
 }
 
 /*
- * ab_tag_abort_request_only
+ * ab_tag_abort_request_only_unsafe
  *
  * clean up the tag state for the request but not the offset.
  */
 
-int ab_tag_abort_request_only(ab_tag_p tag) {
+int ab_tag_abort_request_only_unsafe(ab_tag_p tag) {
     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, tag->tag_id, "Starting.");
 
     if(tag) {
         ab_request_p req = NULL;
 
-        if(tag->req) {
-            critical_block(&tag->api_mutex) { req = rc_inc(tag->req); }
-        }
+        if(tag->req) { req = rc_inc(tag->req); }
 
         if(req) {
             spin_block(&req->lock) { atomic_set_int32(&req->abort_request, 1); }
 
-            critical_block(&tag->api_mutex) {
-                if(tag->req == req) {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, tag->tag_id,
-                           "rc_dec: Releasing tag-owned reference to request of tag %" PRId32 ".", tag->tag_id);
-                    tag->req = NULL;
+            if(tag->req == req) {
+                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, tag->tag_id,
+                       "rc_dec: Releasing tag-owned reference to request of tag %" PRId32 ".", tag->tag_id);
+                tag->req = NULL;
 
-                    /* the session is done with it: keep it for the next request. */
-                    if(!tag->spare_req && !atomic_get_bool(&req->in_session)) {
-                        tag->spare_req = req;
-                        REQUEST_SPARE_POISON(req);
-                    } else {
-                        rc_dec(req);
-                    }
+                /* the session is done with it: keep it for the next request. */
+                if(!tag->spare_req && !atomic_get_bool(&req->in_session)) {
+                    tag->spare_req = req;
+                    REQUEST_SPARE_POISON(req);
                 } else {
-                    pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id,
-                           "Request changed out from underneath us during abort process!");
+                    rc_dec(req);
                 }
+            } else {
+                pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id,
+                       "Request changed out from underneath us during abort process!");
             }
 
             req = rc_dec(req);
@@ -957,35 +955,33 @@ int ab_tag_abort_request_only(ab_tag_p tag) {
 }
 
 /*
- * ab_tag_abort_request
+ * ab_tag_abort_request_unsafe
  *
  * This does the work of stopping any inflight requests.
  * This is not thread-safe.  It must be called from a function
  * that locks the tag's mutex or only from a single thread.
  */
 
-int ab_tag_vtable_abort(plc_tag_p tag) { return ab_tag_abort_request((ab_tag_p)tag); }
+int ab_tag_vtable_abort_unsafe(plc_tag_p tag) { return ab_tag_abort_request_unsafe((ab_tag_p)tag); }
 
 
-extern ab_request_p ab_tag_take_spare_request(ab_tag_p tag) {
+extern ab_request_p ab_tag_take_spare_request_unsafe(ab_tag_p tag) {
     ab_request_p spare = NULL;
 
-    critical_block(&tag->api_mutex) {
-        spare = tag->spare_req;
-        tag->spare_req = NULL;
-    }
+    spare = tag->spare_req;
+    tag->spare_req = NULL;
 
     return spare;
 }
 
 
-int ab_tag_abort_request(ab_tag_p tag) {
+int ab_tag_abort_request_unsafe(ab_tag_p tag) {
     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, tag ? tag->tag_id : 0, "Starting.");
 
     if(tag) {
         tag->offset = 0;
 
-        ab_tag_abort_request_only(tag);
+        ab_tag_abort_request_only_unsafe(tag);
     } else {
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Called with a null tag pointer.");
     }
@@ -996,19 +992,19 @@ int ab_tag_abort_request(ab_tag_p tag) {
 }
 
 
-int ab_tag_abort(ab_tag_p tag) {
+int ab_tag_abort_unsafe(ab_tag_p tag) {
     pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, tag ? tag->tag_id : 0, "Starting.");
 
     if(tag) {
         ab_request_p req = NULL;
 
-        critical_block(&tag->api_mutex) { req = rc_inc(tag->req); }
+        req = rc_inc(tag->req);
 
         if(req) {
             spin_block(&req->lock) { atomic_set_int32(&req->abort_request, 1); }
 
             /* do a real abort */
-            ab_tag_abort_request(tag);
+            ab_tag_abort_request_unsafe(tag);
 
             req = rc_dec(req);
 
@@ -1026,11 +1022,11 @@ int ab_tag_abort(ab_tag_p tag) {
 
 
 /*
- * ab_tag_status
+ * ab_tag_status_unsafe
  *
  * Generic status checker.   May be overridden by individual PLC types.
  */
-int ab_tag_status(plc_tag_p tag_arg) {
+int ab_tag_status_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
@@ -1070,8 +1066,8 @@ void ab_tag_destroy(void *tag_arg) {
         return;
     }
 
-    /* abort anything in flight */
-    ab_tag_abort(tag);
+    /* abort anything in flight.  The last reference is gone, so nothing else can reach the tag: no lock, and none could be held while the tag is freed. */
+    ab_tag_abort_unsafe(tag);
 
     /* after the abort, which can leave one here. */
     if(tag->spare_req) { REQUEST_SPARE_UNPOISON(tag->spare_req); }
@@ -1624,7 +1620,7 @@ int check_tag_name(ab_tag_p tag, const char *name) {
  * @return status of the request.
  */
 
-int check_request_status(ab_tag_p tag) {
+int check_request_status_unsafe(ab_tag_p tag) {
     int rc = PLCTAG_STATUS_OK;
     ab_request_p request = NULL;
 
@@ -1638,7 +1634,7 @@ int check_request_status(ab_tag_p tag) {
         /* do we have an abort outstanding? */
         if(atomic_get_bool(&tag->abort_requested)) {
             pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, tag->tag_id, "Abort requested on tag %" PRId32 ".", tag->tag_id);
-            ab_tag_abort_request(tag);
+            ab_tag_abort_request_unsafe(tag);
             atomic_set_bool(&tag->abort_requested, false);
             rc = PLCTAG_ERR_ABORT;
             break;
@@ -1646,7 +1642,7 @@ int check_request_status(ab_tag_p tag) {
 
         /* make sure the request cannot be pulled out from underneath us. */
         if(tag->req) {
-            critical_block(&tag->api_mutex) { request = rc_inc(tag->req); }
+            request = rc_inc(tag->req);
         }
 
         /* it was already gone. */
@@ -1691,7 +1687,7 @@ int check_request_status(ab_tag_p tag) {
 
     if(rc_is_error(rc)) {
         /* the request is dead, from session side. */
-        ab_tag_abort(tag);
+        ab_tag_abort_unsafe(tag);
 
         /* the create's own read failed, so the create did. */
         if(tag->first_read) {

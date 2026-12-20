@@ -60,8 +60,8 @@
 
 
 /* UDT tag functions. */
-static int udt_tag_read_start(plc_tag_p tag_arg);
-static int udt_tag_tickler(plc_tag_p tag_arg);
+static int udt_tag_read_start_unsafe(plc_tag_p tag_arg);
+static int udt_tag_tickler_unsafe(plc_tag_p tag_arg);
 // static int listing_tag_write_start(ab_tag_p tag);
 static int udt_tag_check_read_metadata_status(ab_tag_p tag);
 static int udt_tag_build_read_metadata_request(ab_tag_p tag);
@@ -90,10 +90,10 @@ static int32_t next_string(const uint8_t *data, int32_t size, int32_t offset, in
 
 /* define the vtable for udt tag type. */
 struct tag_vtable_t udt_tag_vtable = {
-    .abort = ab_tag_vtable_abort,
-    .read = udt_tag_read_start,
-    .status = ab_tag_status,
-    .tickler = udt_tag_tickler,
+    .abort = ab_tag_vtable_abort_unsafe,
+    .read = udt_tag_read_start_unsafe,
+    .status = ab_tag_status_unsafe,
+    .tickler = udt_tag_tickler_unsafe,
     .write = NULL,
     .wake_plc = NULL,
     .tag_data_written = NULL,
@@ -167,7 +167,7 @@ int setup_udt_tag(ab_tag_p tag, const char *name) {
 
 
 /*
- * udt_tag_read_start
+ * udt_tag_read_start_unsafe
  *
  * This function must be called only from within one thread, or while
  * the tag's mutex is locked.
@@ -175,7 +175,7 @@ int setup_udt_tag(ab_tag_p tag, const char *name) {
  * The function starts the process of getting UDT data from the PLC.
  */
 
-int udt_tag_read_start(plc_tag_p tag_arg) {
+int udt_tag_read_start_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
@@ -214,20 +214,20 @@ int udt_tag_read_start(plc_tag_p tag_arg) {
 }
 
 
-int udt_tag_tickler(plc_tag_p tag_arg) {
+int udt_tag_tickler_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_SPEW, tag->tag_id, "Starting.");
 
-    rc = check_request_status(tag);
+    rc = check_request_status_unsafe(tag);
     if(rc != PLCTAG_STATUS_OK) { return rc; }
 
     if(tag->write_in_progress) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
                "Something started a write on a UDT tag.   This is not supported!");
 
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
 
         /* fire the event anyway. */
         tag->write_complete = 1;
@@ -379,7 +379,7 @@ int udt_tag_check_read_metadata_status(ab_tag_p tag) {
     } while(0);
 
     /* the old request is done */
-    ab_tag_abort_request(tag);
+    ab_tag_abort_request_unsafe(tag);
 
     /* are we actually done? */
     if(rc == PLCTAG_STATUS_OK) {
@@ -422,7 +422,7 @@ int udt_tag_check_read_metadata_status(ab_tag_p tag) {
         tag->udt_get_fields = 0;
 
         /* clean up everything in case we managed to create a request before failing. */
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
     }
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_SPEW, tag->tag_id, "Done.");
@@ -442,7 +442,7 @@ int udt_tag_build_read_metadata_request(ab_tag_p tag) {
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_INFO, tag->tag_id, "Starting.");
 
     /* get a request buffer */
-    rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
+    rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_ERROR, tag->tag_id, "Unable to get new request.  rc=%d", rc);
         return rc;
@@ -527,7 +527,7 @@ int udt_tag_build_read_metadata_request(ab_tag_p tag) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
                "Request payload (%d bytes) exceeds available space (%d bytes)!", packet_payload_size, available_payload);
         rc_dec(req); /* the new request is still only ours. */
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return PLCTAG_ERR_TOO_LARGE;
     }
 
@@ -542,7 +542,7 @@ int udt_tag_build_read_metadata_request(ab_tag_p tag) {
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_ERROR, tag->tag_id, "Unable to add request to session! rc=%d", rc);
         rc_dec(req); /* the new request is still only ours. */
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return rc;
     }
 
@@ -650,7 +650,7 @@ int udt_tag_check_read_fields_status(ab_tag_p tag) {
     } while(0);
 
     /* get rid of the old request. we are done with it. */
-    ab_tag_abort_request_only(tag);
+    ab_tag_abort_request_only_unsafe(tag);
 
     /* are we actually done? */
     if(rc == PLCTAG_STATUS_OK) {
@@ -699,7 +699,7 @@ int udt_tag_check_read_fields_status(ab_tag_p tag) {
         tag->udt_get_fields = 0;
 
         /* clean up everything. */
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
     }
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_SPEW, tag->tag_id, "Done.");
@@ -834,10 +834,10 @@ int udt_tag_build_read_fields_request(ab_tag_p tag) {
     }
 
     /* get a request buffer */
-    rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &tag->req);
+    rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &tag->req);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_ERROR, tag->tag_id, "Unable to get new request.  rc=%d", rc);
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return rc;
     }
 
@@ -901,7 +901,7 @@ int udt_tag_build_read_fields_request(ab_tag_p tag) {
     if(packet_payload_size > available_payload) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
                "Request payload (%d bytes) exceeds available space (%d bytes)!", packet_payload_size, available_payload);
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return PLCTAG_ERR_TOO_LARGE;
     }
 
@@ -917,7 +917,7 @@ int udt_tag_build_read_fields_request(ab_tag_p tag) {
     rc = session_add_request(tag->session, tag->req);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_ERROR, tag->tag_id, "Unable to add request to session! rc=%d", rc);
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return rc;
     }
 

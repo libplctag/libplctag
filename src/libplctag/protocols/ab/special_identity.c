@@ -54,17 +54,17 @@
 
 
 /* identity tag functions */
-static int identity_tag_read_start(plc_tag_p tag_arg);
-static int identity_tag_tickler(plc_tag_p tag_arg);
+static int identity_tag_read_start_unsafe(plc_tag_p tag_arg);
+static int identity_tag_tickler_unsafe(plc_tag_p tag_arg);
 static int identity_tag_check_read_status(ab_tag_p tag);
-static int identity_tag_build_read_request(ab_tag_p tag);
+static int identity_tag_build_read_request_unsafe(ab_tag_p tag);
 
 
 /* define the vtable for identity tag type. */
-struct tag_vtable_t identity_tag_vtable = {.abort = ab_tag_vtable_abort,
-                                           .read = identity_tag_read_start,
-                                           .status = ab_tag_status,
-                                           .tickler = identity_tag_tickler,
+struct tag_vtable_t identity_tag_vtable = {.abort = ab_tag_vtable_abort_unsafe,
+                                           .read = identity_tag_read_start_unsafe,
+                                           .status = ab_tag_status_unsafe,
+                                           .tickler = identity_tag_tickler_unsafe,
                                            .write = NULL,
                                            .wake_plc = NULL,
 
@@ -93,7 +93,7 @@ int setup_identity_tag(ab_tag_p tag) {
 }
 
 
-int identity_tag_read_start(plc_tag_p tag_arg) {
+int identity_tag_read_start_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
@@ -112,7 +112,7 @@ int identity_tag_read_start(plc_tag_p tag_arg) {
     /* mark the tag read in progress */
     tag->read_in_progress = 1;
 
-    rc = identity_tag_build_read_request(tag);
+    rc = identity_tag_build_read_request_unsafe(tag);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Unable to build identity read request!");
         tag->read_in_progress = 0;
@@ -125,13 +125,13 @@ int identity_tag_read_start(plc_tag_p tag_arg) {
 }
 
 
-int identity_tag_tickler(plc_tag_p tag_arg) {
+int identity_tag_tickler_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_SPEW, tag->tag_id, "Starting.");
 
-    rc = check_request_status(tag);
+    rc = check_request_status_unsafe(tag);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "Error %s getting request status!",
                plc_tag_decode_error(rc));
@@ -140,7 +140,7 @@ int identity_tag_tickler(plc_tag_p tag_arg) {
 
     if(tag->write_in_progress) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Identity tags do not support writes!");
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         tag->write_complete = 1;
         return PLCTAG_ERR_UNSUPPORTED;
     }
@@ -162,7 +162,7 @@ int identity_tag_tickler(plc_tag_p tag_arg) {
 
 
 /* Get_Attributes_All on the Identity object, instance 1. */
-int identity_tag_build_read_request(ab_tag_p tag) {
+int identity_tag_build_read_request_unsafe(ab_tag_p tag) {
     int rc = PLCTAG_STATUS_OK;
     ab_request_p req = NULL;
     static uint8_t get_identity[] = {
@@ -174,7 +174,7 @@ int identity_tag_build_read_request(ab_tag_p tag) {
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_INFO, tag->tag_id, "Starting.");
 
-    rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
+    rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_ERROR, tag->tag_id, "Unable to get new request.  rc=%s",
                plc_tag_decode_error(rc));
@@ -187,13 +187,13 @@ int identity_tag_build_read_request(ab_tag_p tag) {
     req->allow_packing = 0; /* identity requests should not be packed */
 
     /* save the request for later */
-    critical_block(&tag->api_mutex) { tag->req = req; }
+    tag->req = req;
 
     rc = session_add_request(tag->session, req);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_ERROR, tag->tag_id, "Unable to add request to session! rc=%s",
                plc_tag_decode_error(rc));
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return rc;
     }
 
@@ -261,7 +261,7 @@ int identity_tag_check_read_status(ab_tag_p tag) {
     } while(0);
 
     /* clean up the request */
-    ab_tag_abort_request(tag);
+    ab_tag_abort_request_unsafe(tag);
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_SPEW, tag->tag_id, "Done.");
 

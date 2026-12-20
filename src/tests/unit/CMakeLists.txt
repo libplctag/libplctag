@@ -226,6 +226,18 @@ target_include_directories(test_udt_size PRIVATE
 
 target_link_libraries(test_udt_size PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
 
+# test_cip_read_type_limit: a read reply cannot hold more than its type allows.
+add_executable(test_cip_read_type_limit test_cip_read_type_limit.c)
+
+target_include_directories(test_cip_read_type_limit PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag/modules
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
+    ${PLATFORM_SHIM_PATH}
+)
+
+target_link_libraries(test_cip_read_type_limit PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
+
 # test_omron_udt_walk: an Omron UDT's next member instance must go up, or the walk can loop.
 add_executable(test_omron_udt_walk test_omron_udt_walk.c)
 
@@ -272,6 +284,20 @@ target_include_directories(test_debug_limit PRIVATE
 )
 
 target_link_libraries(test_debug_limit PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
+
+# test_tag_size_changes: every accessor stays inside a tag size that grows and shrinks.
+add_executable(test_tag_size_changes test_tag_size_changes.c)
+
+target_include_directories(test_tag_size_changes PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag/modules
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
+    ${PLATFORM_SHIM_PATH}
+)
+
+target_link_libraries(test_tag_size_changes PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
+
+add_test(NAME unit_test_tag_size_changes COMMAND test_tag_size_changes)
 
 # test_lib_safety: API safety in lib.c (review C1, C4, C6, C7, C8).  Compiles lib.c in to hook
 # rc_dec() and mem_free().
@@ -446,6 +472,7 @@ add_test(NAME unit_test_byte_buffer COMMAND test_byte_buffer)
 add_test(NAME unit_test_udt_size COMMAND test_udt_size)
 add_test(NAME unit_test_special_json COMMAND test_special_json)
 add_test(NAME unit_test_omron_udt_walk COMMAND test_omron_udt_walk)
+add_test(NAME unit_test_cip_read_type_limit COMMAND test_cip_read_type_limit)
 # add_test(NAME unit_test_tag_schedule COMMAND test_tag_schedule)
 add_test(NAME unit_test_debug_limit COMMAND test_debug_limit)
 

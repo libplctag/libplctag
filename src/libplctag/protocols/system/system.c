@@ -47,17 +47,17 @@
 static void system_tag_destroy(void *tag_arg);
 
 
-static int system_tag_abort(plc_tag_p tag);
-static int system_tag_read(plc_tag_p tag);
-static int system_tag_status(plc_tag_p tag);
-static int system_tag_write(plc_tag_p tag);
+static int system_tag_abort_unsafe(plc_tag_p tag);
+static int system_tag_read_unsafe(plc_tag_p tag);
+static int system_tag_status_unsafe(plc_tag_p tag);
+static int system_tag_write_unsafe(plc_tag_p tag);
 
 struct tag_vtable_t system_tag_vtable = {
-    .abort = system_tag_abort,
-    .read = system_tag_read,
-    .status = system_tag_status,
+    .abort = system_tag_abort_unsafe,
+    .read = system_tag_read_unsafe,
+    .status = system_tag_status_unsafe,
     .tickler = NULL,
-    .write = system_tag_write,
+    .write = system_tag_write_unsafe,
     .wake_plc = NULL,
     .tag_data_written = NULL,
 
@@ -186,7 +186,7 @@ plc_tag_p system_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_
 }
 
 
-static int system_tag_abort(plc_tag_p tag) {
+static int system_tag_abort_unsafe(plc_tag_p tag) {
     /* there are no outstanding operations, so everything is OK. */
     tag->status = PLCTAG_STATUS_OK;
     return PLCTAG_STATUS_OK;
@@ -219,7 +219,7 @@ static void system_tag_destroy(void *tag_arg) {
 }
 
 
-static int system_tag_read(plc_tag_p ptag) {
+static int system_tag_read_unsafe(plc_tag_p ptag) {
     system_tag_p tag = (system_tag_p)ptag;
     int rc = PLCTAG_STATUS_OK;
 
@@ -247,7 +247,7 @@ static int system_tag_read(plc_tag_p ptag) {
     /* safe here because we are still within the API mutex. */
     tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_STARTED, PLCTAG_STATUS_OK);
     tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_COMPLETED, (int8_t)rc);
-    plc_tag_generic_handle_event_callbacks((plc_tag_p)tag);
+    plc_tag_generic_handle_event_callbacks_unsafe((plc_tag_p)tag);
 
     pdebug(DEBUG_MODULE_SYSTEM, DEBUG_INFO, tag->tag_id, "Done.");
 
@@ -255,13 +255,13 @@ static int system_tag_read(plc_tag_p ptag) {
 }
 
 
-static int system_tag_status(plc_tag_p tag) {
+static int system_tag_status_unsafe(plc_tag_p tag) {
     tag->status = PLCTAG_STATUS_OK;
     return PLCTAG_STATUS_OK;
 }
 
 
-static int system_tag_write(plc_tag_p ptag) {
+static int system_tag_write_unsafe(plc_tag_p ptag) {
     int rc = PLCTAG_STATUS_OK;
     system_tag_p tag = (system_tag_p)ptag;
 
@@ -269,7 +269,7 @@ static int system_tag_write(plc_tag_p ptag) {
 
     /* raise this here so that the callback can update the tag buffer. */
     tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_WRITE_STARTED, PLCTAG_STATUS_PENDING);
-    plc_tag_generic_handle_event_callbacks((plc_tag_p)tag);
+    plc_tag_generic_handle_event_callbacks_unsafe((plc_tag_p)tag);
 
     /* the version is static */
     if(str_cmp_i(&tag->name[0], "debug") == 0) {
@@ -286,7 +286,7 @@ static int system_tag_write(plc_tag_p ptag) {
     }
 
     tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_WRITE_COMPLETED, (int8_t)rc);
-    plc_tag_generic_handle_event_callbacks((plc_tag_p)tag);
+    plc_tag_generic_handle_event_callbacks_unsafe((plc_tag_p)tag);
 
     pdebug(DEBUG_MODULE_SYSTEM, DEBUG_INFO, tag->tag_id, "Done.");
 

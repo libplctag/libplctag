@@ -117,8 +117,8 @@ typedef struct {
     uint32_t nesting_id;
 } omron_vto_t;
 
-static int omron_special_read_start(plc_tag_p tag_arg);
-static int omron_special_tickler(plc_tag_p tag_arg);
+static int omron_special_read_start_unsafe(plc_tag_p tag_arg);
+static int omron_special_tickler_unsafe(plc_tag_p tag_arg);
 static int send_next_request(ab_tag_p tag);
 static int32_t encode_listing_request(ab_tag_p tag, uint8_t *dest);
 static int32_t encode_udt_request(ab_tag_p tag, uint8_t *dest);
@@ -134,10 +134,10 @@ static uint32_t get_u32(const uint8_t *data);
 static int encode_result(ab_tag_p tag);
 
 static struct tag_vtable_t omron_special_vtable = {
-    .abort = ab_tag_vtable_abort,
-    .read = omron_special_read_start,
-    .status = ab_tag_status,
-    .tickler = omron_special_tickler,
+    .abort = ab_tag_vtable_abort_unsafe,
+    .read = omron_special_read_start_unsafe,
+    .status = ab_tag_status_unsafe,
+    .tickler = omron_special_tickler_unsafe,
     .write = NULL,
     .wake_plc = NULL,
     .tag_data_written = NULL,
@@ -212,7 +212,7 @@ int omron_setup_udt_tag(ab_tag_p tag, const char *name) {
 }
 
 
-static int omron_special_read_start(plc_tag_p tag_arg) {
+static int omron_special_read_start_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
@@ -240,15 +240,15 @@ static int omron_special_read_start(plc_tag_p tag_arg) {
 }
 
 
-static int omron_special_tickler(plc_tag_p tag_arg) {
+static int omron_special_tickler_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
-    int rc = check_request_status(tag);
+    int rc = check_request_status_unsafe(tag);
 
     if(rc != PLCTAG_STATUS_OK) { return rc; }
 
     if(tag->write_in_progress) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Writing a listing tag is not supported!");
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         tag->write_complete = 1;
         return PLCTAG_ERR_UNSUPPORTED;
     }
@@ -258,7 +258,7 @@ static int omron_special_tickler(plc_tag_p tag_arg) {
     rc = decode_reply(tag);
 
     /* the reply is used up whatever it said.  This also clears read_in_progress. */
-    ab_tag_abort_request_only(tag);
+    ab_tag_abort_request_only_unsafe(tag);
 
     if(rc == PLCTAG_STATUS_PENDING) {
         tag->read_in_progress = 1;
@@ -275,7 +275,7 @@ static int omron_special_tickler(plc_tag_p tag_arg) {
     } else {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "%s read failed: %s!",
                (tag->elem_type == AB_TYPE_TAG_UDT ? "UDT" : "Tag listing"), plc_tag_decode_error(rc));
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         reset_read(tag);
     }
 
@@ -300,7 +300,7 @@ static int send_next_request(ab_tag_p tag) {
         return PLCTAG_ERR_TOO_LARGE;
     }
 
-    rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
+    rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_ERROR, tag->tag_id, "Unable to get new request.  rc=%d", rc);
         return rc;
