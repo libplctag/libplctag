@@ -836,7 +836,7 @@ cip_conn_p session_create_unsafe(int max_payload_capacity, const char *host, con
      * connection tag seeds status_ring_read_idx to this same index to mean "I've
      * already seen this one." Both of those need ring[0] to hold a real DOWN
      * entry, not the zeroed garbage rc_alloc() leaves behind. */
-    session->conn_status_ring[0].event_type = PLCTAG_CONN_STATUS_DOWN + PLCTAG_EVENT_CONN_STATUS_OFFSET;
+    session->conn_status_ring[0].event_type = PLCTAG_EVENT_CONN_STATUS_DOWN;
     session->conn_status_ring[0].status = PLCTAG_STATUS_OK;
     atomic_init_int32(&session->conn_status_ring_write_idx, 0);
 

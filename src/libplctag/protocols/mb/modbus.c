@@ -792,7 +792,7 @@ int find_or_create_plc(attr attribs, modbus_plc_p *plc, bool *out_is_new) {
                      * and a connection tag seeds event_ring_read_idx to this same index to
                      * mean "I've already seen this one." Both of those need ring[0] to hold
                      * a real DOWN entry, not the zeroed garbage rc_alloc() leaves behind. */
-                    (*plc)->conn_event_ring[0].event_type = PLCTAG_CONN_STATUS_DOWN + PLCTAG_EVENT_CONN_STATUS_OFFSET;
+                    (*plc)->conn_event_ring[0].event_type = PLCTAG_EVENT_CONN_STATUS_DOWN;
                     (*plc)->conn_event_ring[0].status = PLCTAG_STATUS_OK;
                     atomic_init_int32(&(*plc)->conn_event_ring_write_idx, 0);
 
