@@ -254,6 +254,19 @@ LIB_EXPORT int plc_tag_check_lib_version(int req_major, int req_minor, int req_p
  * @brief Public API for tag operations.
  *
  * These functions are implemented in a protocol-specific manner.
+ *
+ * Timeouts.  plc_tag_create(), plc_tag_create_ex(), plc_tag_create_from_tag(), plc_tag_read()
+ * and plc_tag_write() take a timeout in milliseconds:
+ *
+ *   < 0  error: PLCTAG_ERR_BAD_PARAM, nothing is started.
+ *   = 0  start the operation and return at once.  The result is usually PLCTAG_STATUS_PENDING;
+ *        the application tracks completion by polling plc_tag_status() or with a callback.
+ *   > 0  start the operation and wait up to timeout ms for it to complete.  Returns its result,
+ *        or PLCTAG_ERR_TIMEOUT if it has not completed by then: a timed-out read or write is
+ *        aborted, and a timed-out create destroys the new tag.
+ *
+ * A timeout greater than zero is refused with PLCTAG_ERR_NOT_ALLOWED inside a tag callback or
+ * the logger callback.
  * @{
  */
 
@@ -264,14 +277,14 @@ LIB_EXPORT int plc_tag_check_lib_version(int req_major, int req_minor, int req_p
  * are protocol-specific. The only required part of the string is the key-value pair
  * "protocol=XXX" where XXX is one of the supported protocol types.
  *
- * The function will wait for the specified timeout (in milliseconds) for the tag
- * to finish the creation process. If timeout is zero, return immediately.
- * The application will need to poll the tag status with plc_tag_status() while
- * the status is PLCTAG_STATUS_PENDING until the status changes to PLCTAG_STATUS_OK
- * (if successful) or another PLCTAG_ERR_xyz error code.
+ * With a timeout greater than zero, the function waits up to that many milliseconds for the
+ * tag to finish being created.  With a timeout of zero it returns the handle at once; the
+ * application polls plc_tag_status() while it is PLCTAG_STATUS_PENDING, until it changes to
+ * PLCTAG_STATUS_OK or a PLCTAG_ERR_xyz error code, or waits for PLCTAG_EVENT_CREATED.
+ * A negative timeout is an error.
  *
  * @param attrib_str Protocol-specific attribute string (must include "protocol=XXX").
- * @param timeout Milliseconds to wait for creation (0 = return immediately).
+ * @param timeout Milliseconds to wait for creation: <0 error, 0 return at once, >0 wait.
  * @return Opaque tag handle (>0 on success, <0 on error with PLCTAG_ERR_xyz code).
  */
 
@@ -290,7 +303,7 @@ LIB_EXPORT int32_t plc_tag_create(const char *attrib_str, int timeout);
  * @param attrib_str Protocol-specific attribute string (must include "protocol=XXX").
  * @param tag_callback_func Callback function for tag events.
  * @param userdata User-supplied data pointer passed to callback.
- * @param timeout Milliseconds to wait for creation (0 = return immediately).
+ * @param timeout Milliseconds to wait for creation: <0 error, 0 return at once, >0 wait.
  * @return Opaque tag handle (>0 on success, <0 on error with PLCTAG_ERR_xyz code).
  */
 
@@ -312,7 +325,7 @@ LIB_EXPORT int32_t plc_tag_create_ex(const char *attrib_str,
  * @param attrib_str additional attributes for a tag based on the protocol and device of the source tag.
  * @param tag_callback_func Callback function for tag events.
  * @param userdata User-supplied data pointer passed to callback.
- * @param timeout Milliseconds to wait for creation (0 = return immediately).
+ * @param timeout Milliseconds to wait for creation: <0 error, 0 return at once, >0 wait.
  * @return Opaque tag handle (>0 on success, <0 on error with PLCTAG_ERR_xyz code).
  */
 LIB_EXPORT int32_t plc_tag_create_from_tag(int32_t src_tag_id, const char *attrib_str,
@@ -328,6 +341,8 @@ LIB_EXPORT int32_t plc_tag_create_from_tag(int32_t src_tag_id, const char *attri
  * recover all system resources when a process terminates, so this may not be necessary.
  *
  * Tags still open are destroyed; each one's callback gets PLCTAG_EVENT_DESTROYED.
+ *
+ * Refused with PLCTAG_ERR_NOT_ALLOWED from inside a tag callback or the logger callback.
  *
  * @note Normally you do not need to call this function. This is only for certain
  *       wrappers or operating environments that prevent normal exit handlers from working.
@@ -489,6 +504,8 @@ LIB_EXPORT int plc_tag_register_logger(void (*log_callback_func)(int32_t tag_id,
  *
  * The function returns PLCTAG_STATUS_OK if there was a registered callback and removing it went well.
  * An error of PLCTAG_ERR_NOT_FOUND is returned if there was no registered callback.
+ * PLCTAG_ERR_NOT_ALLOWED is returned when called from inside the logger callback, as is
+ * plc_tag_register_logger().
  */
 
 LIB_EXPORT int plc_tag_unregister_logger(void);
@@ -505,6 +522,13 @@ LIB_EXPORT int plc_tag_unregister_logger(void);
  *
  * This should be used to initially lock a tag when starting operations with it
  * followed by a call to plc_tag_unlock when you have everything you need from the tag.
+ *
+ * Refused with PLCTAG_ERR_NOT_ALLOWED on a tag with destroy_tag_after_idle_sec set: the
+ * library destroys such a tag on its own, and the lock would go with it without the
+ * application knowing.  Also refused inside a tag callback or the logger callback.
+ *
+ * A call waiting for a lock that another thread holds returns PLCTAG_ERR_NOT_FOUND if the
+ * tag is destroyed meanwhile.
  */
 
 
@@ -550,10 +574,11 @@ LIB_EXPORT int plc_tag_destroy(int32_t tag);
 /*
  * plc_tag_read
  *
- * Start a read.  If the timeout value is zero, then wait until the read
- * returns or the timeout occurs, whichever is first.  Return the status.
- * If the timeout value is zero, then plc_tag_read will normally return
- * PLCTAG_STATUS_PENDING.
+ * Start a read.  A negative timeout is an error (PLCTAG_ERR_BAD_PARAM).  With a timeout of
+ * zero, return at once, normally with PLCTAG_STATUS_PENDING; the application tracks completion
+ * with plc_tag_status() or PLCTAG_EVENT_READ_COMPLETED.  With a timeout greater than zero, wait
+ * until the read completes or the timeout passes, whichever is first, and return the result or
+ * PLCTAG_ERR_TIMEOUT.  A read that times out is aborted.
  *
  * This is a function provided by the underlying protocol implementation.
  */
@@ -575,11 +600,12 @@ LIB_EXPORT int plc_tag_status(int32_t tag);
 /*
  * plc_tag_write
  *
- * Start a write.  If the timeout value is zero, then wait until the write
- * returns or the timeout occurs, whichever is first.  Return the status.
- * If the timeout value is zero, then plc_tag_write will usually return
- * PLCTAG_STATUS_PENDING.  The write is considered done
- * when it has been written to the socket.
+ * Start a write.  A negative timeout is an error (PLCTAG_ERR_BAD_PARAM).  With a timeout of
+ * zero, return at once, normally with PLCTAG_STATUS_PENDING; the application tracks completion
+ * with plc_tag_status() or PLCTAG_EVENT_WRITE_COMPLETED.  With a timeout greater than zero, wait
+ * until the write completes or the timeout passes, whichever is first, and return the result or
+ * PLCTAG_ERR_TIMEOUT.  A write that times out is aborted.  The write is complete when the device
+ * has acknowledged it.
  *
  * This is a function provided by the underlying protocol implementation.
  */

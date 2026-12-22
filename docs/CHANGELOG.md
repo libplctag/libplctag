@@ -4,11 +4,14 @@
 
 ### Security
 
-- The library checks the replies to `@tags` and `@udt/N` reads, and to large tag reads, more strictly on ControlLogix, CompactLogix, Micro800 and Omron NJ/NX.  A malformed or malicious reply now fails the read with an error instead of being used.  All users of 2.7.3 should upgrade, especially those who read `@tags`, use `data_format=json` or run `list_tags_cip`.
+- The library checks the replies to `@tags` and `@udt/N` reads, and to large tag reads, more strictly on ControlLogix, CompactLogix, Micro800 and Omron NJ/NX.  A malformed or malicious reply now fails the read with an error instead of being used.  All users of 2.7.3 should upgrade, especially those who read `@tags`, use `data_format=json` or run `list_tags_cip`.  (Thanks to @ConnorDev1337 for reporting the `@tags` listing issue.)
 
 ### Changed
 
 - On PLC types that support the Multiple Service Packet (ControlLogix, CompactLogix, Omron NJ/NX), every request that allows packing is sent inside one, even when it is the only request ready.  2.7.2 sent a lone request bare; 2.7.3 already packed it, but its notes did not say so.  A tag with `allow_packing=0` is always sent bare.
+- In `libplctag.h`, the `PLCTAG_EVENT_CONN_STATUS_*` event values are defined as `PLCTAG_EVENT_CONN_STATUS_OFFSET` plus the matching `PLCTAG_CONN_STATUS_*` value instead of as separate numbers, and `plc_tag_conn_status_t` is now declared before `plctag_event_t`.  The values are unchanged, so code built against 2.7.3 needs no change.
+- `plc_tag_lock()` and `destroy_tag_after_idle_sec` refuse each other with `PLCTAG_ERR_NOT_ALLOWED`: `plc_tag_lock()` on a tag that auto-destroys, and setting `destroy_tag_after_idle_sec` on a locked tag.  Otherwise the library could destroy a tag the application has locked, and the lock would go with it without the application knowing.
+- In a tag callback or the logger callback, calls that would wait are refused with `PLCTAG_ERR_NOT_ALLOWED`: `plc_tag_create()`, `plc_tag_create_ex()`, `plc_tag_create_from_tag()`, `plc_tag_read()` and `plc_tag_write()` with a timeout greater than zero, and `plc_tag_lock()`.  A callback holds the tag's internal mutex and can run on one of the library's own threads: a timed read or write of the same tag always timed out, and on Modbus also stalled every tag on the connection for the whole timeout.  The same calls with a timeout of zero still work.
 - `@raw` tags default to `allow_packing=0`: the request is sent exactly as built, and whatever the PLC answers, a CIP error included, comes back as the tag's data, as in 2.7.2.  Add `allow_packing=1` to let a `@raw` request be packed with others.
 
 ### Fixed
@@ -16,6 +19,10 @@
 - `@udt/N` on Omron NJ/NX could not read a UDT with more than 255 members.
 - A tag whose data got smaller in the PLC, such as a packed string array on Micro800 or Omron NJ/NX after a string got shorter, kept its old size when read: `plc_tag_get_size()` reported the old size, the end of the buffer held stale bytes, and a later write sent them back to the PLC.  A read now sets the tag's size to the data the PLC returned, smaller as well as larger.
 - A PLC that refused a whole Multiple Service Packet (for example with status 0x08, service not supported) had the packet sent again on a new session until the tags timed out.  Each request in the packet now fails once with the PLC's error, and the connection stays up.  (#697)
+- `plc_tag_shutdown()` called from a tag callback could free memory the library's tag thread was still using, or hang: a callback can run on that thread, and shutdown waits for it to exit.  From a tag callback or the logger callback, `plc_tag_shutdown()` now returns `PLCTAG_ERR_NOT_ALLOWED` and does nothing.
+- `plc_tag_lock()` waiting for a lock that another thread held never returned if the tag was destroyed meanwhile: the holder could no longer unlock it, and the waiter kept the tag alive.  The waiter now returns `PLCTAG_ERR_NOT_FOUND` once the tag is gone.
+- A logger callback that called the library while another thread called `plc_tag_unregister_logger()` deadlocked both threads.  Log messages raised by library calls made from inside the logger callback are now dropped instead of being passed to it, and `plc_tag_register_logger()` and `plc_tag_unregister_logger()` return `PLCTAG_ERR_NOT_ALLOWED` there.
+- The timeout documentation in `libplctag.h` was wrong in places.  It now states one rule for `plc_tag_create()`, `plc_tag_create_ex()`, `plc_tag_create_from_tag()`, `plc_tag_read()` and `plc_tag_write()`: a negative timeout returns `PLCTAG_ERR_BAD_PARAM`; zero starts the operation and returns, and the application tracks it with `plc_tag_status()` or a callback; above zero waits up to the timeout, then aborts the read or write, or destroys the new tag, and returns `PLCTAG_ERR_TIMEOUT`.  A write is complete when the PLC acknowledges it, not when it is written to the socket as the old text said.  The library's behavior is unchanged.
 - AB and system tags were destroyed through a function pointer of the wrong type, which is undefined behavior and which Clang's UBSan function check reports.  Their destructors now have the type they are called through.  (#694, PR #695; thanks to @aleks-f for the report and the fix)
 
 ## 2.7.3 (changes since 2.7.2)

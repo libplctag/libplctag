@@ -307,6 +307,8 @@ typedef void (*tag_extended_callback_func)(int32_t tag_id, int event, int status
     uint8_t event_head;  /* next to deliver */ \
     /* created with find_or_create_tag=1. */ \
     bool find_or_create_tag;                 \
+    /* plc_tag_lock() calls not yet unlocked (ext_mutex is recursive).  Under api_mutex. */ \
+    uint32_t ext_lock_count;                 \
     int8_t last_read_rc;                     \
     int8_t status;                           \
     uint8_t allow_field_resize : 1;          \

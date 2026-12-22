@@ -613,6 +613,23 @@ void plc_tag_generic_handle_event_callbacks(plc_tag_p tag) {
 }
 
 
+/*
+ * How many tag callbacks this thread is inside (a callback can call another tag, whose callback
+ * runs nested).  Callbacks run on the library's own threads too, and plc_tag_shutdown() joins
+ * those, so it refuses while this is non-zero.
+ */
+static THREAD_LOCAL int tag_callback_depth = 0;
+
+
+/*
+ * True while this thread runs a tag callback or the logger callback.  Anything that would wait
+ * is refused there with PLCTAG_ERR_NOT_ALLOWED: a callback holds the tag's API mutex and may run
+ * on one of the library's own threads, so a wait can stall that thread or never end.  Best
+ * effort: it catches the waits the API can see, not the application's own.
+ */
+static bool in_user_callback(void) { return tag_callback_depth > 0 || debug_in_logger_callback(); }
+
+
 /* As plc_tag_generic_handle_event_callbacks(), for a caller that holds the API mutex. */
 void plc_tag_generic_handle_event_callbacks_unsafe(plc_tag_p tag) {
     /*
@@ -641,7 +658,9 @@ void plc_tag_generic_handle_event_callbacks_unsafe(plc_tag_p tag) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Dispatching event %d with status %s.", (int)event.event,
                plc_tag_decode_error(event.status));
 
+        tag_callback_depth++;
         tag->callback(tag->tag_id, (int)event.event, (int)event.status, tag->userdata);
+        tag_callback_depth--;
 
         /* DESTROYED is last; userdata may already be freed. */
         if(event.event == PLCTAG_EVENT_DESTROYED) {
@@ -1205,6 +1224,12 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
     /* we are creating a tag, there is no ID yet. */
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "Starting");
 
+    /* a create that waits is not allowed in a callback; one with no timeout is. */
+    if(timeout > 0 && in_user_callback()) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "Create with a timeout called from a callback. Refused.");
+        return PLCTAG_ERR_NOT_ALLOWED;
+    }
+
     // /* check to see if the library is initialized. */
     // if(!atomic_get_bool(&lib_active)) {
     //     pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, "The plctag library is in the process of shutting down!");
@@ -1582,6 +1607,16 @@ LIB_EXPORT int32_t plc_tag_shutdown(void) {
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "Starting.");
 
+    /*
+     * Not from a callback.  A callback may run on the tag tickler or a Modbus handler thread,
+     * which shutdown joins: a thread cannot wait for itself to exit.  From an application thread
+     * it would destroy the tag whose callback is still running.
+     */
+    if(in_user_callback()) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "plc_tag_shutdown() called from a callback. Refused.");
+        return PLCTAG_ERR_NOT_ALLOWED;
+    }
+
     /* Atomically close the gate: exactly one caller -- concurrent or repeated --
      * can ever observe current_instance non-NULL and clear it. Every other caller
      * sees NULL and returns immediately. This replaces the old two-load
@@ -1923,19 +1958,42 @@ LIB_EXPORT int plc_tag_unregister_logger(void) {
 
 LIB_EXPORT int plc_tag_lock(int32_t id) {
     int rc = PLCTAG_STATUS_OK;
-    plc_tag_p tag = lookup_tag(id);
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, id, "Starting.");
 
-    if(!tag) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag not found.");
-        return PLCTAG_ERR_NOT_FOUND;
+    /* it waits, with no timeout, for whoever holds the lock. */
+    if(in_user_callback()) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "plc_tag_lock() called from a callback. Refused.");
+        return PLCTAG_ERR_NOT_ALLOWED;
     }
 
-    /* FIXME - there has to be a better way that this! */
-    /* we cannot nest the mutexes otherwise we will deadlock. */
+    /*
+     * Look the tag up on every try.  A tag destroyed while another thread holds its lock can
+     * never be unlocked (that thread's plc_tag_unlock() no longer finds it), so a waiter that
+     * kept one reference for the whole wait would wait for ever and keep the tag alive.  Each
+     * try takes and drops its own reference, and the wait ends with PLCTAG_ERR_NOT_FOUND once
+     * the tag is gone.  ext_mutex is only try-locked, never waited on, under api_mutex.
+     */
     do {
-        critical_block(&tag->api_mutex) { rc = mutex_try_lock(&tag->ext_mutex); }
+        plc_tag_p tag = lookup_tag(id);
+
+        if(!tag) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag not found.");
+            return PLCTAG_ERR_NOT_FOUND;
+        }
+
+        critical_block(&tag->api_mutex) {
+            /* the library destroys an auto-destroy tag on its own: the lock would be lost without the application knowing. */
+            if(atomic_get_int32(&tag->destroy_idle_sec) > 0) {
+                rc = PLCTAG_ERR_NOT_ALLOWED;
+                break;
+            }
+
+            rc = mutex_try_lock(&tag->ext_mutex);
+            if(rc == PLCTAG_STATUS_OK) { tag->ext_lock_count++; }
+        }
+
+        rc_dec(tag);
 
         /* if the mutex is already locked then we get a mutex lock error. */
         if(rc == PLCTAG_ERR_MUTEX_LOCK) {
@@ -1949,9 +2007,6 @@ LIB_EXPORT int plc_tag_lock(int32_t id) {
     } else {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Error %s trying to lock external mutex!", plc_tag_decode_error(rc));
     }
-
-    pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-    rc_dec(tag);
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, id, "Done.");
 
@@ -1977,7 +2032,10 @@ LIB_EXPORT int plc_tag_unlock(int32_t id) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(&tag->api_mutex) { rc = mutex_unlock(&tag->ext_mutex); }
+    critical_block(&tag->api_mutex) {
+        rc = mutex_unlock(&tag->ext_mutex);
+        if(rc == PLCTAG_STATUS_OK && tag->ext_lock_count > 0) { tag->ext_lock_count--; }
+    }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
     rc_dec(tag);
@@ -2153,13 +2211,19 @@ LIB_EXPORT int plc_tag_destroy(int32_t tag_id) {
  *
  * This function calls through the vtable in the passed tag to call
  * the protocol-specific implementation.  That starts the read operation.
- * If there is a timeout passed, then this routine waits for either
- * a timeout or an error.
+ * A negative timeout is an error.  Zero returns once the read is started.
+ * Above zero waits for the read to end, or aborts it when the timeout passes.
  *
  * The status of the operation is returned.
  */
 
 LIB_EXPORT int plc_tag_read(int32_t id, int timeout) {
+    /* a read that waits is not allowed in a callback; one with no timeout is. */
+    if(timeout > 0 && in_user_callback()) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Read with a timeout called from a callback. Refused.");
+        return PLCTAG_ERR_NOT_ALLOWED;
+    }
+
     uint32_t reads_done_before = 0;
     bool own_read_done = false;
     bool cache_hit = false;
@@ -2420,13 +2484,19 @@ LIB_EXPORT int plc_tag_status(int32_t id) {
  *
  * This function calls through the vtable in the passed tag to call
  * the protocol-specific implementation.  That starts the write operation.
- * If there is a timeout passed, then this routine waits for either
- * a timeout or an error.
+ * A negative timeout is an error.  Zero returns once the write is started.
+ * Above zero waits for the write to end, or aborts it when the timeout passes.
  *
  * The status of the operation is returned.
  */
 
 LIB_EXPORT int plc_tag_write(int32_t id, int timeout) {
+    /* a write that waits is not allowed in a callback; one with no timeout is. */
+    if(timeout > 0 && in_user_callback()) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Write with a timeout called from a callback. Refused.");
+        return PLCTAG_ERR_NOT_ALLOWED;
+    }
+
     int rc = PLCTAG_STATUS_OK;
     plc_tag_p tag = lookup_tag(id);
     int is_done = 0;

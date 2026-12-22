@@ -336,7 +336,7 @@ def data_format_refused(sec, label: str, tag: str, error: str = "PLCTAG_ERR_UNSU
 
 
 REQUIRED_EXECUTABLES = [
-    "ab_server", "modbus_server", "list_tags_cip", "test_tag_listing_reread", "scan_eip_network", "get_identity", "identity_shared", "test_create_shutdown_race",
+    "ab_server", "modbus_server", "list_tags_cip", "test_tag_listing_reread", "scan_eip_network", "get_identity", "identity_shared", "test_create_shutdown_race", "test_callback_rules", "test_lock_destroy",
     "strings", "simple", "bits", "async", "multithread", "shared_tag",
     "tag_rw2", "test_connection_stress", "test_create_from_tag", "test_data_format", "test_connection_tag",
     "test_callback_destroy", "test_timeout_next", "test_create_fail_callback", "test_cip_ops", "test_modbus_ops", "test_modbus_split_write",
@@ -1415,6 +1415,16 @@ def build_manifest() -> Manifest:
     # shutdown got its DESTROYED event.
     sec.test("create racing shutdown leaves no tag behind",
               [exe("test_create_shutdown_race")], F, server=None, ports_needed=0)
+    # From a tag callback (application and library thread) or the logger callback,
+    # plc_tag_shutdown(), plc_tag_lock() and timed create/read/write are refused; a negative
+    # timeout is BAD_PARAM; a logger callback that calls the library while another thread
+    # unregisters the logger does not deadlock.  Needs no server.
+    sec.test("callbacks: waiting calls refused, negative timeouts, logger unregister does not deadlock",
+              [exe("test_callback_rules")], F, server=None, ports_needed=0)
+    # A tag destroyed (plc_tag_destroy() or plc_tag_shutdown()) while one thread holds its
+    # plc_tag_lock() and another waits: the waiter returns NOT_FOUND.  Needs no server.
+    sec.test("plc_tag_lock() waiter returns when the locked tag is destroyed",
+              [exe("test_lock_destroy")], F, server=None, ports_needed=0)
     # The system tags: version and debug, and what they refuse (auto-destroy, other names).
     sec.test("system tags, and their refusals",
               [exe("test_special")], F, server=None, ports_needed=0)

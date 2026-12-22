@@ -249,6 +249,10 @@ tag_byte_order_t omron_tag_byte_order = {.is_allocated = 0,
 #define CIP_SYMBOLIC_SEGMENT ((uint8_t)0x91)
 #define CIP_CMD_GET_ATTRIBUTES_ALL ((uint8_t)0x01)
 #define CIP_DATA_TYPE_STRING ((uint8_t)0xD0)
+
+/* the Logix STRING is a built-in UDT with this fixed handle: a 4-byte count, 82 characters and 2 pad bytes. */
+#define LOGIX_STRING_STRUCT_HANDLE ((uint16_t)0x0FCE)
+#define LOGIX_STRING_SIZE (88)
 #define CIP_DATA_TYPE_SHORT_STRING ((uint8_t)0xDA)
 
 
@@ -1348,8 +1352,22 @@ static int64_t max_reply_data_size(ab_tag_p tag) {
         case AB_CIP_DATA_LTIME: elem_max = 8; break;
 
         case AB_CIP_DATA_SHORT_STRING: elem_max = 1 + 255; break;
-        case AB_CIP_DATA_STRING: elem_max = 2 + 65535; break;
+        /*
+         * The CIP STRING holds a 2-byte count and 82 bytes of characters on every PLC.  Only the
+         * wire encoding differs: Rockwell sends all 84 bytes; Omron sends the count, the valid
+         * characters and a NUL, which is one byte more than 84 if all 82 are used.
+         */
+        case AB_CIP_DATA_STRING: elem_max = 2 + 82 + 1; break;
         case AB_CIP_DATA_STRING2: elem_max = 2 + (2 * 65535); break;
+
+        /* other structures have no limit by type; their size comes from the UDT definition. */
+        case AB_CIP_DATA_ABREV_STRUCT:
+            if(tag->plc_type == AB_PLC_LGX && tag->encoded_type_info_size >= 4
+               && (uint16_t)(tag->encoded_type_info[2] | (tag->encoded_type_info[3] << 8)) == LOGIX_STRING_STRUCT_HANDLE) {
+                elem_max = LOGIX_STRING_SIZE;
+                break;
+            }
+            return 0;
 
         default: return 0;
     }

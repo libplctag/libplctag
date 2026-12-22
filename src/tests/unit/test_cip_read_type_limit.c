@@ -140,6 +140,87 @@ static void test_short_string_may_grow_up_to_256_bytes(void **state) {
 }
 
 
+static void test_cip_string_is_at_most_85_bytes(void **state) {
+    ab_tag_p tag = make_tag();
+
+    (void)state;
+
+    /* Rockwell: always the whole 84-byte CIP STRING. */
+    set_reply(tag, AB_CIP_DATA_STRING, 84);
+    assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+
+    /* Omron: the count, all 82 characters and the NUL. */
+    set_reply(tag, AB_CIP_DATA_STRING, 85);
+    assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+    assert_int_equal(tag->size, 85);
+
+    set_reply(tag, AB_CIP_DATA_STRING, 86);
+    assert_int_equal(check_read_status(tag), PLCTAG_ERR_BAD_REPLY);
+    assert_int_equal(tag->size, 85);
+
+    /* the limit is per element. */
+    tag->elem_count = 4;
+    set_reply(tag, AB_CIP_DATA_STRING, 4 * 85);
+    assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+
+    set_reply(tag, AB_CIP_DATA_STRING, 4 * 85 + 1);
+    assert_int_equal(check_read_status(tag), PLCTAG_ERR_BAD_REPLY);
+
+    free_tag(tag);
+}
+
+
+/* the reply's struct handle, little-endian after 0xA0 0x02. */
+static void set_struct_handle(ab_tag_p tag, uint16_t handle) {
+    tag->req->data[sizeof(cip_header) + 1] = 0x02;
+    tag->req->data[sizeof(cip_header) + 2] = (uint8_t)(handle & 0xFF);
+    tag->req->data[sizeof(cip_header) + 3] = (uint8_t)(handle >> 8);
+}
+
+
+static void test_logix_string_is_at_most_88_bytes(void **state) {
+    ab_tag_p tag = make_tag();
+
+    (void)state;
+
+    tag->plc_type = AB_PLC_LGX;
+
+    set_reply(tag, AB_CIP_DATA_ABREV_STRUCT, 2 + 88);
+    set_struct_handle(tag, 0x0FCE);
+    assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+    assert_int_equal(tag->size, 88);
+
+    set_reply(tag, AB_CIP_DATA_ABREV_STRUCT, 2 + 89);
+    assert_int_equal(check_read_status(tag), PLCTAG_ERR_BAD_REPLY);
+    assert_int_equal(tag->size, 88);
+
+    /* the limit is per element. */
+    tag->elem_count = 3;
+    set_reply(tag, AB_CIP_DATA_ABREV_STRUCT, 2 + 3 * 88);
+    assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+
+    set_reply(tag, AB_CIP_DATA_ABREV_STRUCT, 2 + 3 * 88 + 1);
+    assert_int_equal(check_read_status(tag), PLCTAG_ERR_BAD_REPLY);
+
+    free_tag(tag);
+}
+
+
+static void test_logix_string_handle_only_on_logix(void **state) {
+    ab_tag_p tag = make_tag();
+
+    (void)state;
+
+    /* the handle is only fixed on Logix; elsewhere 0x0FCE is just some structure. */
+    set_reply(tag, AB_CIP_DATA_ABREV_STRUCT, 2 + 300);
+    set_struct_handle(tag, 0x0FCE);
+    assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+    assert_int_equal(tag->size, 300);
+
+    free_tag(tag);
+}
+
+
 static void test_structure_has_no_type_limit(void **state) {
     ab_tag_p tag = make_tag();
 
@@ -179,6 +260,9 @@ int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_atomic_reply_cannot_be_larger_than_its_type),
         cmocka_unit_test(test_short_string_may_grow_up_to_256_bytes),
+        cmocka_unit_test(test_cip_string_is_at_most_85_bytes),
+        cmocka_unit_test(test_logix_string_is_at_most_88_bytes),
+        cmocka_unit_test(test_logix_string_handle_only_on_logix),
         cmocka_unit_test(test_structure_has_no_type_limit),
         cmocka_unit_test(test_size_follows_each_reply),
     };

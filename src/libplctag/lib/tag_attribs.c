@@ -567,6 +567,12 @@ static int32_t core_set_destroy_tag_after_idle_sec(plc_tag_p tag, int32_t value)
         return PLCTAG_ERR_NOT_ALLOWED;
     }
 
+    /* held by plc_tag_lock(): the library would destroy the tag, and the lock with it, without the application knowing. */
+    if(value > 0 && tag->ext_lock_count > 0) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "destroy_tag_after_idle_sec cannot be set on a locked tag!");
+        return PLCTAG_ERR_NOT_ALLOWED;
+    }
+
     /* a new idle time counts from now. */
     if(value > 0) { tag->last_activity_ms = time_ms(); }
 
