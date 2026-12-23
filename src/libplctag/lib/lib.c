@@ -1408,6 +1408,8 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
         tag->auto_sync_next_write = 0;
     }
 
+    tag_drop_unsupported_auto_sync_unsafe(tag);
+
     destroy_idle_sec = attr_get_int(attribs, "destroy_tag_after_idle_sec", 0);
     if(destroy_idle_sec < 0 || (destroy_idle_sec > 0 && destroy_idle_sec < TAG_AUTO_DESTROY_MIN_SEC)) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "destroy_tag_after_idle_sec must be zero or at least %d!",
@@ -4823,6 +4825,20 @@ static int inherit_byte_order(plc_tag_p tag, plc_tag_p src_tag) {
 }
 
 
+extern void tag_drop_unsupported_auto_sync_unsafe(plc_tag_p tag) {
+    if(tag->auto_sync_read_ms > 0 && (!tag->vtable || !tag->vtable->read)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Ignoring auto_sync_read_ms: this kind of tag cannot be read.");
+        tag->auto_sync_read_ms = 0;
+        tag->auto_sync_next_read = 0; /* a time left behind would keep the tickler at its minimum wait. */
+    }
+
+    if(tag->auto_sync_write_ms > 0 && (!tag->vtable || !tag->vtable->write)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Ignoring auto_sync_write_ms: this kind of tag cannot be written.");
+        tag->auto_sync_write_ms = 0;
+    }
+}
+
+
 int set_tag_byte_order(plc_tag_p tag, attr attribs)
 
 {
@@ -4860,6 +4876,12 @@ int set_tag_byte_order(plc_tag_p tag, attr attribs)
     if(attr_get_str(attribs, "str_pad_bytes", NULL) != NULL) { use_default = 0; }
 
     if(attr_get_str(attribs, "write_pad_alignment_bytes", NULL) != NULL) { use_default = 0; }
+
+    /* an @connection tag has no data, so no encoding to override. */
+    if(!use_default && !tag->byte_order) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Ignoring byte order and string attributes: the tag has no data.");
+        use_default = 1;
+    }
 
     /* if we need to override something, build a new byte order structure. */
     if(!use_default) {

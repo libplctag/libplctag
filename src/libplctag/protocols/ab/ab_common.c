@@ -798,6 +798,7 @@ int cip_tag_data_type(ab_tag_p tag, attr attribs) {
  */
 int finish_identified_tag(ab_tag_p tag, attr attribs, plc_type_t plc_type) {
     const cip_plc_type_t *plc = ab_plc_type_get(plc_type);
+    int rc = PLCTAG_STATUS_OK;
 
     if(!plc || !plc->tag_create) {
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "The identified PLC type is not supported here!");
@@ -810,7 +811,12 @@ int finish_identified_tag(ab_tag_p tag, attr attribs, plc_type_t plc_type) {
     tag->vtable = &default_vtable;
     tag->status = PLCTAG_STATUS_OK;
 
-    return plc->tag_create(tag, attribs, false);
+    rc = plc->tag_create(tag, attribs, false);
+
+    /* the create took auto-sync before it knew whether this kind of tag can be read or written. */
+    tag_drop_unsupported_auto_sync_unsafe((plc_tag_p)tag);
+
+    return rc;
 }
 
 

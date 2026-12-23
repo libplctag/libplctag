@@ -110,6 +110,7 @@ typedef struct {
 
 
 static int failures = 0;
+static compat_atomic_int32_t tickler_wakes;
 
 static void check(bool ok, const char *what) {
     printf("  %s: %s\n", ok ? "ok  " : "FAIL", what);
@@ -489,15 +490,72 @@ static void check_auto_sync_set(const char *what, const char *attrs, int32_t rea
 }
 
 
-/* A create with either attribute fails, and at once: a create with no timeout returns the error too. */
-static void check_auto_sync_create_refused(const char *base) {
-    static const char *const names[] = {"auto_sync_read_ms", "auto_sync_write_ms"};
+static void count_tickler_wakes(int32_t tag_id, int debug_level, const char *message) {
+    (void)tag_id;
+    (void)debug_level;
+
+    if(strstr(message, "until next tickler wake up")) { compat_atomic_add_int32(&tickler_wakes, 1); }
+}
+
+
+/* An idle library wakes its tickler thread about 10 times a second; a read time left in the past makes that 100. */
+static void check_tickler_idles(void) {
+    int old_level = plc_tag_get_int_attribute(0, "debug", PLCTAG_DEBUG_NONE);
+
+    compat_sleep_ms(200, NULL);
+    compat_atomic_store_int32(&tickler_wakes, 0);
+    plc_tag_register_logger(count_tickler_wakes);
+    plc_tag_set_debug_level(PLCTAG_DEBUG_DETAIL);
+    compat_sleep_ms(1000, NULL);
+    plc_tag_set_debug_level(old_level);
+    plc_tag_unregister_logger();
+
+    check(compat_atomic_load_int32(&tickler_wakes) > 0, "the tickler's log line was seen");
+    check(compat_atomic_load_int32(&tickler_wakes) < 50, "the tickler thread idles beside the tag");
+}
+
+
+/* Create a tag with both auto-sync attributes and check which of them the create kept. */
+static void check_auto_sync_create(const char *what, const char *base, int32_t read_ms, int32_t write_ms) {
+    char attrs[256];
+    int32_t tag = 0;
+
+    snprintf(attrs, sizeof(attrs), "%s&auto_sync_read_ms=100&auto_sync_write_ms=100", base);
+    tag = plc_tag_create(attrs, 5000);
+
+    check(tag > 0, what);
+
+    if(tag > 0) {
+        check(plc_tag_get_int_attribute(tag, "auto_sync_read_ms", -1) == read_ms, "auto_sync_read_ms after the create");
+        check(plc_tag_get_int_attribute(tag, "auto_sync_write_ms", -1) == write_ms, "auto_sync_write_ms after the create");
+        if(read_ms == 0) { check_tickler_idles(); }
+        plc_tag_destroy(tag);
+    }
+}
+
+
+/* An @connection tag has no data: a create, or a clone, ignores the attributes that describe data. */
+static void check_connection_tag_ignores(const char *base) {
+    static const char *const ignored[] = {"auto_sync_read_ms=100&auto_sync_write_ms=100", "str_max_capacity=10",
+                                          "int32_byte_order=0123", "write_pad_alignment_bytes=4"};
     char attrs[256];
 
-    for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        snprintf(attrs, sizeof(attrs), "%s&%s=100", base, names[i]);
-        check(plc_tag_create(attrs, 5000) == PLCTAG_ERR_UNSUPPORTED, names[i]);
-        check(plc_tag_create(attrs, 0) == PLCTAG_ERR_UNSUPPORTED, names[i]);
+    for(size_t i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++) {
+        int32_t tag = 0;
+        int32_t clone = 0;
+
+        snprintf(attrs, sizeof(attrs), "%s&%s", base, ignored[i]);
+        tag = plc_tag_create(attrs, 5000);
+        check(tag > 0, attrs);
+
+        snprintf(attrs, sizeof(attrs), "name=@connection&%s", ignored[i]);
+        clone = plc_tag_create_from_tag(tag, attrs, NULL, NULL, 5000);
+        check(clone > 0, attrs);
+        check(plc_tag_get_int_attribute(clone, "auto_sync_read_ms", -1) == 0, "the clone has no automatic reads");
+        check(plc_tag_get_int_attribute(clone, "auto_sync_write_ms", -1) == 0, "the clone has no automatic writes");
+
+        if(clone > 0) { plc_tag_destroy(clone); }
+        if(tag > 0) { plc_tag_destroy(tag); }
     }
 }
 
@@ -515,27 +573,34 @@ static void test_system_auto_sync_refused(void) {
 
 
 /* These tags have no PLC data to read, and only @raw can be written. */
-static void test_auto_sync_set_refused(const char *gateway) {
+static void test_auto_sync_unsupported(const char *gateway) {
     char attrs[256];
 
-    printf("tags that cannot be read or written refuse automatic reads or writes\n");
+    printf("tags that cannot be read or written: a create ignores auto-sync, a set refuses it\n");
 
     snprintf(attrs, sizeof(attrs), "protocol=ab-eip&gateway=%s&path=1,0&plc=ControlLogix&name=@connection", gateway);
-    check_auto_sync_create_refused(attrs);
+    check_connection_tag_ignores(attrs);
+    check_auto_sync_create("AB @connection tag with auto-sync", attrs, 0, 0);
     check_auto_sync_set("AB @connection tag", attrs, PLCTAG_ERR_UNSUPPORTED, PLCTAG_ERR_UNSUPPORTED);
 
     snprintf(attrs, sizeof(attrs), "protocol=ab-eip&gateway=%s&path=1,0&plc=ControlLogix&name=@raw", gateway);
+    check_auto_sync_create("@raw tag with auto-sync", attrs, 0, 100);
     check_auto_sync_set("@raw tag", attrs, PLCTAG_ERR_UNSUPPORTED, PLCTAG_STATUS_OK);
+
+    /* without plc= the kind of tag is known only once the PLC has been identified. */
+    snprintf(attrs, sizeof(attrs), "protocol=ab-eip&gateway=%s&path=1,0&name=@raw", gateway);
+    check_auto_sync_create("@raw tag with auto-sync, PLC identified", attrs, 0, 100);
 }
 
 
-static void test_modbus_auto_sync_set_refused(const char *gateway) {
+static void test_modbus_auto_sync_unsupported(const char *gateway) {
     char attrs[256];
 
-    printf("Modbus: an @connection tag refuses automatic reads and writes\n");
+    printf("Modbus @connection tag: a create ignores auto-sync, a set refuses it\n");
 
     snprintf(attrs, sizeof(attrs), "protocol=modbus-tcp&gateway=%s&path=0&name=@connection", gateway);
-    check_auto_sync_create_refused(attrs);
+    check_connection_tag_ignores(attrs);
+    check_auto_sync_create("Modbus @connection tag with auto-sync", attrs, 0, 0);
     check_auto_sync_set("Modbus @connection tag", attrs, PLCTAG_ERR_UNSUPPORTED, PLCTAG_ERR_UNSUPPORTED);
 }
 
@@ -939,7 +1004,7 @@ int main(int argc, char **argv) {
         test_read_during_create(gateway, "&plc=ControlLogix", "create read in flight");
         test_read_during_create(gateway, "", "PLC not identified yet");
         test_auto_sync(gateway);
-        test_auto_sync_set_refused(gateway);
+        test_auto_sync_unsupported(gateway);
         test_aborts(gateway);
     } else {
         printf("no --gateway=host:port given, skipping the slow PLC cases.\n");
@@ -947,7 +1012,7 @@ int main(int argc, char **argv) {
 
     if(modbus_gateway) {
         test_modbus_new_data(modbus_gateway);
-        test_modbus_auto_sync_set_refused(modbus_gateway);
+        test_modbus_auto_sync_unsupported(modbus_gateway);
     } else {
         printf("no --modbus-gateway=host:port given, skipping the Modbus cases.\n");
     }
