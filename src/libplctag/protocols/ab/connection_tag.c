@@ -160,6 +160,14 @@ extern plc_tag_p ab_connection_tag_create(attr attribs,
         return (plc_tag_p)NULL;
     }
 
+    /* nothing to read or write. */
+    if(attr_get_int(attribs, "auto_sync_read_ms", 0) != 0 || attr_get_int(attribs, "auto_sync_write_ms", 0) != 0) {
+        pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_WARN, 0,
+               "@connection tags do not support auto_sync_read_ms or auto_sync_write_ms!");
+        tag->status = PLCTAG_ERR_UNSUPPORTED;
+        return (plc_tag_p)tag;
+    }
+
     if(attr_get_str(attribs, "data_format", NULL)) {
         pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_WARN, 0, "data_format is only supported on @tags and @udt/N tags!");
         tag->status = PLCTAG_ERR_UNSUPPORTED;

@@ -80,6 +80,12 @@
 #define CACHE_MS (500)
 #define CACHE_RUN_MS (1600)
 #define CACHE_POLL_MS (100)
+/*
+ * A cache hit raises READ_COMPLETED too, so the events cannot tell it from a read that reached the
+ * PLC.  The server delays each reply by CACHE_REPLY_DELAY_MS; a read that took at least half that
+ * reached the PLC, and a hit returns at once.  Keep in step with the suite's cip_ops_server(50).
+ */
+#define CACHE_REPLY_DELAY_MS (50)
 #define LATE_SET_ELEMS (2000)
 #define LATE_SET_WAIT_MS (100)
 #define AUTO_WRITE_MS (20)
@@ -103,7 +109,6 @@ static compat_atomic_int32_t callback_armed;
 static compat_atomic_int32_t callback_slept;
 static compat_atomic_int32_t writes_started;
 static compat_atomic_int32_t writes_completed;
-static compat_atomic_int32_t reads_completed;
 
 
 static int32_t value_of(int32_t index) { return index * 3 + 1; }
@@ -375,9 +380,6 @@ static void callback(int32_t tag_id, int event, int status, void *userdata) {
 
     if(event == PLCTAG_EVENT_WRITE_STARTED) { compat_atomic_add_int32(&writes_started, 1); }
     if(event == PLCTAG_EVENT_WRITE_COMPLETED) { compat_atomic_add_int32(&writes_completed, 1); }
-
-    /* a cache hit raises READ_STARTED only, so this counts reads that reached the PLC. */
-    if(event == PLCTAG_EVENT_READ_COMPLETED) { compat_atomic_add_int32(&reads_completed, 1); }
 }
 
 
@@ -557,10 +559,11 @@ static int32_t run_read_cache(const char *base) {
 
     /* blocking reads more often than the window: the hits must not keep it open. */
     compat_sleep_ms(CACHE_MS + CACHE_POLL_MS, NULL);
-    compat_atomic_store_int32(&reads_completed, 0);
 
     end = compat_time_ms() + CACHE_RUN_MS;
     while(compat_time_ms() < end) {
+        int64_t start = compat_time_ms();
+
         rc = plc_tag_read(id, DATA_TIMEOUT);
         if(rc != PLCTAG_STATUS_OK) {
             printf("FAIL: a read returned %s.\n", plc_tag_decode_error(rc));
@@ -568,11 +571,12 @@ static int32_t run_read_cache(const char *base) {
             break;
         }
 
+        if(compat_time_ms() - start >= CACHE_REPLY_DELAY_MS / 2) { real_reads++; }
+
         calls++;
         compat_sleep_ms(CACHE_POLL_MS, NULL);
     }
 
-    real_reads = compat_atomic_load_int32(&reads_completed);
     printf("%" PRId32 " reads in %dms with a %dms cache reached the PLC %" PRId32 " time(s).\n", calls, CACHE_RUN_MS, CACHE_MS,
            real_reads);
 

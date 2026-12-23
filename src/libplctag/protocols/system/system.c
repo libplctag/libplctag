@@ -52,6 +52,13 @@ static int system_tag_read_unsafe(plc_tag_p tag);
 static int system_tag_status_unsafe(plc_tag_p tag);
 static int system_tag_write_unsafe(plc_tag_p tag);
 
+/* Both accessors NULL: the core's attribute is suppressed, so using it returns PLCTAG_ERR_UNSUPPORTED. */
+static const attr_def_t system_attribs[] = {
+    {.name = "autosyncreadms", .type = ATTR_TYPE_INT, .description = "Not supported on system tags."},
+    {.name = "autosyncwritems", .type = ATTR_TYPE_INT, .description = "Not supported on system tags."},
+    {.name = NULL},
+};
+
 struct tag_vtable_t system_tag_vtable = {
     .abort = system_tag_abort_unsafe,
     .read = system_tag_read_unsafe,
@@ -62,8 +69,7 @@ struct tag_vtable_t system_tag_vtable = {
     .tag_data_written = NULL,
 
     /* data accessors */
-    /* no attributes of its own; the core table serves them all. */
-    .attribs = NULL,
+    .attribs = system_attribs,
 };
 
 tag_byte_order_t system_tag_byte_order = {.is_allocated = 0,
@@ -177,6 +183,11 @@ plc_tag_p system_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_
         tag->status = PLCTAG_ERR_UNSUPPORTED;
     }
 
+    if(attr_get_int(attribs, "auto_sync_read_ms", 0) != 0 || attr_get_int(attribs, "auto_sync_write_ms", 0) != 0) {
+        pdebug(DEBUG_MODULE_SYSTEM, DEBUG_WARN, 0, "System tags do not support auto_sync_read_ms or auto_sync_write_ms!");
+        tag->status = PLCTAG_ERR_UNSUPPORTED;
+    }
+
     pdebug(DEBUG_MODULE_SYSTEM, DEBUG_INFO, tag->tag_id, "Done");
 
     /* nothing to read from a PLC, so the create ends here. */
@@ -244,10 +255,7 @@ static int system_tag_read_unsafe(plc_tag_p ptag) {
         rc = PLCTAG_ERR_UNSUPPORTED;
     }
 
-    /* safe here because we are still within the API mutex. */
-    tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_STARTED, PLCTAG_STATUS_OK);
-    tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_COMPLETED, (int8_t)rc);
-    plc_tag_generic_handle_event_callbacks_unsafe((plc_tag_p)tag);
+    /* plc_tag_read() raises READ_STARTED and READ_COMPLETED. */
 
     pdebug(DEBUG_MODULE_SYSTEM, DEBUG_INFO, tag->tag_id, "Done.");
 
@@ -267,9 +275,7 @@ static int system_tag_write_unsafe(plc_tag_p ptag) {
 
     if(!tag) { return PLCTAG_ERR_NULL_PTR; }
 
-    /* raise this here so that the callback can update the tag buffer. */
-    tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_WRITE_STARTED, PLCTAG_STATUS_PENDING);
-    plc_tag_generic_handle_event_callbacks_unsafe((plc_tag_p)tag);
+    /* plc_tag_write() raises WRITE_STARTED and WRITE_COMPLETED. */
 
     /* the version is static */
     if(str_cmp_i(&tag->name[0], "debug") == 0) {
@@ -284,9 +290,6 @@ static int system_tag_write_unsafe(plc_tag_p ptag) {
         pdebug(DEBUG_MODULE_SYSTEM, DEBUG_WARN, tag->tag_id, "Unsupported system tag %s!", tag->name);
         rc = PLCTAG_ERR_UNSUPPORTED;
     }
-
-    tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_WRITE_COMPLETED, (int8_t)rc);
-    plc_tag_generic_handle_event_callbacks_unsafe((plc_tag_p)tag);
 
     pdebug(DEBUG_MODULE_SYSTEM, DEBUG_INFO, tag->tag_id, "Done.");
 

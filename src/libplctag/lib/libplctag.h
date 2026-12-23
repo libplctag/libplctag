@@ -283,6 +283,10 @@ LIB_EXPORT int plc_tag_check_lib_version(int req_major, int req_minor, int req_p
  * PLCTAG_STATUS_OK or a PLCTAG_ERR_xyz error code, or waits for PLCTAG_EVENT_CREATED.
  * A negative timeout is an error.
  *
+ * A timed create that fails, PLCTAG_ERR_TIMEOUT included, returns only the error: there is no
+ * handle, and the callback (plc_tag_create_ex()) is never called.  A timed create that succeeds
+ * delivers PLCTAG_EVENT_CREATED before it returns.
+ *
  * @param attrib_str Protocol-specific attribute string (must include "protocol=XXX").
  * @param timeout Milliseconds to wait for creation: <0 error, 0 return at once, >0 wait.
  * @return Opaque tag handle (>0 on success, <0 on error with PLCTAG_ERR_xyz code).
@@ -377,9 +381,22 @@ typedef enum {
  * - PLCTAG_EVENT_READ_COMPLETED: Tag read operation has completed.
  * - PLCTAG_EVENT_WRITE_STARTED: Tag write operation has started.
  * - PLCTAG_EVENT_WRITE_COMPLETED: Tag write operation has completed.
- * - PLCTAG_EVENT_ABORTED: Tag operation has been aborted.
- * - PLCTAG_EVENT_DESTROYED: Tag is being destroyed.
- * - PLCTAG_EVENT_CREATED: Tag has been created.
+ * - PLCTAG_EVENT_ABORTED: Deprecated and no longer raised.  An aborted operation raises its COMPLETED event
+ *   with PLCTAG_ERR_ABORT.
+ * - PLCTAG_EVENT_DESTROYED: Tag is being destroyed.  The last event of a tag.
+ * - PLCTAG_EVENT_CREATED: The tag's create has ended, with its result.  Raised once per tag, and not
+ *   to a callback registered after the create ended.
+ *
+ * Reads and writes, from plc_tag_read() and plc_tag_write() or automatic (auto_sync_read_ms,
+ * auto_sync_write_ms):
+ * - An operation that starts raises one READ_STARTED/WRITE_STARTED with PLCTAG_STATUS_OK and later
+ *   one READ_COMPLETED/WRITE_COMPLETED with its result: PLCTAG_STATUS_OK, an error,
+ *   PLCTAG_ERR_TIMEOUT if a timed call ran out of time, PLCTAG_ERR_ABORT if it was aborted by
+ *   plc_tag_abort() or from the STARTED callback, or PLCTAG_ERR_BUSY for a read ended by new data
+ *   for an automatic write.  A read answered from the read cache starts and completes at once.
+ * - A call refused before anything starts (a bad timeout, a timed call from a callback, a tag whose
+ *   create failed, another operation in flight) raises one STARTED carrying the error, and no
+ *   COMPLETED.  The call returns the same error.
  */
 
 typedef enum {
@@ -387,7 +404,7 @@ typedef enum {
     PLCTAG_EVENT_READ_COMPLETED = 2,  /* Read operation completed */
     PLCTAG_EVENT_WRITE_STARTED = 3,   /* Write operation started */
     PLCTAG_EVENT_WRITE_COMPLETED = 4, /* Write operation completed */
-    PLCTAG_EVENT_ABORTED = 5,         /* Operation aborted */
+    PLCTAG_EVENT_ABORTED = 5,         /* Deprecated, no longer raised: see the COMPLETED event's PLCTAG_ERR_ABORT */
     PLCTAG_EVENT_DESTROYED = 6,       /* Tag destroyed */
     PLCTAG_EVENT_CREATED = 7,         /* Tag created */
 
@@ -416,18 +433,22 @@ typedef enum {
  * - PLCTAG_EVENT_READ_COMPLETED: When a tag read operation completes.
  * - PLCTAG_EVENT_WRITE_STARTED: When a tag write operation starts.
  * - PLCTAG_EVENT_WRITE_COMPLETED: When a tag write operation completes.
- * - PLCTAG_EVENT_ABORTED: When a tag operation is aborted.
+ * - PLCTAG_EVENT_ABORTED: Deprecated and no longer raised.
  * - PLCTAG_EVENT_DESTROYED: When a tag is being destroyed.
  * - PLCTAG_EVENT_CREATED: When a tag is created.
  *
- * @warning The callback is called outside the internal tag mutex, allowing it to call
- *          tag functions safely. However, it is called in the context of the internal
- *          tag helper thread, not the client library thread(s). YOU are responsible for
+ * @warning The callback is called with the tag's internal mutex held, on a library thread or on
+ *          an application thread that is inside an API call. The mutex keeps another thread from
+ *          removing the callback or its user data while it runs: plc_tag_unregister_callback()
+ *          and plc_tag_destroy() on another thread wait for it to return. YOU are responsible for
  *          ensuring all client application data structures accessed by the callback are
  *          thread-safe.
  *
  * @warning Do not perform blocking operations in the callback. This will degrade
- *          library performance or cause failures.
+ *          library performance or cause failures. The callback may call functions on its own
+ *          tag, but plc_tag_lock(), plc_tag_shutdown(), and creates, reads and writes with a
+ *          timeout greater than zero return PLCTAG_ERR_NOT_ALLOWED. Do not wait for a lock or a
+ *          thread that may be waiting for this tag: that is a deadlock.
  *
  * @warning When the callback is called with PLCTAG_EVENT_DESTROYED, do not call
  *          any tag functions as they are not guaranteed to work and may hang or fail.
@@ -552,8 +573,8 @@ LIB_EXPORT int plc_tag_unlock(int32_t tag);
  * it is marked invalid.  Note that this does not abort anything that might
  * be still processing in the report PLC.
  *
- * The status will be PLCTAG_STATUS_OK unless there is an error such as
- * a null pointer.
+ * A read or write in flight ends with its COMPLETED event and PLCTAG_ERR_ABORT.  With nothing in
+ * flight, nothing happens: no event, and the status is PLCTAG_STATUS_OK.
  *
  * This is a function provided by the underlying protocol implementation.
  */

@@ -508,6 +508,12 @@ static int32_t core_set_auto_sync_read_ms(plc_tag_p tag, int32_t value) {
         return PLCTAG_ERR_OUT_OF_BOUNDS;
     }
 
+    /* no read function, nothing to run automatically. */
+    if(value > 0 && (!tag->vtable || !tag->vtable->read)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "auto_sync_read_ms is not supported on a tag without reads!");
+        return PLCTAG_ERR_UNSUPPORTED;
+    }
+
     if(value > 0 && atomic_get_int32(&tag->destroy_idle_sec) > 0) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "auto_sync_read_ms cannot be used with destroy_tag_after_idle_sec!");
         return PLCTAG_ERR_NOT_ALLOWED;
@@ -530,6 +536,12 @@ static int32_t core_set_auto_sync_write_ms(plc_tag_p tag, int32_t value) {
     if(value < 0) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "auto_sync_write_ms must be greater than or equal to zero!");
         return PLCTAG_ERR_OUT_OF_BOUNDS;
+    }
+
+    /* no write function, nothing to run automatically. */
+    if(value > 0 && (!tag->vtable || !tag->vtable->write)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "auto_sync_write_ms is not supported on a tag without writes!");
+        return PLCTAG_ERR_UNSUPPORTED;
     }
 
     if(value > 0 && atomic_get_int32(&tag->destroy_idle_sec) > 0) {

@@ -336,7 +336,7 @@ def data_format_refused(sec, label: str, tag: str, error: str = "PLCTAG_ERR_UNSU
 
 
 REQUIRED_EXECUTABLES = [
-    "ab_server", "modbus_server", "list_tags_cip", "test_tag_listing_reread", "scan_eip_network", "get_identity", "identity_shared", "test_create_shutdown_race", "test_callback_rules", "test_lock_destroy",
+    "ab_server", "modbus_server", "list_tags_cip", "test_tag_listing_reread", "scan_eip_network", "get_identity", "identity_shared", "test_create_shutdown_race", "test_callback_rules", "test_lock_destroy", "test_read_write_events",
     "strings", "simple", "bits", "async", "multithread", "shared_tag",
     "tag_rw2", "test_connection_stress", "test_create_from_tag", "test_data_format", "test_connection_tag",
     "test_callback_destroy", "test_timeout_next", "test_create_fail_callback", "test_cip_ops", "test_modbus_ops", "test_modbus_split_write",
@@ -875,6 +875,17 @@ def build_manifest() -> Manifest:
     sec.test("shutdown drains 60 slow connections in parallel and leaves no threads",
               [exe("test_shutdown_drain"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestDINT",
                "--conns=60", "--max-ms=3000"], T, server=shutdown_drain_server)
+    # Every read and write raises one STARTED and one COMPLETED with its result (a timeout, an
+    # abort, a cache hit included); a refused call raises one STARTED with the error (#699).
+    # Each reply is delayed 500 ms, so a 100 ms timeout always expires.
+    slow_reply_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--plc=ControlLogix", "--port={PORT}", "--path=1,0", "--delay-ms=500",
+                        "--tag=TestDINT:DINT[1]"],
+        startup_wait_s=1,
+    )
+    sec.test("read and write events: one STARTED and one COMPLETED, refusals one STARTED",
+              [exe("test_read_write_events"), f"--gateway={gw}"], T, server=slow_reply_server)
     sec.test("connection tag connection state transitions (ControlLogix)",
               [exe("test_connection_tag"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&connection_inactivity_timeout_ms=5000&name=@connection"], T)
     # The status must be the connection's own and not only what callbacks were told, so an app
@@ -994,7 +1005,7 @@ def build_manifest() -> Manifest:
                "--conn-tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&plc=ControlLogix&name=@connection"],
               T, server=None, ports_needed=1)
     sec.test("an async read fills the read cache and hits do not restart its window",
-              [exe("test_cip_ops"), "--mode=read-cache", cip_ops_base], F, server=cip_ops_server(0))
+              [exe("test_cip_ops"), "--mode=read-cache", cip_ops_base], F, server=cip_ops_server(50))
     # The CIP twin of the Modbus late-set test: the held reply keeps the fragmented auto write
     # between its requests (400 ms) longer than the test waits before its late set (100 ms).
     sec.test("a set between the requests of a fragmented auto write reaches the PLC (AB ControlLogix)",
@@ -2147,6 +2158,12 @@ def build_manifest() -> Manifest:
     data_format_refused(sec, "json on a register (Modbus)", f"protocol=modbus-tcp&gateway={mbgw}&path=0&name=hr10&data_format=json")
     data_format_refused(sec, "json on @connection (Modbus)",
                         f"protocol=modbus-tcp&gateway={mbgw}&path=0&name=@connection&data_format=json")
+    # New data during a read ends it with READ_COMPLETED(BUSY), then the automatic write runs.
+    sec.test("read and write events: new data ends a read with BUSY (Modbus)",
+              [exe("test_read_write_events"), f"--modbus-gateway={mbgw}"], T,
+              server=ServerSpec(exe_path=exe("modbus_server"),
+                                args_template=["--listen=127.0.0.1:{PORT}", "--delay-ms=500"],
+                                startup_wait_s=1))
     sec.test("plc_tag_set_size is refused on a Modbus tag",
               [exe("test_set_size_fixed"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10"], F)
     sec.test("auto-destroy idle tags (Modbus)",

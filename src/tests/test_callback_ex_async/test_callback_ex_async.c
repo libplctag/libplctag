@@ -133,13 +133,6 @@ void tag_callback(int32_t tag_id, int event, int status, void *userdata) {
             break;
 
         case PLCTAG_EVENT_WRITE_STARTED:
-            if(status == PLCTAG_STATUS_OK && data) {
-                int elem_count = plc_tag_get_int_attribute(tag_id, "elem_count", -1);
-                int elem_size = plc_tag_get_int_attribute(tag_id, "elem_size", 0);
-
-                for(int i = 0; i < elem_count; i++) { set_elem(tag_id, i * elem_size, data[i]); }
-            }
-
             printf("Tag write operation started with status %s.\n", plc_tag_decode_error(status));
 
             break;
@@ -259,6 +252,9 @@ int main(int argc, char **argv) {
     /* now test a write */
     for(i = 0; i < elem_count; i++) { tag_element_array[i]++; }
 
+    /* the data is set before the write: WRITE_STARTED is a notification, not a place to fill it in. */
+    for(i = 0; i < elem_count; i++) { set_elem(tag, i * plc_tag_get_int_attribute(tag, "elem_size", 4), tag_element_array[i]); }
+
     printf("Writing tag data.\n");
     rc = plc_tag_write(tag, 0);
     if(rc != PLCTAG_STATUS_PENDING) {
@@ -280,8 +276,9 @@ int main(int argc, char **argv) {
     }
 
     /*
-     * A read refused as busy queues no events.  A fast reply can end the first read before this
-     * call; then this one is a second read, with its own STARTED and COMPLETED.
+     * A read refused as busy raises one READ_STARTED with PLCTAG_ERR_BUSY and no READ_COMPLETED.
+     * A fast reply can end the first read before this call; then this one is a second read, with
+     * its own STARTED and COMPLETED.
      */
     rc = plc_tag_read(tag, 0);
     second_read = (rc == PLCTAG_STATUS_PENDING);
@@ -304,15 +301,15 @@ int main(int argc, char **argv) {
      */
     plc_tag_destroy(tag);
 
-    /* destroy aborts first, so ABORTED comes just before DESTROYED. */
+    /* destroy of an idle tag raises only DESTROYED: ABORTED is no longer raised. */
     {
         static const int expected_one[] = {PLCTAG_EVENT_CREATED,        PLCTAG_EVENT_READ_STARTED,    PLCTAG_EVENT_READ_COMPLETED,
                                            PLCTAG_EVENT_WRITE_STARTED,  PLCTAG_EVENT_WRITE_COMPLETED, PLCTAG_EVENT_READ_STARTED,
-                                           PLCTAG_EVENT_READ_COMPLETED, PLCTAG_EVENT_ABORTED,         PLCTAG_EVENT_DESTROYED};
+                                           PLCTAG_EVENT_READ_STARTED,   PLCTAG_EVENT_READ_COMPLETED,  PLCTAG_EVENT_DESTROYED};
         static const int expected_two[] = {PLCTAG_EVENT_CREATED,        PLCTAG_EVENT_READ_STARTED,    PLCTAG_EVENT_READ_COMPLETED,
                                            PLCTAG_EVENT_WRITE_STARTED,  PLCTAG_EVENT_WRITE_COMPLETED, PLCTAG_EVENT_READ_STARTED,
                                            PLCTAG_EVENT_READ_COMPLETED, PLCTAG_EVENT_READ_STARTED,    PLCTAG_EVENT_READ_COMPLETED,
-                                           PLCTAG_EVENT_ABORTED,        PLCTAG_EVENT_DESTROYED};
+                                           PLCTAG_EVENT_DESTROYED};
         const int *expected = second_read ? expected_two : expected_one;
         int expected_count = second_read ? (int)(sizeof(expected_two) / sizeof(expected_two[0]))
                                          : (int)(sizeof(expected_one) / sizeof(expected_one[0]));
@@ -325,7 +322,7 @@ int main(int argc, char **argv) {
         printf("\n");
 
         if(!match) {
-            printf("ERROR: The events were not the expected sequence 7 1 2 3 4 1 2 %s5 6.\n", second_read ? "1 2 " : "");
+            printf("ERROR: The events were not the expected sequence 7 1 2 3 4 1 %s5 6.\n", second_read ? "2 1 2 " : "1 2 ");
             return 1;
         }
     }

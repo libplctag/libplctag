@@ -998,7 +998,8 @@ int ab_tag_abort_unsafe(ab_tag_p tag) {
     if(tag) {
         ab_request_p req = NULL;
 
-        req = rc_inc(tag->req);
+        /* no request is normal: nothing is in flight. */
+        if(tag->req) { req = rc_inc(tag->req); }
 
         if(req) {
             spin_block(&req->lock) { atomic_set_int32(&req->abort_request, 1); }
@@ -1011,7 +1012,7 @@ int ab_tag_abort_unsafe(ab_tag_p tag) {
             tag->status = PLCTAG_ERR_ABORT;
             return tag->status;
         } else {
-            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, tag ? tag->tag_id : 0, "Called with a null tag pointer.");
+            pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, tag->tag_id, "No request to abort.");
         }
     }
 
@@ -1634,8 +1635,8 @@ int check_request_status_unsafe(ab_tag_p tag) {
         /* do we have an abort outstanding? */
         if(atomic_get_bool(&tag->abort_requested)) {
             pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, tag->tag_id, "Abort requested on tag %" PRId32 ".", tag->tag_id);
+            /* left set: plc_tag_abort_impl_unsafe() clears it when it ends the operation with its COMPLETED event. */
             ab_tag_abort_request_unsafe(tag);
-            atomic_set_bool(&tag->abort_requested, false);
             rc = PLCTAG_ERR_ABORT;
             break;
         }

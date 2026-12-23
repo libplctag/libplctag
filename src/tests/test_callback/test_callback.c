@@ -84,13 +84,6 @@ void tag_callback(int32_t tag_id, int event, int status) {
             break;
 
         case PLCTAG_EVENT_WRITE_STARTED:
-            if(status == PLCTAG_STATUS_OK && TestDINTArray) {
-                int elem_count = plc_tag_get_int_attribute(tag_id, "elem_count", -1);
-                int elem_size = plc_tag_get_int_attribute(tag_id, "elem_size", 0);
-
-                for(int i = 0; i < elem_count; i++) { plc_tag_set_int32(tag_id, (i * elem_size), TestDINTArray[i]); }
-            }
-
             printf("Tag write operation started with status %s.\n", plc_tag_decode_error(status));
 
             break;
@@ -248,6 +241,11 @@ int main(int argc, char **argv) {
 
     /* now test a write */
     for(i = 0; i < elem_count; i++) { TestDINTArray[i]++; }
+
+    /* the data is set before the write: WRITE_STARTED is a notification, not a place to fill it in. */
+    for(i = 0; i < elem_count; i++) {
+        plc_tag_set_int32(tag, (i * plc_tag_get_int_attribute(tag, "elem_size", 4)), TestDINTArray[i]);
+    }
 
     rc = plc_tag_write(tag, DATA_TIMEOUT);
     if(rc != PLCTAG_STATUS_OK) {

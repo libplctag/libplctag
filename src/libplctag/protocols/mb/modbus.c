@@ -3623,7 +3623,6 @@ int mb_abort_unsafe(plc_tag_p p_tag) {
         critical_block(&tag->plc->mutex) { idle_tag_unsafe(tag->plc, tag, time_ms()); }
     }
 
-    /* the generic caller raises ABORTED; raising it here too delivered it twice. */
     plc_tag_generic_wake_tag((plc_tag_p)tag);
 
     wake_plc_thread(tag->plc);
@@ -3909,6 +3908,7 @@ static int mb_tag_data_written_unsafe(plc_tag_p p_tag) {
     int64_t now = time_ms();
     int64_t write_time = now + (int64_t)tag->auto_sync_write_ms;
     bool wake = false;
+    bool end_explicit_read = false;
 
     critical_block(&tag->plc->mutex) {
         switch(tag_op_get(tag)) {
@@ -3921,11 +3921,18 @@ static int mb_tag_data_written_unsafe(plc_tag_p p_tag) {
                 break;
 
             case TAG_OP_AUTO_READ_REQUEST:
-                /* the dropped read raised READ_STARTED, so it gets its READ_COMPLETED. */
-                tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_COMPLETED, (int8_t)PLCTAG_ERR_ABORT);
+                /* the dropped read raised READ_STARTED, so it gets its READ_COMPLETED: BUSY, new data. */
+                tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_COMPLETED, (int8_t)PLCTAG_ERR_BUSY);
                 /* fall through */
             case TAG_OP_READ_SCHEDULED: /* fall through */
             case TAG_OP_READ_REQUEST: {
+                /* a plc_tag_read() waiting on it ends with BUSY. */
+                if(tag->read_in_flight) {
+                    tag_finish_read_unsafe((plc_tag_p)tag, PLCTAG_ERR_BUSY);
+                    tag->status = PLCTAG_STATUS_OK;
+                    end_explicit_read = true;
+                }
+
                 /* Auto-sync read queued but not yet sent; replace with write. */
                 int idx = vector_find_index(tag->plc->active_tags, tag);
                 tag_op_set(tag, TAG_OP_WRITE_REQUEST);
@@ -3945,9 +3952,14 @@ static int mb_tag_data_written_unsafe(plc_tag_p p_tag) {
                 slot_orphan_unsafe(tag->plc, tag);
                 int idx = vector_find_index(tag->plc->active_tags, tag);
 
-                /* the dropped read raised READ_STARTED, so it gets its READ_COMPLETED. */
+                /* the dropped read raised READ_STARTED, so it gets its READ_COMPLETED: BUSY, new data. */
                 if(tag_op_get(tag) == TAG_OP_AUTO_READ_RESPONSE) {
-                    tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_COMPLETED, (int8_t)PLCTAG_ERR_ABORT);
+                    tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_COMPLETED, (int8_t)PLCTAG_ERR_BUSY);
+                } else if(tag->read_in_flight) {
+                    /* a plc_tag_read() waiting on it ends with BUSY. */
+                    tag_finish_read_unsafe((plc_tag_p)tag, PLCTAG_ERR_BUSY);
+                    tag->status = PLCTAG_STATUS_OK;
+                    end_explicit_read = true;
                 }
                 tag_op_set(tag, TAG_OP_WRITE_REQUEST);
                 tag->op_changed_time = now;
@@ -3978,6 +3990,8 @@ static int mb_tag_data_written_unsafe(plc_tag_p p_tag) {
 
     /* after plc->mutex: the wake takes it. */
     if(wake) { wake_plc_thread(tag->plc); }
+
+    if(end_explicit_read) { plc_tag_generic_wake_tag((plc_tag_p)tag); }
 
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Done.");
 
@@ -4539,6 +4553,14 @@ static plc_tag_p mb_connection_tag_create(attr attribs,
         pdebug(DEBUG_MODULE_MB_CONNECTION, DEBUG_WARN, 0, "Unable to initialize generic tag parts!");
         rc_dec(dt);
         return NULL;
+    }
+
+    /* nothing to read or write. */
+    if(attr_get_int(attribs, "auto_sync_read_ms", 0) != 0 || attr_get_int(attribs, "auto_sync_write_ms", 0) != 0) {
+        pdebug(DEBUG_MODULE_MB_CONNECTION, DEBUG_WARN, 0,
+               "@connection tags do not support auto_sync_read_ms or auto_sync_write_ms!");
+        dt->status = PLCTAG_ERR_UNSUPPORTED;
+        return (plc_tag_p)dt;
     }
 
     if(attr_get_str(attribs, "data_format", NULL)) {
