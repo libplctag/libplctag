@@ -228,7 +228,7 @@ struct ab_request_t {
     int allow_packing;
 
     /*
-     * The CIP reply this request expects, header included, or 0 when unknown.  Only a PLC
+     * The largest CIP reply this request can get, header included, or 0 when unknown.  Only a PLC
      * without the fragmented services needs it: its reply cannot be cut short and continued,
      * so a packed request must leave room for every reply too.
      */

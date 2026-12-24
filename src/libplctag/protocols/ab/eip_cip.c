@@ -137,6 +137,8 @@ static int check_read_status(ab_tag_p tag);
 static int check_write_status(ab_tag_p tag);
 static int calculate_write_data_per_packet(ab_tag_p tag);
 static bool uses_segments(ab_tag_p tag);
+static bool is_counted_string(ab_tag_p tag);
+static int max_read_data_size(ab_tag_p tag);
 static bool name_has_index(ab_tag_p tag);
 static int segment_read_budget(ab_tag_p tag);
 static bool reads_in_segments(ab_tag_p tag);
@@ -479,8 +481,8 @@ int build_read_request(ab_tag_p tag, int byte_offset) {
             *((uint32_le *)data) = h2le32((uint32_t)byte_offset);
             data += sizeof(uint32_le);
         } else if(tag->size > 0) {
-            /* the size the last read found.  A create read does not know it, so it goes alone. */
-            req->reply_size = (int)sizeof(cip_header) + CIP_MAX_REPLY_TYPE_INFO_SIZE + tag->size;
+            /* a create read does not know its size, so it goes alone. */
+            req->reply_size = (int)sizeof(cip_header) + CIP_MAX_REPLY_TYPE_INFO_SIZE + max_read_data_size(tag);
         }
     }
 
@@ -1269,14 +1271,27 @@ int calculate_write_data_per_packet(ab_tag_p tag) {
 static bool uses_segments(ab_tag_p tag) {
     if(ab_plc_type_get(tag->plc_type)->fragmented || tag->is_bit || name_has_index(tag)) { return false; }
 
-    if(tag->elem_type == AB_TYPE_STRING || tag->elem_type == AB_TYPE_SHORT_STRING) { return false; }
+    return !is_counted_string(tag);
+}
 
-    if(tag->encoded_type_info_size > 0
-       && (tag->encoded_type_info[0] == CIP_DATA_TYPE_STRING || tag->encoded_type_info[0] == CIP_DATA_TYPE_SHORT_STRING)) {
-        return false;
-    }
 
-    return true;
+/* each element is a count and that many characters, so its size changes with its text. */
+static bool is_counted_string(ab_tag_p tag) {
+    if(tag->elem_type == AB_TYPE_STRING || tag->elem_type == AB_TYPE_SHORT_STRING) { return true; }
+
+    return tag->encoded_type_info_size > 0
+           && (tag->encoded_type_info[0] == CIP_DATA_TYPE_STRING || tag->encoded_type_info[0] == CIP_DATA_TYPE_SHORT_STRING);
+}
+
+
+/*
+ * The most data a read of the whole tag can return: the size the last read found or, for strings,
+ * whose text can have grown since, the most their type can hold.
+ */
+static int max_read_data_size(ab_tag_p tag) {
+    int64_t type_max = is_counted_string(tag) ? max_reply_data_size(tag) : 0;
+
+    return (type_max > tag->size) ? (int)type_max : tag->size;
 }
 
 

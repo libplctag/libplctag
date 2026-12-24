@@ -38,6 +38,9 @@
  * must not wait for ever; it returns PLCTAG_ERR_NOT_FOUND once the tag is gone.  Checked with
  * the destroy coming from plc_tag_destroy() on a third thread, and from plc_tag_shutdown().
  *
+ * Before that: the lock is recursive, only its owner can unlock it, and it passes to the waiter
+ * at the last unlock.
+ *
  * A waiter still stuck after WAIT_MS is reported and the test stops.  Nothing here needs a PLC.
  */
 
@@ -86,6 +89,49 @@ static void *destroyer(void *arg) {
     plc_tag_destroy(the_tag);
 
     return NULL;
+}
+
+
+/* unlocks a tag another thread holds, locks it once that thread is done, and unlocks it. */
+static void *next_owner(void *arg) {
+    (void)arg;
+
+    check(plc_tag_unlock(the_tag) == PLCTAG_ERR_MUTEX_UNLOCK, "another thread cannot unlock it");
+    compat_atomic_store_int32(&waiter_started, 1);
+    compat_atomic_store_int32(&waiter_rc, plc_tag_lock(the_tag));
+    compat_atomic_store_int32(&waiter_done, 1);
+    check(plc_tag_unlock(the_tag) == PLCTAG_STATUS_OK, "the new owner unlocks it");
+
+    return NULL;
+}
+
+
+static void test_owner(void) {
+    compat_thread_t thread;
+
+    printf("a lock taken twice passes to the waiting thread at the second unlock\n");
+
+    the_tag = plc_tag_create(SYSTEM_TAG, 1000);
+    check(the_tag > 0, "system tag created");
+    if(the_tag <= 0) { return; }
+
+    check(plc_tag_unlock(the_tag) == PLCTAG_ERR_MUTEX_UNLOCK, "a tag that is not locked cannot be unlocked");
+    check(plc_tag_lock(the_tag) == PLCTAG_STATUS_OK, "this thread locks it");
+    check(plc_tag_lock(the_tag) == PLCTAG_STATUS_OK, "this thread locks it again");
+
+    compat_thread_create(&thread, next_owner, NULL);
+    while(!compat_atomic_load_int32(&waiter_started)) { compat_sleep_ms(1, NULL); }
+
+    check(plc_tag_unlock(the_tag) == PLCTAG_STATUS_OK, "the first unlock");
+    compat_sleep_ms(100, NULL);
+    check(!compat_atomic_load_int32(&waiter_done), "the other thread still waits");
+    check(plc_tag_unlock(the_tag) == PLCTAG_STATUS_OK, "the second unlock");
+
+    compat_thread_join(thread, NULL);
+    check(compat_atomic_load_int32(&waiter_rc) == PLCTAG_STATUS_OK, "the other thread got the lock");
+    check(plc_tag_unlock(the_tag) == PLCTAG_ERR_MUTEX_UNLOCK, "this thread no longer holds it");
+
+    plc_tag_destroy(the_tag);
 }
 
 
@@ -142,6 +188,7 @@ int main(void) {
         return 1;
     }
 
+    test_owner();
     run(false);
     run(true);
 

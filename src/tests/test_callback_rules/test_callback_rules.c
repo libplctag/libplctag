@@ -236,6 +236,7 @@ static void test_waiting_calls_from_callback(void) {
  *************************************************************************************************/
 
 static compat_atomic_int32_t logger_armed = {0};       /* 1: the next log line is the one to hold */
+static compat_atomic_int32_t logger_claims = {0};      /* log lines since then; the first one is held */
 static compat_atomic_int32_t logger_holding = {0};     /* the callback is in flight and waiting */
 static compat_atomic_int32_t unregister_started = {0}; /* another thread has called unregister */
 static compat_atomic_int32_t logger_done = {0};        /* the callback returned */
@@ -253,10 +254,7 @@ static void hold_logger(int32_t tag_id, int debug_level, const char *message) {
     (void)message;
 
     /* the first line after arming claims the hold (the add returns the old value). */
-    if(compat_atomic_add_int32(&logger_armed, -1) != 1) {
-        compat_atomic_add_int32(&logger_armed, 1);
-        return;
-    }
+    if(!compat_atomic_load_int32(&logger_armed) || compat_atomic_add_int32(&logger_claims, 1) != 0) { return; }
 
     compat_atomic_store_int32(&logger_holding, 1);
 

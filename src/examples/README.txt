@@ -27,7 +27,7 @@ async.c         Create many tags and read them all at once, with a callback repo
                 create and read ends.  The tag string has a %d that is replaced by 0, 1, 2 ...
                 --count=N sets how many tags (default 10).
 
-multithread.c   Threads that read, change and write one tag, kept apart with plc_tag_lock().
+multithread.c   Threads that read, change and write one tag, kept apart with a mutex.
                 --threads=N sets how many (default 4).  Runs until ^C, or for --seconds=S.  It
                 exits with 1 if any operation failed.  The tag must be one 2- or 4-byte integer.
                 Add read_cache_ms=100 to the tag string to see what a read cache saves.

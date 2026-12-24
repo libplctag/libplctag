@@ -647,10 +647,6 @@ void modbus_tag_destructor(void *tag_arg) {
         mutex_destroy(&(tag->api_mutex));
     }
 
-    if(tag->ext_mutex.initialized) {
-        mutex_destroy(&(tag->ext_mutex));
-    }
-
     if(tag->tag_cond_wait) {
         cond_destroy(&(tag->tag_cond_wait));
         tag->tag_cond_wait = NULL;
@@ -4530,9 +4526,6 @@ static void mb_connection_tag_destructor(void *ptr) {
         dt->plc = NULL;
     }
 
-    if(dt->ext_mutex.initialized) {
-        mutex_destroy(&dt->ext_mutex);
-    }
     if(dt->api_mutex.initialized) {
         mutex_destroy(&dt->api_mutex);
     }

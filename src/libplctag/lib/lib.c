@@ -687,12 +687,6 @@ int plc_tag_generic_init_tag(plc_tag_p tag, attr attribs,
         return PLCTAG_ERR_OUT_OF_BOUNDS;
     }
 
-    rc = mutex_init(&(tag->ext_mutex));
-    if(rc != PLCTAG_STATUS_OK) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Unable to create tag external mutex!");
-        return PLCTAG_ERR_CREATE;
-    }
-
     rc = mutex_init(&(tag->api_mutex));
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Unable to create tag API mutex!");
@@ -1782,7 +1776,7 @@ LIB_EXPORT int32_t plc_tag_shutdown(void) {
  * Do not do any operations in the callback that block for any significant time.   This will cause library
  * performance to be poor or even to start failing!
  *
- * When the callback is called with the PLCTAG_EVENT_DESTROY_STARTED, do not call any tag functions.  It is
+ * When the callback is called with the PLCTAG_EVENT_DESTROYED, do not call any tag functions.  It is
  * not guaranteed that they will work and they will possibly hang or fail.
  *
  * Return values:
@@ -1845,7 +1839,7 @@ LIB_EXPORT int plc_tag_register_callback(int32_t tag_id, tag_callback_func callb
  * Do not do any operations in the callback that block for any significant time.   This will cause library
  * performance to be poor or even to start failing!
  *
- * When the callback is called with the PLCTAG_EVENT_DESTROY_STARTED, do not call any tag functions.  It is
+ * When the callback is called with the PLCTAG_EVENT_DESTROYED, do not call any tag functions.  It is
  * not guaranteed that they will work and they will possibly hang or fail.
  *
  * Return values:
@@ -1919,6 +1913,10 @@ LIB_EXPORT int plc_tag_unregister_callback(int32_t tag_id) {
             rc = PLCTAG_STATUS_OK;
             tag->callback = NULL;
             tag->userdata = NULL;
+
+            /* the events not delivered yet, a CREATED included, are not for the next callback. */
+            tag->event_count = 0;
+            tag->event_creation_complete = 0;
         } else {
             rc = PLCTAG_ERR_NOT_FOUND;
         }
@@ -2019,7 +2017,7 @@ LIB_EXPORT int plc_tag_lock(int32_t id) {
      * never be unlocked (that thread's plc_tag_unlock() no longer finds it), so a waiter that
      * kept one reference for the whole wait would wait for ever and keep the tag alive.  Each
      * try takes and drops its own reference, and the wait ends with PLCTAG_ERR_NOT_FOUND once
-     * the tag is gone.  ext_mutex is only try-locked, never waited on, under api_mutex.
+     * the tag is gone.
      */
     do {
         plc_tag_p tag = lookup_tag(id);
@@ -2036,23 +2034,28 @@ LIB_EXPORT int plc_tag_lock(int32_t id) {
                 break;
             }
 
-            rc = mutex_try_lock(&tag->ext_mutex);
-            if(rc == PLCTAG_STATUS_OK) { tag->ext_lock_count++; }
+            /* the owner can lock it again. */
+            if(tag->ext_lock_count == 0 || tag->ext_lock_owner == debug_get_thread_id()) {
+                tag->ext_lock_owner = debug_get_thread_id();
+                tag->ext_lock_count++;
+                rc = PLCTAG_STATUS_OK;
+            } else {
+                rc = PLCTAG_ERR_MUTEX_LOCK;
+            }
         }
 
         rc_dec(tag);
 
-        /* if the mutex is already locked then we get a mutex lock error. */
         if(rc == PLCTAG_ERR_MUTEX_LOCK) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "Mutex already locked, wait and retry.");
+            pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "Tag already locked, wait and retry.");
             sleep_ms(10);
         }
     } while(rc == PLCTAG_ERR_MUTEX_LOCK);
 
     if(rc == PLCTAG_STATUS_OK) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "External mutex locked.");
+        pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "Tag locked.");
     } else {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Error %s trying to lock external mutex!", plc_tag_decode_error(rc));
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Error %s trying to lock the tag!", plc_tag_decode_error(rc));
     }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, id, "Done.");
@@ -2080,8 +2083,12 @@ LIB_EXPORT int plc_tag_unlock(int32_t id) {
     }
 
     critical_block(&tag->api_mutex) {
-        rc = mutex_unlock(&tag->ext_mutex);
-        if(rc == PLCTAG_STATUS_OK && tag->ext_lock_count > 0) { tag->ext_lock_count--; }
+        if(tag->ext_lock_count > 0 && tag->ext_lock_owner == debug_get_thread_id()) {
+            tag->ext_lock_count--;
+        } else {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "This thread does not hold the lock!");
+            rc = PLCTAG_ERR_MUTEX_UNLOCK;
+        }
     }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);

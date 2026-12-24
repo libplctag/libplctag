@@ -33,16 +33,20 @@
 
 
 /*
- * Two tags on one array of packed (variable-length) strings, as on a Micro800 or an Omron NJ/NX.
- * The writer sets new strings, which changes the array's size, and writes them.  The reader,
- * a separate tag, then reads the array: its size must follow the change, up and down, and its
+ * Tags on one array of packed (variable-length) strings, as on a Micro800 or an Omron NJ/NX.
+ * The writer sets new strings, which changes the array's size, and writes them.  The readers,
+ * separate tags, then read the array: their size must follow the change, up and down, and their
  * strings and bytes must match what the writer wrote.  A reader that kept its old size would
  * show stale bytes at its end after the array shrinks.
  *
+ * The readers read at the same time, so on an Omron their requests are packed.  An Omron fails a
+ * read whose reply does not fit in the packed reply, so strings that grew must not overfill it.
+ *
  * Usage: test_string_size_change --tag=<attribs of a packed string array, with elem_count>
- * The writer gets &allow_field_resize=1 added; the reader uses the attributes as given.
+ * The writer gets &allow_field_resize=1 added; the readers use the attributes as given.
  */
 
+#include "compat_utils.h"
 #include <inttypes.h>
 #include <libplctag/lib/libplctag.h>
 #include <stdbool.h>
@@ -55,6 +59,7 @@
 #define REQUIRED_VERSION 2, 5, 5
 #define DATA_TIMEOUT_MS (5000)
 #define MAX_ELEMS (16)
+#define NUM_READERS (32)
 #define MAX_STR (64)
 #define MAX_TAG_BYTES (2048)
 #define MAX_ATTRIBS (1024)
@@ -90,36 +95,22 @@ static void expected_string(int round, int index, char *buf) {
 }
 
 
-static void run_round(int32_t writer, int32_t reader, int elems, int round) {
+/* wait for the reader's read to end, then compare its data with the writer's. */
+static void check_reader(int32_t writer, int32_t reader, int elems, int round) {
     char want[MAX_STR + 1];
     char got[MAX_STR + 1];
     uint8_t writer_bytes[MAX_TAG_BYTES];
     uint8_t reader_bytes[MAX_TAG_BYTES];
-    int rc = PLCTAG_STATUS_OK;
+    int64_t end_time = compat_time_ms() + DATA_TIMEOUT_MS;
+    int rc = plc_tag_status(reader);
     int writer_size = 0;
     int reader_size = 0;
 
-    /* set the elements in order: each set moves the ones after it. */
-    for(int i = 0; i < elems; i++) {
-        int offset = string_offset(writer, i);
-
-        expected_string(round, i % 4, want);
-        rc = (offset < 0) ? offset : plc_tag_set_string(writer, offset, want);
-        if(rc != PLCTAG_STATUS_OK) {
-            printf("FAIL: round %d: setting element %d returned %s.\n", round, i, plc_tag_decode_error(rc));
-            failures++;
-            return;
-        }
+    while(rc == PLCTAG_STATUS_PENDING && compat_time_ms() < end_time) {
+        compat_sleep_ms(1, NULL);
+        rc = plc_tag_status(reader);
     }
 
-    rc = plc_tag_write(writer, DATA_TIMEOUT_MS);
-    if(rc != PLCTAG_STATUS_OK) {
-        printf("FAIL: round %d: write returned %s.\n", round, plc_tag_decode_error(rc));
-        failures++;
-        return;
-    }
-
-    rc = plc_tag_read(reader, DATA_TIMEOUT_MS);
     if(rc != PLCTAG_STATUS_OK) {
         printf("FAIL: round %d: read returned %s.\n", round, plc_tag_decode_error(rc));
         failures++;
@@ -128,7 +119,6 @@ static void run_round(int32_t writer, int32_t reader, int elems, int round) {
 
     writer_size = plc_tag_get_size(writer);
     reader_size = plc_tag_get_size(reader);
-    printf("round %d: writer %d bytes, reader %d bytes.\n", round, writer_size, reader_size);
 
     if(writer_size != reader_size || writer_size > MAX_TAG_BYTES) {
         printf("FAIL: round %d: the reader has %d bytes, the writer %d.\n", round, reader_size, writer_size);
@@ -156,11 +146,40 @@ static void run_round(int32_t writer, int32_t reader, int elems, int round) {
 }
 
 
+static void run_round(int32_t writer, int32_t *readers, int elems, int round) {
+    char want[MAX_STR + 1];
+    int rc = PLCTAG_STATUS_OK;
+
+    /* set the elements in order: each set moves the ones after it. */
+    for(int i = 0; i < elems; i++) {
+        int offset = string_offset(writer, i);
+
+        expected_string(round, i % 4, want);
+        rc = (offset < 0) ? offset : plc_tag_set_string(writer, offset, want);
+        if(rc != PLCTAG_STATUS_OK) {
+            printf("FAIL: round %d: setting element %d returned %s.\n", round, i, plc_tag_decode_error(rc));
+            failures++;
+            return;
+        }
+    }
+
+    rc = plc_tag_write(writer, DATA_TIMEOUT_MS);
+    if(rc != PLCTAG_STATUS_OK) {
+        printf("FAIL: round %d: write returned %s.\n", round, plc_tag_decode_error(rc));
+        failures++;
+        return;
+    }
+
+    for(int i = 0; i < NUM_READERS; i++) { plc_tag_read(readers[i], 0); }
+    for(int i = 0; i < NUM_READERS; i++) { check_reader(writer, readers[i], elems, round); }
+}
+
+
 int main(int argc, char **argv) {
     const char *tag_attribs = NULL;
     char writer_attribs[MAX_ATTRIBS];
     int32_t writer = 0;
-    int32_t reader = 0;
+    int32_t readers[NUM_READERS] = {0};
     int elems = 0;
 
     for(int i = 1; i < argc; i++) {
@@ -180,22 +199,29 @@ int main(int argc, char **argv) {
     snprintf(writer_attribs, sizeof(writer_attribs), "%s&allow_field_resize=1", tag_attribs);
 
     writer = plc_tag_create(writer_attribs, DATA_TIMEOUT_MS);
-    reader = plc_tag_create(tag_attribs, DATA_TIMEOUT_MS);
-    if(writer < 0 || reader < 0) {
-        fprintf(stderr, "ERROR: create failed: writer %s, reader %s.\n", plc_tag_decode_error(writer), plc_tag_decode_error(reader));
+    if(writer < 0) {
+        fprintf(stderr, "ERROR: create of the writer failed: %s.\n", plc_tag_decode_error(writer));
         return 1;
     }
 
-    elems = plc_tag_get_int_attribute(reader, "elem_count", 0);
+    for(int i = 0; i < NUM_READERS; i++) {
+        readers[i] = plc_tag_create(tag_attribs, DATA_TIMEOUT_MS);
+        if(readers[i] < 0) {
+            fprintf(stderr, "ERROR: create of reader %d failed: %s.\n", i, plc_tag_decode_error(readers[i]));
+            return 1;
+        }
+    }
+
+    elems = plc_tag_get_int_attribute(writer, "elem_count", 0);
     if(elems < 1 || elems > MAX_ELEMS) {
         fprintf(stderr, "ERROR: elem_count %d is not 1 to %d.\n", elems, MAX_ELEMS);
         return 1;
     }
 
-    for(int round = 0; round < (int)(sizeof(rounds) / sizeof(rounds[0])); round++) { run_round(writer, reader, elems, round); }
+    for(int round = 0; round < (int)(sizeof(rounds) / sizeof(rounds[0])); round++) { run_round(writer, readers, elems, round); }
 
     plc_tag_destroy(writer);
-    plc_tag_destroy(reader);
+    for(int i = 0; i < NUM_READERS; i++) { plc_tag_destroy(readers[i]); }
     plc_tag_shutdown();
 
     printf("%s: %d failure(s).\n", failures ? "FAILED" : "PASSED", failures);

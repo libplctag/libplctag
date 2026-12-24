@@ -476,6 +476,45 @@ static void test_idle_abort_and_late_callback(void) {
 }
 
 
+/* its READ_STARTED callback queues a READ_COMPLETED, then gives the tag another callback. */
+static void swap_callback(int32_t tag_id, int event, int status, void *userdata) {
+    (void)status;
+
+    if(event != RS) { return; }
+
+    plc_tag_abort(tag_id);
+    check(plc_tag_unregister_callback(tag_id) == PLCTAG_STATUS_OK, "unregister in the callback");
+    check(plc_tag_register_callback_ex(tag_id, tag_callback, userdata) == PLCTAG_STATUS_OK, "register another one");
+}
+
+
+/* events not delivered when a callback is unregistered are dropped, not given to the next one. */
+static void test_unregister_drops_events(void) {
+    const event_t expected[] = {{RS, PLCTAG_STATUS_OK}, {RC, PLCTAG_STATUS_OK}};
+    recorder_t rec;
+    int32_t tag = 0;
+
+    printf("system tag: a new callback gets no event raised for the one before it\n");
+
+    recorder_init(&rec);
+
+    tag = plc_tag_create_ex(VERSION_TAG, swap_callback, &rec, WAIT_MS);
+    check(tag > 0, "create");
+    if(tag <= 0) { return; }
+
+    check(plc_tag_read(tag, 0) == PLCTAG_ERR_ABORT, "read aborted from READ_STARTED returns ABORT");
+    wait_events(&rec, 0, 50);
+    check_events(&rec, NULL, 0, "the new callback, after the aborted read");
+
+    recorder_reset(&rec);
+    check(plc_tag_read(tag, WAIT_MS) == PLCTAG_STATUS_OK, "read returns OK");
+    wait_events(&rec, 2, 50);
+    check_events(&rec, expected, 2, "the new callback, for its own read");
+
+    plc_tag_destroy(tag);
+}
+
+
 /* Set auto_sync_read_ms and auto_sync_write_ms on a live tag and check what each set returns. */
 static void check_auto_sync_set(const char *what, const char *attrs, int32_t read_rc, int32_t write_rc) {
     int32_t tag = plc_tag_create(attrs, 5000);
@@ -501,6 +540,12 @@ static void count_tickler_wakes(int32_t tag_id, int debug_level, const char *mes
 /* An idle library wakes its tickler thread about 10 times a second; a read time left in the past makes that 100. */
 static void check_tickler_idles(void) {
     int old_level = plc_tag_get_int_attribute(0, "debug", PLCTAG_DEBUG_NONE);
+
+    /* release builds leave out the log line this counts. */
+    if(PLCTAG_COMPILE_DEBUG_LEVEL < PLCTAG_DEBUG_DETAIL) {
+        printf("  skip: the tickler thread idles beside the tag\n");
+        return;
+    }
 
     compat_sleep_ms(200, NULL);
     compat_atomic_store_int32(&tickler_wakes, 0);
@@ -1467,6 +1512,7 @@ int main(int argc, char **argv) {
     test_refusals();
     test_system_auto_sync_unsupported();
     test_idle_abort_and_late_callback();
+    test_unregister_drops_events();
 
     if(gateway) {
         test_timed_create_failures(gateway);

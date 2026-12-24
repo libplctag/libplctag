@@ -268,7 +268,6 @@ typedef void (*tag_extended_callback_func)(int32_t tag_id, int event, int status
     int64_t read_cache_expire;               \
     int64_t read_cache_ms;                   \
     mutex_t api_mutex;                       \
-    mutex_t ext_mutex;                       \
     tag_byte_order_t *byte_order;            \
     tag_extended_callback_func callback;     \
     /* the tag's connection (CIP session or Modbus PLC), NULL if it has none.  The protocol's   \
@@ -320,8 +319,10 @@ typedef void (*tag_extended_callback_func)(int32_t tag_id, int event, int status
     uint8_t event_head;  /* next to deliver */ \
     /* created with find_or_create_tag=1. */ \
     bool find_or_create_tag;                 \
-    /* plc_tag_lock() calls not yet unlocked (ext_mutex is recursive).  Under api_mutex. */ \
+    /* plc_tag_lock() calls not yet unlocked, and the thread that made them.  Not an OS mutex: a locked tag can \
+     * be destroyed, and a locked mutex cannot.  Under api_mutex. */ \
     uint32_t ext_lock_count;                 \
+    uint32_t ext_lock_owner;                 \
     int8_t last_read_rc;                     \
     int8_t last_write_rc;                    \
     int8_t status;                           \

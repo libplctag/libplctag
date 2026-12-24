@@ -204,8 +204,6 @@ static void system_tag_destroy(void *tag_arg) {
 
     if(!tag) { return; }
 
-    if(ptag->ext_mutex.initialized) { mutex_destroy(&ptag->ext_mutex); }
-
     if(ptag->api_mutex.initialized) { mutex_destroy(&ptag->api_mutex); }
 
     if(ptag->tag_cond_wait) { cond_destroy(&ptag->tag_cond_wait); }

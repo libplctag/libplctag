@@ -1096,10 +1096,6 @@ void ab_tag_destroy(void *tag_arg) {
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "No session pointer!");
     }
 
-    if(tag->ext_mutex.initialized) {
-        mutex_destroy(&(tag->ext_mutex));
-    }
-
     if(tag->api_mutex.initialized) {
         mutex_destroy(&(tag->api_mutex));
     }

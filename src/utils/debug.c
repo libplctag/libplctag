@@ -170,7 +170,7 @@ int debug_module_get_level(debug_module_t module) {
 }
 
 
-static uint32_t get_thread_id(void) {
+extern uint32_t debug_get_thread_id(void) {
     if(!this_thread_num) {
         spin_block(&thread_num_lock) {
             this_thread_num = thread_num;
@@ -296,7 +296,7 @@ extern void pdebug_impl(const char *func, int line_num, int debug_level, debug_m
     // NOLINTNEXTLINE
     snprintf(prefix, sizeof(prefix), "%04d-%02d-%02d %02d:%02d:%02d.%06d thread(%u) tag(%" PRId32 ") [%s] %s %s:%d %s\n",
              t.tm_year + 1900, t.tm_mon + 1, /* month is 0-11? */
-             t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, remainder_us, get_thread_id(), tag_id, module_name,
+             t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, remainder_us, debug_get_thread_id(), tag_id, module_name,
              debug_level_name[debug_level], func, line_num, templ);
 
     /* make sure it is zero terminated */

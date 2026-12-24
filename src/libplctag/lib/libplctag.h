@@ -535,6 +535,8 @@ LIB_EXPORT int plc_tag_unregister_logger(void);
 /*
  * plc_tag_lock
  *
+ * Deprecated.  In new code, put a lock of your own, such as a mutex, around the calls that belong together.
+ *
  * Lock the tag against use by other threads.  Because operations on a tag are
  * very much asynchronous, actions like getting and extracting the data from
  * a tag take more than one API call.  If more than one thread is using the same tag,
@@ -558,6 +560,8 @@ LIB_EXPORT int plc_tag_lock(int32_t tag);
 
 /*
  * plc_tag_unlock
+ *
+ * Deprecated, see plc_tag_lock().
  *
  * The opposite action of plc_tag_unlock.  This allows other threads to access the
  * tag.
