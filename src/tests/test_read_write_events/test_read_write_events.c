@@ -1108,6 +1108,7 @@ static void wait_read_end(recorder_t *rec) {
 
 /* The automatic reads of a tag go on after a write, a refused write, an abort and an automatic write. */
 static void test_auto_reads_go_on(const char *what, const char *base) {
+    const event_t refused[] = {{RS, PLCTAG_STATUS_OK}, {WS, PLCTAG_ERR_BUSY}, {RC, PLCTAG_STATUS_OK}};
     const event_t reads[] = {{RS, PLCTAG_STATUS_OK}, {RC, PLCTAG_STATUS_OK}, {RS, PLCTAG_STATUS_OK}, {RC, PLCTAG_STATUS_OK}};
     recorder_t rec;
     char attrs[256];
@@ -1127,11 +1128,12 @@ static void test_auto_reads_go_on(const char *what, const char *base) {
         wait_events(&rec, 4, 0);
         check_events_impl(&rec, reads, 4, true, "automatic reads after plc_tag_write()");
 
-        /* the next read has started, and its reply takes SERVER_DELAY_MS.  Then wait until that read is over. */
+        /* the next read has started, and its reply takes SERVER_DELAY_MS. */
         recorder_reset(&rec);
         wait_events(&rec, 1, 0);
         check(plc_tag_write(tag, WAIT_MS) == PLCTAG_ERR_BUSY, "plc_tag_write() during an automatic read is refused");
-        compat_sleep_ms(SERVER_DELAY_MS + 200, NULL);
+        wait_events(&rec, 3, 0);
+        check_events_impl(&rec, refused, 3, true, "the automatic read is not disturbed");
         recorder_reset(&rec);
         wait_events(&rec, 4, 0);
         check_events_impl(&rec, reads, 4, true, "automatic reads after a refused plc_tag_write()");
@@ -1168,6 +1170,7 @@ static void test_auto_reads_go_on(const char *what, const char *base) {
 
 /* The data of an automatic write reaches the PLC whatever happens while that write waits, and reads work after it. */
 static void test_auto_write_not_lost(const char *what, const char *base) {
+    const event_t once[] = {{WS, PLCTAG_STATUS_OK}, {WC, PLCTAG_STATUS_OK}, {RS, PLCTAG_STATUS_OK}, {RC, PLCTAG_STATUS_OK}};
     recorder_t rec;
     char attrs[256];
     int32_t tag = 0;
@@ -1187,11 +1190,13 @@ static void test_auto_write_not_lost(const char *what, const char *base) {
     if(tag > 0 && other > 0) {
         value = plc_tag_get_int16(tag, 0);
 
+        recorder_reset(&rec);
         plc_tag_set_int16(tag, 0, ++value);
         check(plc_tag_write(tag, WAIT_MS) == PLCTAG_STATUS_OK, "plc_tag_write() while an automatic write waits");
+        check(plc_tag_read(tag, WAIT_MS) == PLCTAG_STATUS_OK, "a read right after it");
         check(plc_tag_read(other, WAIT_MS) == PLCTAG_STATUS_OK && plc_tag_get_int16(other, 0) == value, "it wrote the data");
         compat_sleep_ms(1000 + SETTLE_MS, NULL);
-        check(plc_tag_read(tag, WAIT_MS) == PLCTAG_STATUS_OK, "a read after it");
+        check_events(&rec, once, 4, "the data is written once");
 
         plc_tag_set_int16(tag, 0, ++value);
         check(plc_tag_abort(tag) == PLCTAG_STATUS_OK, "plc_tag_abort() while an automatic write waits");
@@ -1213,6 +1218,73 @@ static void test_auto_write_not_lost(const char *what, const char *base) {
     }
 
     if(tag > 0) { plc_tag_destroy(tag); }
+    if(other > 0) { plc_tag_destroy(other); }
+}
+
+
+/* Modbus: a refused call leaves an automatic read or write that takes several requests alone. */
+static void test_modbus_long_auto_ops(const char *gateway) {
+    enum { NUM_REGS = 300 };
+    const event_t write_refused[] = {
+        {WS, PLCTAG_STATUS_OK}, {WS, PLCTAG_ERR_BUSY}, {RS, PLCTAG_ERR_BUSY}, {WC, PLCTAG_STATUS_OK}};
+    const event_t read_refused[] = {{RS, PLCTAG_STATUS_OK}, {WS, PLCTAG_ERR_BUSY}, {RC, PLCTAG_STATUS_OK}};
+    recorder_t rec;
+    char base[128];
+    char attrs[256];
+    int32_t tag = 0;
+    int32_t other = 0;
+    int32_t written = 0;
+    int16_t value = 0;
+
+    printf("slow Modbus PLC: a refused call during a long automatic write or read\n");
+
+    snprintf(base, sizeof(base), "protocol=modbus-tcp&gateway=%s&path=0&elem_count=%d&name=hr400", gateway, (int)NUM_REGS);
+    other = plc_tag_create(base, WAIT_MS);
+    check(other > 0, "second tag on the same registers");
+
+    snprintf(attrs, sizeof(attrs), "%s&auto_sync_write_ms=50", base);
+    recorder_init(&rec);
+    tag = create(attrs, &rec, WAIT_MS);
+
+    if(tag > 0 && other > 0) {
+        value = (int16_t)(plc_tag_get_int16(tag, 0) + 1);
+
+        recorder_reset(&rec);
+        for(int32_t i = 0; i < NUM_REGS; i++) { plc_tag_set_int16(tag, i * 2, value); }
+
+        /* each request takes SERVER_DELAY_MS, so the second one is in flight. */
+        wait_events(&rec, 1, SERVER_DELAY_MS + 200);
+        check(plc_tag_write(tag, WAIT_MS) == PLCTAG_ERR_BUSY, "plc_tag_write() during the write is refused");
+        check(plc_tag_read(tag, WAIT_MS) == PLCTAG_ERR_BUSY, "plc_tag_read() during the write is refused");
+        wait_events(&rec, 4, SETTLE_MS);
+        check_events(&rec, write_refused, 4, "the automatic write is not disturbed");
+
+        check(plc_tag_read(other, WAIT_MS) == PLCTAG_STATUS_OK, "read by the second tag");
+        for(int32_t i = 0; i < NUM_REGS; i++) { written += (plc_tag_get_int16(other, i * 2) == value) ? 1 : 0; }
+        printf("    %d of %d registers written\n", (int)written, (int)NUM_REGS);
+        check(written == NUM_REGS, "every register was written");
+    }
+
+    if(tag > 0) { plc_tag_destroy(tag); }
+
+    /* also when automatic reads are turned off part way: the read has started, so it ends as one. */
+    snprintf(attrs, sizeof(attrs), "%s&auto_sync_read_ms=2500", base);
+    recorder_init(&rec);
+    tag = create(attrs, &rec, WAIT_MS);
+
+    if(tag > 0) {
+        wait_read_end(&rec);
+        recorder_reset(&rec);
+        wait_events(&rec, 1, 0);
+        check(plc_tag_set_int_attribute(tag, "auto_sync_read_ms", 0) == PLCTAG_STATUS_OK, "automatic reads turned off");
+        compat_sleep_ms(SERVER_DELAY_MS + 200, NULL);
+        check(plc_tag_write(tag, WAIT_MS) == PLCTAG_ERR_BUSY, "plc_tag_write() during the read is refused");
+        wait_events(&rec, 3, SETTLE_MS);
+        check_events(&rec, read_refused, 3, "the automatic read is not disturbed");
+
+        plc_tag_destroy(tag);
+    }
+
     if(other > 0) { plc_tag_destroy(other); }
 }
 
@@ -1425,6 +1497,7 @@ int main(int argc, char **argv) {
         test_auto_reads_go_on("slow Modbus PLC", base);
         test_auto_write_not_lost("slow Modbus PLC", base);
         test_modbus_auto_write_read_only(modbus_gateway);
+        test_modbus_long_auto_ops(modbus_gateway);
         test_auto_read_destroy("slow Modbus PLC", base);
         test_modbus_auto_read_off(modbus_gateway);
         test_modbus_auto_sync_unsupported(modbus_gateway);

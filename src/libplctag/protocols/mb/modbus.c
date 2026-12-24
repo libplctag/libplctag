@@ -1981,8 +1981,9 @@ static int tag_op_read_request_unsafe(modbus_plc_p plc, modbus_tag_p tag) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Incremented request count to %" PRId32 "/%d.",
                atomic_get_int32(&plc->pending_request_count), plc->max_requests_in_flight);
 
-        /* plc_tag_read() sets read_in_flight; the create-time read has neither. */
-        bool auto_read = tag->auto_sync_read_ms > 0 && !tag->read_in_flight;
+        /* plc_tag_read() sets read_in_flight; the create-time read has neither.  An automatic read that has started
+         * stays one when they are turned off. */
+        bool auto_read = !tag->read_in_flight && (tag->auto_sync_read_ms > 0 || tag_op_get(tag) == TAG_OP_AUTO_READ_REQUEST);
         bool raise_started = auto_read && tag_op_get(tag) != TAG_OP_AUTO_READ_REQUEST;
 
         /* Flip to RESPONSE state in-place (no movement in active_tags required). */
@@ -4705,7 +4706,15 @@ extern void mb_teardown(void) {
 /* op is read without a lock by mb_tag_status_unsafe() and the handler's scans, so every access is atomic. */
 static tag_op_type_t tag_op_get(modbus_tag_p tag) { return (tag_op_type_t)atomic_get_int32(&tag->op); }
 
-static void tag_op_set(modbus_tag_p tag, tag_op_type_t op) { atomic_set_int32(&tag->op, (int32_t)op); }
+/* Hold the tag's api_mutex, or the tag is not published yet. */
+static void tag_op_set(modbus_tag_p tag, tag_op_type_t op) {
+    atomic_set_int32(&tag->op, (int32_t)op);
+
+    tag->auto_op_in_flight = (op == TAG_OP_AUTO_READ_REQUEST || op == TAG_OP_AUTO_READ_RESPONSE || op == TAG_OP_AUTO_WRITE_REQUEST
+                              || op == TAG_OP_AUTO_WRITE_RESPONSE)
+                                 ? 1
+                                 : 0;
+}
 
 /* a request is on the wire for this state. */
 static bool op_is_response(tag_op_type_t op) {

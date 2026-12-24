@@ -326,6 +326,9 @@ typedef void (*tag_extended_callback_func)(int32_t tag_id, int event, int status
     int8_t last_write_rc;                    \
     int8_t status;                           \
     uint8_t allow_field_resize : 1;          \
+    /* a protocol that starts its own automatic reads and writes has one running: read_in_flight and \
+     * write_in_flight are not set for those. */ \
+    uint8_t auto_op_in_flight : 1;           \
     /* holds PLC data, so destroy_idle_sec applies. */ \
     uint8_t can_auto_destroy : 1;            \
     /* CREATED is queued and not yet delivered. */ \

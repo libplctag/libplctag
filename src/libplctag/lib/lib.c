@@ -2345,7 +2345,7 @@ LIB_EXPORT int plc_tag_read(int32_t id, int timeout) {
             /* refused, not aborted: an abort would fail the create for good. */
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "The tag's create has not finished!");
             rc = PLCTAG_ERR_BUSY;
-        } else if(tag->read_in_flight || tag->write_in_flight) {
+        } else if(tag->read_in_flight || tag->write_in_flight || tag->auto_op_in_flight) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "An operation is already in flight!");
             rc = PLCTAG_ERR_BUSY;
         } else if(tag->tag_is_dirty) {
@@ -2594,7 +2594,7 @@ LIB_EXPORT int plc_tag_write(int32_t id, int timeout) {
             /* refused, not aborted: an abort would fail the create for good. */
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "The tag's create has not finished!");
             rc = PLCTAG_ERR_BUSY;
-        } else if(tag->read_in_flight || tag->write_in_flight) {
+        } else if(tag->read_in_flight || tag->write_in_flight || tag->auto_op_in_flight) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag already has an operation in flight!");
             rc = PLCTAG_ERR_BUSY;
         } else if(!tag->vtable || !tag->vtable->write) {
@@ -2633,6 +2633,12 @@ LIB_EXPORT int plc_tag_write(int32_t id, int timeout) {
 
         /* the protocol implementation does not do the timeout. */
         rc = tag->vtable->write(tag);
+
+        /* it sends the data that waited for an automatic write. */
+        if(rc == PLCTAG_STATUS_OK || rc == PLCTAG_STATUS_PENDING) {
+            tag->tag_is_dirty = 0;
+            tag->auto_sync_next_write = 0;
+        }
 
         /* ended at once, or failed to start. */
         if(rc != PLCTAG_STATUS_PENDING) {
