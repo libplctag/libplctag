@@ -830,10 +830,12 @@ THREAD_FUNC(tag_tickler_func) {
                 /*
                  * wake up earlier if the next read is sooner, but only for a tag that could start it.  A tag
                  * with an operation in flight waits for the IO thread's wake when it completes; its overdue
-                 * read time would otherwise hold the tickler at its minimum wait.
+                 * read time would otherwise hold the tickler at its minimum wait.  So would the time left behind
+                 * on a tag whose automatic reads were turned off.
                  */
-                if(tag->auto_sync_next_read && tag->auto_sync_next_read < tag_tickler_wait_timeout_end && !tag->read_in_flight
-                   && !tag->write_in_flight && !tag->tag_is_dirty) {
+                if(tag->auto_sync_read_ms > 0 && tag->auto_sync_next_read
+                   && tag->auto_sync_next_read < tag_tickler_wait_timeout_end && !tag->read_in_flight && !tag->write_in_flight
+                   && !tag->tag_is_dirty) {
                     tag_tickler_wait_timeout_end = tag->auto_sync_next_read;
                 }
 
@@ -1411,6 +1413,12 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
     tag_drop_unsupported_auto_sync_unsafe(tag);
 
     destroy_idle_sec = attr_get_int(attribs, "destroy_tag_after_idle_sec", 0);
+    if(destroy_idle_sec != 0 && !tag_can_auto_destroy(tag)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id,
+               "Ignoring destroy_tag_after_idle_sec: it is not supported on this kind of tag.");
+        destroy_idle_sec = 0;
+    }
+
     if(destroy_idle_sec < 0 || (destroy_idle_sec > 0 && destroy_idle_sec < TAG_AUTO_DESTROY_MIN_SEC)) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "destroy_tag_after_idle_sec must be zero or at least %d!",
                TAG_AUTO_DESTROY_MIN_SEC);
@@ -1421,13 +1429,6 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
 
     if(destroy_idle_sec > 0 && (tag->auto_sync_read_ms > 0 || tag->auto_sync_write_ms > 0)) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "destroy_tag_after_idle_sec cannot be used with auto-sync!");
-        attr_destroy(attribs);
-        rc_dec(tag);
-        return PLCTAG_ERR_BAD_PARAM;
-    }
-
-    if(destroy_idle_sec > 0 && !tag_can_auto_destroy(tag)) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "destroy_tag_after_idle_sec cannot be used with this kind of tag!");
         attr_destroy(attribs);
         rc_dec(tag);
         return PLCTAG_ERR_BAD_PARAM;
@@ -2189,6 +2190,12 @@ extern void plc_tag_generic_auto_destroy(plc_tag_p tag) {
  * created, but tags already found by the loop are not "new". */
 static void destroy_tag_common(plc_tag_p tag) {
     int32_t tag_id = tag->tag_id;
+
+    /* no automatic read or write starts between the abort and DESTROYED: it would have no COMPLETED event. */
+    critical_block(&tag->api_mutex) {
+        tag->auto_sync_read_ms = 0;
+        tag->auto_sync_write_ms = 0;
+    }
 
     /* abort anything in flight */
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "Aborting any in-flight operations.");
@@ -4826,14 +4833,16 @@ static int inherit_byte_order(plc_tag_p tag, plc_tag_p src_tag) {
 
 
 extern void tag_drop_unsupported_auto_sync_unsafe(plc_tag_p tag) {
-    if(tag->auto_sync_read_ms > 0 && (!tag->vtable || !tag->vtable->read)) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Ignoring auto_sync_read_ms: this kind of tag cannot be read.");
+    const attr_def_t *read_def = attr_find(tag, "auto_sync_read_ms");
+    const attr_def_t *write_def = attr_find(tag, "auto_sync_write_ms");
+
+    if(tag->auto_sync_read_ms > 0 && (!tag->vtable || !tag->vtable->read || !read_def || !read_def->set_int)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Ignoring auto_sync_read_ms: not supported on this kind of tag.");
         tag->auto_sync_read_ms = 0;
-        tag->auto_sync_next_read = 0; /* a time left behind would keep the tickler at its minimum wait. */
     }
 
-    if(tag->auto_sync_write_ms > 0 && (!tag->vtable || !tag->vtable->write)) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Ignoring auto_sync_write_ms: this kind of tag cannot be written.");
+    if(tag->auto_sync_write_ms > 0 && (!tag->vtable || !tag->vtable->write || !write_def || !write_def->set_int)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Ignoring auto_sync_write_ms: not supported on this kind of tag.");
         tag->auto_sync_write_ms = 0;
     }
 }
@@ -5800,6 +5809,10 @@ int32_t create_failed(plc_tag_p tag, int32_t rc) {
         /* a create waiting in reuse_existing() reads this. */
         tag->create_done = true;
         tag->create_result = (int8_t)rc;
+
+        /* or the abort leaves the tag waiting for its next automatic read or write. */
+        tag->auto_sync_read_ms = 0;
+        tag->auto_sync_write_ms = 0;
 
         /* the vtable abort() expects the caller to hold api_mutex, and takes plc->mutex itself. */
         if(tag->vtable && tag->vtable->abort) { tag->vtable->abort(tag); }

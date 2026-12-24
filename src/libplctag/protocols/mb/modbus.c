@@ -427,6 +427,7 @@ static int mb_activate_unsafe(plc_tag_p p_tag);
 static int mb_read_start_unsafe(plc_tag_p p_tag);
 static int mb_tag_data_written_unsafe(plc_tag_p p_tag);
 static int mb_idle_changed(plc_tag_p p_tag);
+static int mb_auto_sync_changed_unsafe(plc_tag_p p_tag);
 static int mb_tag_status_unsafe(plc_tag_p p_tag);
 static int mb_tickler_unsafe(plc_tag_p p_tag);
 static int mb_write_start_unsafe(plc_tag_p p_tag);
@@ -469,9 +470,7 @@ plc_tag_p mb_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_id, 
     }
 
     if(attr_get_str(attribs, "data_format", NULL)) {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "data_format is only supported on AB/Omron @tags and @udt/N tags!");
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-        return (plc_tag_p)tag;
+        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Ignoring data_format: only @tags and @udt/N tags have it.");
     }
 
     tag->can_auto_destroy = 1;
@@ -1959,6 +1958,16 @@ static int tag_op_read_request_unsafe(modbus_plc_p plc, modbus_tag_p tag) {
         return PLCTAG_STATUS_PENDING;
     }
 
+    /* For auto-sync tags: advance auto_sync_next_read to the next future interval.
+     * Use a loop to handle the case where auto_sync_next_read is 0 or fell behind
+     * by multiple intervals (e.g., after startup or reconnect).  Before the request is
+     * built: one that cannot be built is tried again an interval later, not at once. */
+    if(tag->auto_sync_read_ms > 0) {
+        int64_t now_for_sched = time_ms();
+        if(tag->auto_sync_next_read == 0) { tag->auto_sync_next_read = now_for_sched; }
+        do { tag->auto_sync_next_read += tag->auto_sync_read_ms; } while(tag->auto_sync_next_read <= now_for_sched);
+    }
+
     /* Create the read request (this sets tag->seq_id) */
     rc = create_read_request(plc, tag);
     if(rc == PLCTAG_STATUS_OK) {
@@ -1971,17 +1980,6 @@ static int tag_op_read_request_unsafe(modbus_plc_p plc, modbus_tag_p tag) {
         critical_block(&plc->mutex) { slot_acquire_unsafe(plc, tag, tag->seq_id); }
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Incremented request count to %" PRId32 "/%d.",
                atomic_get_int32(&plc->pending_request_count), plc->max_requests_in_flight);
-
-        /* For auto-sync tags: advance auto_sync_next_read to the next future interval.
-         * Use a loop to handle the case where auto_sync_next_read is 0 or fell behind
-         * by multiple intervals (e.g., after startup or reconnect).
-         * Non-auto tags leave auto_sync_next_read untouched; tag_op_read_response_unsafe
-         * will not re-insert them into active_tags. */
-        if(tag->auto_sync_read_ms > 0) {
-            int64_t now_for_sched = time_ms();
-            if(tag->auto_sync_next_read == 0) { tag->auto_sync_next_read = now_for_sched; }
-            do { tag->auto_sync_next_read += tag->auto_sync_read_ms; } while(tag->auto_sync_next_read <= now_for_sched);
-        }
 
         /* plc_tag_read() sets read_in_flight; the create-time read has neither. */
         bool auto_read = tag->auto_sync_read_ms > 0 && !tag->read_in_flight;
@@ -2000,7 +1998,7 @@ static int tag_op_read_request_unsafe(modbus_plc_p plc, modbus_tag_p tag) {
     } else {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Error %s creating read request!", plc_tag_decode_error(rc));
 
-        /* off active_tags, or no other tag on this PLC is sent. */
+        /* no longer due, or no other tag on this PLC is sent. */
         critical_block(&plc->mutex) { idle_tag_unsafe(plc, tag, time_ms()); }
         tag->read_complete = 1;
         tag->read_in_flight = 0;
@@ -2133,26 +2131,13 @@ static int tag_op_read_response_unsafe(modbus_plc_p plc, modbus_tag_p tag) {
                 }
             }
             // #endif
-            /* Reschedule or remove from active_tags.
-             * Auto-sync reads: advance next_read past now and move the tag to its
-             * new scheduled slot (single rotate instead of remove + insert).
-             * One-shot explicit reads: remove -- tag returns to idle. */
             critical_block(&plc->mutex) {
+                /* a reply that took longer than the interval skips reads: they do not run back to back. */
                 if(tag->auto_sync_read_ms > 0) {
                     while(tag->auto_sync_next_read <= now) { tag->auto_sync_next_read += tag->auto_sync_read_ms; }
-                    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Rescheduling auto-sync tag %d for next read in %dms.",
-                           tag->tag_id, (int)(tag->auto_sync_next_read - now));
-                    /* armed, not in flight -- see TAG_OP_READ_SCHEDULED. */
-                    tag_op_set(tag, TAG_OP_READ_SCHEDULED);
-                    tag->op_changed_time = now;
-                    tag->request_start_time = now;
-                    int idx = vector_find_index(plc->active_tags, tag);
-                    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id,
-                           "Rotating tag %d from index %d to new index based on auto_sync_next_read.", tag->tag_id, idx);
-                    move_tag_sorted_unsafe(plc, tag, idx, tag->auto_sync_next_read);
-                } else {
-                    idle_tag_unsafe(plc, tag, now);
                 }
+
+                idle_tag_unsafe(plc, tag, now);
             }
 
             tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_COMPLETED, (int8_t)rc);
@@ -2190,6 +2175,14 @@ static int tag_op_write_request_unsafe(modbus_plc_p plc, modbus_tag_p tag) {
         return PLCTAG_STATUS_PENDING;
     }
 
+    /* Clear the dirty flag when the first request of the write captures the data.
+     * Any data written by the user after this point will set tag_is_dirty
+     * again and trigger a follow-up write once this one completes.  Not on later
+     * requests of a split write: they carry only their own part of the buffer, so
+     * a set that landed after the first request went out would otherwise be lost.
+     * Before the request is built: a write that cannot be built is not tried again. */
+    if(tag->request_num == 0) { tag->tag_is_dirty = 0; }
+
     /* Create the write request (this sets tag->seq_id) */
     rc = create_write_request(plc, tag);
     if(rc == PLCTAG_STATUS_OK) {
@@ -2203,15 +2196,9 @@ static int tag_op_write_request_unsafe(modbus_plc_p plc, modbus_tag_p tag) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Incremented request count to %" PRId32 "/%d.",
                atomic_get_int32(&plc->pending_request_count), plc->max_requests_in_flight);
 
-        /* Clear the dirty flag when the first request of the write captures the data.
-         * Any data written by the user after this point will set tag_is_dirty
-         * again and trigger a follow-up write once this one completes.  Not on later
-         * requests of a split write: they carry only their own part of the buffer, so
-         * a set that landed after the first request went out would otherwise be lost. */
-        if(tag->request_num == 0) { tag->tag_is_dirty = 0; }
-
-        /* plc_tag_write() sets write_in_flight. */
-        bool auto_write = tag->auto_sync_write_ms > 0 && !tag->write_in_flight;
+        /* plc_tag_write() sets write_in_flight.  An automatic write that has started stays one when they are turned off. */
+        bool auto_write =
+            !tag->write_in_flight && (tag->auto_sync_write_ms > 0 || tag_op_get(tag) == TAG_OP_AUTO_WRITE_REQUEST);
         bool raise_started = auto_write && tag_op_get(tag) != TAG_OP_AUTO_WRITE_REQUEST;
 
         /* Flip to RESPONSE state in-place (no movement in active_tags required). */
@@ -2227,7 +2214,7 @@ static int tag_op_write_request_unsafe(modbus_plc_p plc, modbus_tag_p tag) {
     } else {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Error %s creating write request!", plc_tag_decode_error(rc));
 
-        /* off active_tags, or no other tag on this PLC is sent. */
+        /* no longer due, or no other tag on this PLC is sent. */
         critical_block(&plc->mutex) { idle_tag_unsafe(plc, tag, time_ms()); }
         tag->write_complete = 1;
         tag->write_in_flight = 0;
@@ -2303,20 +2290,7 @@ static int tag_op_write_response_unsafe(modbus_plc_p plc, modbus_tag_p tag) {
             tag->status = (int8_t)rc;
             conn_stats_tag_ops(&plc->stats, 1, (rc != PLCTAG_STATUS_OK) ? 1 : 0);
 
-            /* Reschedule or remove from active_tags.
-             * If a dirty write arrived while this write was in-flight, move the tag
-             * to its follow-up slot (single rotate instead of remove + insert).
-             * Otherwise remove -- tag returns to idle. */
-            critical_block(&plc->mutex) {
-                if(tag->auto_sync_write_ms > 0 && tag->tag_is_dirty) {
-                    tag_op_set(tag, TAG_OP_WRITE_REQUEST);
-                    tag->op_changed_time = now;
-                    int idx = vector_find_index(plc->active_tags, tag);
-                    move_tag_sorted_unsafe(plc, tag, idx, now + tag->auto_sync_write_ms);
-                } else {
-                    idle_tag_unsafe(plc, tag, now);
-                }
-            }
+            critical_block(&plc->mutex) { idle_tag_unsafe(plc, tag, now); }
 
             tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_WRITE_COMPLETED, (int8_t)rc);
 
@@ -3415,27 +3389,39 @@ static void remove_tag_from_active_unsafe(modbus_plc_p plc, modbus_tag_p tag) {
 /*
  * idle_tag_unsafe
  *
- * A tag with nothing left to do: off active_tags as IDLE, or with destroy_tag_after_idle_sec
- * set, on it as IDLE_EXPIRY keyed on when it expires.  Hold plc->mutex and the tag's api_mutex.
+ * A tag with nothing in flight: off active_tags as IDLE, or on it as what it waits for:
+ *   WRITE_REQUEST   - new data for an automatic write.
+ *   READ_SCHEDULED  - the next automatic read.
+ *   IDLE_EXPIRY     - destroy_tag_after_idle_sec.
+ * Hold plc->mutex and the tag's api_mutex.
  */
 static void idle_tag_unsafe(modbus_plc_p plc, modbus_tag_p tag, int64_t now) {
     int32_t idle_sec = atomic_get_int32(&tag->destroy_idle_sec);
-    int64_t expiry = now + (int64_t)idle_sec * 1000;
+    int64_t op_time = 0;
 
     tag->op_changed_time = now;
 
-    if(idle_sec <= 0) {
+    if(tag->auto_sync_write_ms > 0 && tag->tag_is_dirty) {
+        op_time = now + tag->auto_sync_write_ms;
+        tag_op_set(tag, TAG_OP_WRITE_REQUEST);
+    } else if(tag->auto_sync_read_ms > 0) {
+        /* an overdue read runs now, and no earlier: it must sort after every tag already sent. */
+        op_time = (tag->auto_sync_next_read > now) ? tag->auto_sync_next_read : now;
+        tag->request_start_time = now;
+        tag_op_set(tag, TAG_OP_READ_SCHEDULED);
+    } else if(idle_sec > 0) {
+        op_time = now + (int64_t)idle_sec * 1000;
+        tag_op_set(tag, TAG_OP_IDLE_EXPIRY);
+    } else {
         remove_tag_from_active_unsafe(plc, tag);
         tag_op_set(tag, TAG_OP_IDLE);
         return;
     }
 
-    tag_op_set(tag, TAG_OP_IDLE_EXPIRY);
-
     if(tag->in_active_vector) {
-        move_tag_sorted_unsafe(plc, tag, vector_find_index(plc->active_tags, tag), expiry);
+        move_tag_sorted_unsafe(plc, tag, vector_find_index(plc->active_tags, tag), op_time);
     } else {
-        insert_tag_sorted_unsafe(plc, tag, expiry);
+        insert_tag_sorted_unsafe(plc, tag, op_time);
     }
 }
 
@@ -3615,13 +3601,9 @@ int mb_abort_unsafe(plc_tag_p p_tag) {
     tag->write_in_flight = 0;
     tag->write_complete = 0;
     tag->status = (int8_t)PLCTAG_STATUS_OK;
-    tag_op_set(tag, TAG_OP_IDLE);
-    tag->op_changed_time = time_ms();
 
-    /* with destroy_tag_after_idle_sec set, an idle tag waits on active_tags to expire. */
-    if(atomic_get_int32(&tag->destroy_idle_sec) > 0) {
-        critical_block(&tag->plc->mutex) { idle_tag_unsafe(tag->plc, tag, time_ms()); }
-    }
+    /* back on active_tags if it waits there for an automatic write or read, or to expire. */
+    critical_block(&tag->plc->mutex) { idle_tag_unsafe(tag->plc, tag, time_ms()); }
 
     plc_tag_generic_wake_tag((plc_tag_p)tag);
 
@@ -3771,9 +3753,12 @@ static int mb_write_start_unsafe(plc_tag_p p_tag) {
      * The PLC handler uses mutex_try_lock on the tag API mutex and
      * skips the tag if it cannot acquire it, so there is no deadlock
      * when we acquire plc->mutex below while already holding api_mutex.
+     * The write goes ahead of an automatic read that is only scheduled; the read runs after it.
+     * It takes the place of an automatic write that waits (WRITE_REQUEST; the core refuses a
+     * second plc_tag_write()), and sends the same data.
      */
     op = tag_op_get(tag);
-    if(op != TAG_OP_IDLE && op != TAG_OP_IDLE_EXPIRY) {
+    if(op != TAG_OP_IDLE && op != TAG_OP_READ_SCHEDULED && op != TAG_OP_WRITE_REQUEST && op != TAG_OP_IDLE_EXPIRY) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Operation in progress!");
         return PLCTAG_ERR_BUSY;
     }
@@ -3870,6 +3855,40 @@ static int mb_idle_changed(plc_tag_p p_tag) {
     critical_block(&tag->plc->mutex) { idle_tag_unsafe(tag->plc, tag, time_ms()); }
 
     wake_plc_thread(tag->plc);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/*
+ * mb_auto_sync_changed_unsafe
+ *
+ * auto_sync_read_ms or auto_sync_write_ms changed.  An automatic read or write that was turned off and has
+ * not started is dropped.  An idle tag with automatic reads starts them now.  Called holding the tag's api_mutex.
+ */
+static int mb_auto_sync_changed_unsafe(plc_tag_p p_tag) {
+    modbus_tag_p tag = (modbus_tag_p)p_tag;
+    bool changed = false;
+
+    if(!tag || !tag->plc || atomic_get_bool(&tag->plc->flags.terminate)) { return PLCTAG_STATUS_OK; }
+
+    critical_block(&tag->plc->mutex) {
+        tag_op_type_t op = tag_op_get(tag);
+        int64_t now = time_ms();
+
+        /* the time is 0, or long past, on a tag that had no automatic reads until now. */
+        if(tag->auto_sync_read_ms > 0 && tag->auto_sync_next_read < now) { tag->auto_sync_next_read = now; }
+
+        /* plc_tag_write() sets write_in_flight, and a later part of an automatic write is AUTO_WRITE_REQUEST. */
+        if((op == TAG_OP_READ_SCHEDULED && tag->auto_sync_read_ms == 0) || (op == TAG_OP_IDLE && tag->auto_sync_read_ms > 0)
+           || (op == TAG_OP_WRITE_REQUEST && !tag->write_in_flight && tag->auto_sync_write_ms == 0)) {
+            idle_tag_unsafe(tag->plc, tag, now);
+            changed = true;
+        }
+    }
+
+    /* after plc->mutex: the wake takes it. */
+    if(changed) { wake_plc_thread(tag->plc); }
 
     return PLCTAG_STATUS_OK;
 }
@@ -4235,6 +4254,7 @@ static struct tag_vtable_t modbus_vtable = {
     .activate = mb_activate_unsafe,
     .tag_data_written = mb_tag_data_written_unsafe,
     .idle_changed = mb_idle_changed,
+    .auto_sync_changed = mb_auto_sync_changed_unsafe,
 
     /* data accessors */
     .attribs = mb_attribs,
@@ -4556,9 +4576,7 @@ static plc_tag_p mb_connection_tag_create(attr attribs,
     }
 
     if(attr_get_str(attribs, "data_format", NULL)) {
-        pdebug(DEBUG_MODULE_MB_CONNECTION, DEBUG_WARN, 0, "data_format is only supported on AB/Omron @tags and @udt/N tags!");
-        dt->status = PLCTAG_ERR_UNSUPPORTED;
-        return (plc_tag_p)dt;
+        pdebug(DEBUG_MODULE_MB_CONNECTION, DEBUG_WARN, 0, "Ignoring data_format: only @tags and @udt/N tags have it.");
     }
 
     bool plc_is_new = false;

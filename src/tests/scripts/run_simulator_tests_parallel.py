@@ -330,9 +330,10 @@ def list_tags_cip_tests(sec, label: str, tag: str, content: str, **kw) -> None:
                                              expected=1, json=True))
 
 
-def data_format_refused(sec, label: str, tag: str, error: str = "PLCTAG_ERR_UNSUPPORTED", **kw) -> None:
-    """The create fails with error."""
-    sec.test(f"data_format refused: {label}", [exe("test_data_format"), f"--tag={tag}", f"--expect={error}"], Group.FUNCTIONAL, **kw)
+def data_format_ignored(sec, label: str, tag: str, **kw) -> None:
+    """A tag other than @tags or @udt/N is created as if data_format were not there."""
+    sec.test(f"data_format ignored: {label}", [exe("test_data_format"), f"--tag={tag}", "--expect=PLCTAG_STATUS_OK"],
+             Group.FUNCTIONAL, **kw)
 
 
 REQUIRED_EXECUTABLES = [
@@ -662,7 +663,7 @@ def build_manifest() -> Manifest:
               check=CheckSpec(log_file=lgx_udt_uc.server_log_file, pattern=r"Template 5 read from [1-9]\d*:",
                               expected=1, at_least=True))
 
-    # data_format: @tags and @udt/N as JSON or raw, and refused on every other tag.
+    # data_format: @tags and @udt/N as JSON or raw, and ignored on every other tag.
     lgx_base = "protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0"
     data_format_json_tests(sec, "AB ControlLogix", f"{lgx_base}&plc=ControlLogix",
                            r'^JSON: (?=.*\{"name":"Grid","instance_id":\d+,"type":\{"kind":"atomic","code":195,"name":"INT"\},"elem_size":2,"dims":\[2,3\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=1,0&plc=ControlLogix&elem_count=6&name=Grid"\})'
@@ -675,15 +676,17 @@ def build_manifest() -> Manifest:
               server=listing_server)
     sec.test("check: data_format reads back as raw (AB ControlLogix)", None, F, depends_on=lgx_raw.id, ports_needed=0,
               check=CheckSpec(log_file=lgx_raw.log_file, pattern=r'^data_format is "raw"\.$', expected=1))
-    for label, attrs, error in (
-            ("not raw or json", "plc=ControlLogix&name=@tags&data_format=xml", "PLCTAG_ERR_BAD_PARAM"),
-            ("json on a data tag", "plc=ControlLogix&name=TestString&data_format=json", "PLCTAG_ERR_UNSUPPORTED"),
-            ("raw on a data tag", "plc=ControlLogix&name=TestString&data_format=raw", "PLCTAG_ERR_UNSUPPORTED"),
-            ("json on a data tag, PLC type from Identity", "name=TestString&data_format=json", "PLCTAG_ERR_UNSUPPORTED"),
-            ("json on @identity", "plc=ControlLogix&name=@identity&data_format=json", "PLCTAG_ERR_UNSUPPORTED"),
-            ("json on @raw", "plc=ControlLogix&name=@raw&data_format=json", "PLCTAG_ERR_UNSUPPORTED"),
-            ("json on @connection", "plc=ControlLogix&name=@connection&data_format=json", "PLCTAG_ERR_UNSUPPORTED")):
-        data_format_refused(sec, f"{label} (AB ControlLogix)", f"{lgx_base}&{attrs}", error, server=listing_server)
+    sec.test("data_format refused: not raw or json (AB ControlLogix)",
+              [exe("test_data_format"), f"--tag={lgx_base}&plc=ControlLogix&name=@tags&data_format=xml",
+               "--expect=PLCTAG_ERR_BAD_PARAM"], F, server=listing_server)
+    for label, attrs in (
+            ("json on a data tag", "plc=ControlLogix&name=TestString&data_format=json"),
+            ("raw on a data tag", "plc=ControlLogix&name=TestString&data_format=raw"),
+            ("json on a data tag, PLC type from Identity", "name=TestString&data_format=json"),
+            ("json on @identity", "plc=ControlLogix&name=@identity&data_format=json"),
+            ("json on @raw", "plc=ControlLogix&name=@raw&data_format=json"),
+            ("json on @connection", "plc=ControlLogix&name=@connection&data_format=json")):
+        data_format_ignored(sec, f"{label} (AB ControlLogix)", f"{lgx_base}&{attrs}", server=listing_server)
     # Several raw tags at once so the connection bundles their CIP messages into one
     # Multiple Service Packet, which assembles and splits differently from a lone request.
     # Writing a tag the caller never read: the library has to fetch the type itself and
@@ -1436,10 +1439,10 @@ def build_manifest() -> Manifest:
     # plc_tag_lock() and another waits: the waiter returns NOT_FOUND.  Needs no server.
     sec.test("plc_tag_lock() waiter returns when the locked tag is destroyed",
               [exe("test_lock_destroy")], F, server=None, ports_needed=0)
-    # The system tags: version and debug, and what they refuse (auto-destroy, other names).
+    # The system tags: version and debug, auto-destroy ignored and other names refused.
     sec.test("system tags, and their refusals",
               [exe("test_special")], F, server=None, ports_needed=0)
-    data_format_refused(sec, "json on a system tag", "protocol=system&name=version&data_format=json", server=None,
+    data_format_ignored(sec, "json on a system tag", "protocol=system&name=version&data_format=json", server=None,
                         ports_needed=0)
     sec.test("plc_tag_set_size is refused on a system tag",
               [exe("test_set_size_fixed"), "--tag=protocol=system&name=version"], F, server=None, ports_needed=0)
@@ -1674,7 +1677,7 @@ def build_manifest() -> Manifest:
                            r'^JSON: (?=.*\{"name":"P1","instance_id":\d+,"type":\{"kind":"udt","udt_id":1\},"elem_size":12,"dims":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=18,127\.0\.0\.1&plc=omron-njnx&elem_count=1&name=P1"\})'
                            r'(?=.*\{"name":"_SysFlag","instance_id":\d+,"type":\{"kind":"system","code":196,"name":"DINT"\},"elem_size":4,"dims":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=18,127\.0\.0\.1&plc=omron-njnx&elem_count=1&name=_SysFlag"\})',
                            POINT_UDT_JSON)
-    data_format_refused(sec, "json on a data tag (Omron)",
+    data_format_ignored(sec, "json on a data tag (Omron)",
                         f"protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray&data_format=json")
 
     # The Omron module has its own copies of the attribute checks -- same wording, different
@@ -2032,7 +2035,7 @@ def build_manifest() -> Manifest:
 
     sec = m.section("plc5", server=plc5_server)
     list_identity(sec, "PLC/5", 1, 14, 18, "PLC-5/30 C/K - 1785-ENET 2.17 ")
-    data_format_refused(sec, "json on a data file (PLC-5)",
+    data_format_ignored(sec, "json on a data file (PLC-5)",
                         f"protocol=ab-eip&gateway={pgw}&plc=plc5&elem_count=1&name=N7:0&data_format=json")
     missing = sec.test("async create of a missing data file fails for good",
               [exe("test_write_before_read"), "--missing-tag",
@@ -2155,8 +2158,8 @@ def build_manifest() -> Manifest:
                "--cycles=2",
                f"--data-tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10",
                "--idle-timeout-ms=5000"], T)
-    data_format_refused(sec, "json on a register (Modbus)", f"protocol=modbus-tcp&gateway={mbgw}&path=0&name=hr10&data_format=json")
-    data_format_refused(sec, "json on @connection (Modbus)",
+    data_format_ignored(sec, "json on a register (Modbus)", f"protocol=modbus-tcp&gateway={mbgw}&path=0&name=hr10&data_format=json")
+    data_format_ignored(sec, "json on @connection (Modbus)",
                         f"protocol=modbus-tcp&gateway={mbgw}&path=0&name=@connection&data_format=json")
     # New data during a read ends it with READ_COMPLETED(BUSY), then the automatic write runs.
     sec.test("read and write events: new data ends a read with BUSY (Modbus)",

@@ -114,8 +114,9 @@ extern const attr_def_t *attr_find_lib(const char *name);
  * negative size, PLCTAG_ERR_BUSY while a read or write is in flight. */
 extern int32_t tag_set_size_unsafe(plc_tag_p tag, int32_t new_size);
 
-/* Turn off automatic reads on a tag that has no read function, and automatic writes on one that has no
- * write function, such as an @connection tag.  The caller holds tag->api_mutex, or the tag is not published yet. */
+/* Turn off automatic reads or writes on a tag that does not support them: one with no read or write function,
+ * such as an @connection tag, or whose protocol suppresses the attribute, as system tags do.  The caller holds
+ * tag->api_mutex, or the tag is not published yet. */
 extern void tag_drop_unsupported_auto_sync_unsafe(plc_tag_p tag);
 
 /* Helpers for an ATTR_TYPE_STRING accessor.  attr_copy_string() copies str and its
@@ -163,6 +164,12 @@ struct tag_vtable_t {
      * NULL for a protocol whose tags the generic tickler checks for idling.
      */
     tag_vtable_func idle_changed;
+
+    /*
+     * Called after auto_sync_read_ms or auto_sync_write_ms changes at runtime, while api_mutex is held.
+     * NULL for a protocol whose automatic reads and writes the generic tickler starts.
+     */
+    tag_vtable_func auto_sync_changed;
 
     /* Runtime attributes this protocol publishes, NULL-name-terminated.  Consulted before
      * the core table, so a protocol can override or suppress a core attribute. */

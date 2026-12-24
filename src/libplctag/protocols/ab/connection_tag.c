@@ -161,9 +161,7 @@ extern plc_tag_p ab_connection_tag_create(attr attribs,
     }
 
     if(attr_get_str(attribs, "data_format", NULL)) {
-        pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_WARN, 0, "data_format is only supported on @tags and @udt/N tags!");
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-        return (plc_tag_p)tag;
+        pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_WARN, 0, "Ignoring data_format: only @tags and @udt/N tags have it.");
     }
 
     /* get a session */

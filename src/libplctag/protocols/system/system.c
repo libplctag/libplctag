@@ -179,13 +179,7 @@ plc_tag_p system_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_
     }
 
     if(attr_get_str(attribs, "data_format", NULL)) {
-        pdebug(DEBUG_MODULE_SYSTEM, DEBUG_WARN, 0, "data_format is only supported on AB/Omron @tags and @udt/N tags!");
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
-    }
-
-    if(attr_get_int(attribs, "auto_sync_read_ms", 0) != 0 || attr_get_int(attribs, "auto_sync_write_ms", 0) != 0) {
-        pdebug(DEBUG_MODULE_SYSTEM, DEBUG_WARN, 0, "System tags do not support auto_sync_read_ms or auto_sync_write_ms!");
-        tag->status = PLCTAG_ERR_UNSUPPORTED;
+        pdebug(DEBUG_MODULE_SYSTEM, DEBUG_WARN, 0, "Ignoring data_format: only @tags and @udt/N tags have it.");
     }
 
     pdebug(DEBUG_MODULE_SYSTEM, DEBUG_INFO, tag->tag_id, "Done");

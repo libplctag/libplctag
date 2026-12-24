@@ -39,8 +39,9 @@
  * line after "JSON: " for the test runner to parse.  For a json @tags read, elem_count must be
  * the number of entries.
  *
- * With --expect=<error name>, e.g. --expect=PLCTAG_ERR_UNSUPPORTED, the create must fail with
- * that error.
+ * With --expect=<error name>, e.g. --expect=PLCTAG_ERR_BAD_PARAM, the create must fail with
+ * that error.  With --expect=PLCTAG_STATUS_OK the create must succeed, and the tag is not read: a
+ * tag other than @tags or @udt/N ignores data_format.
  *
  * Usage: test_data_format --tag=<attribs> [--expect=<error name>]
  */
@@ -61,7 +62,7 @@
 #define TAGS_JSON_ENTRY "\"instance_id\":"
 
 
-static int32_t check_create_fails(const char *tag_attribs, const char *expect);
+static int32_t check_create(const char *tag_attribs, const char *expect);
 static int32_t check_reads(const char *tag_attribs);
 static bool read_data(int32_t tag, int32_t *size, int32_t *elem_count, uint8_t **data);
 static bool check_json(const uint8_t *data, int32_t size, int32_t elem_count);
@@ -87,23 +88,21 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if(expect) { return check_create_fails(tag_attribs, expect); }
+    if(expect) { return check_create(tag_attribs, expect); }
 
     return check_reads(tag_attribs);
 }
 
 
-static int32_t check_create_fails(const char *tag_attribs, const char *expect) {
+static int32_t check_create(const char *tag_attribs, const char *expect) {
     int32_t tag = plc_tag_create(tag_attribs, DATA_TIMEOUT_MS);
-    bool ok = (tag < 0 && strcmp(plc_tag_decode_error(tag), expect) == 0);
+    const char *result = plc_tag_decode_error(tag < 0 ? tag : PLCTAG_STATUS_OK);
+    bool ok = (strcmp(result, expect) == 0);
 
-    if(tag >= 0) {
-        fprintf(stderr, "FAIL: the create succeeded, expected %s.\n", expect);
-        plc_tag_destroy(tag);
-        return 1;
-    }
+    fprintf(stderr, "The create returned %s, expected %s.\n", result, expect);
 
-    fprintf(stderr, "The create failed with %s, expected %s.\n", plc_tag_decode_error(tag), expect);
+    if(tag >= 0) { plc_tag_destroy(tag); }
+
     fprintf(stderr, "%s\n", ok ? "PASS" : "FAIL");
 
     return ok ? 0 : 1;

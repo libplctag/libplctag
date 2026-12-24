@@ -395,9 +395,8 @@ static int check_attribute_rules(void) {
 
     snprintf(attribs, sizeof(attribs), "%s&connection_group_id=999&destroy_tag_after_idle_sec=10", tag_path);
     rc = plc_tag_create(attribs, 0);
-    if(rc != PLCTAG_ERR_BAD_PARAM) {
-        fprintf(stderr, "FAIL: create with destroy_tag_after_idle_sec gave %s, expected PLCTAG_ERR_BAD_PARAM.\n",
-                plc_tag_decode_error(rc));
+    if(rc < 0 || plc_tag_get_int_attribute(rc, "destroy_tag_after_idle_sec", -1) != 0) {
+        fprintf(stderr, "FAIL: a create did not ignore destroy_tag_after_idle_sec, %s.\n", plc_tag_decode_error(rc));
         failed++;
     }
     if(rc >= 0) { plc_tag_destroy(rc); }
@@ -434,8 +433,8 @@ static int check_attribute_rules(void) {
         }
 
         rc = plc_tag_set_int_attribute(a, "destroy_tag_after_idle_sec", 10);
-        if(rc != PLCTAG_ERR_NOT_ALLOWED) {
-            fprintf(stderr, "FAIL: setting destroy_tag_after_idle_sec gave %s, expected PLCTAG_ERR_NOT_ALLOWED.\n",
+        if(rc != PLCTAG_ERR_UNSUPPORTED) {
+            fprintf(stderr, "FAIL: setting destroy_tag_after_idle_sec gave %s, expected PLCTAG_ERR_UNSUPPORTED.\n",
                     plc_tag_decode_error(rc));
             failed++;
         }

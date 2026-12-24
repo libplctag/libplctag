@@ -656,7 +656,7 @@ int finish_tag_create_unsafe(ab_tag_p tag, attr attribs, bool sized) {
 }
 
 
-/* data_format is raw or json, and only @tags and @udt/N take it.  Any other tag refuses it. */
+/* data_format is raw or json, and only @tags and @udt/N take it.  Any other tag ignores it. */
 static int set_data_format(ab_tag_p tag, attr attribs) {
     const char *format = attr_get_str(attribs, "data_format", NULL);
     bool is_listing = (tag->elem_type == AB_TYPE_TAG_ENTRY || tag->elem_type == AB_TYPE_TAG_UDT);
@@ -664,8 +664,8 @@ static int set_data_format(ab_tag_p tag, attr attribs) {
     if(!format) { return PLCTAG_STATUS_OK; }
 
     if(!is_listing) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "data_format is only supported on @tags and @udt/N tags!");
-        return PLCTAG_ERR_UNSUPPORTED;
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Ignoring data_format: only @tags and @udt/N tags have it.");
+        return PLCTAG_STATUS_OK;
     }
 
     if(str_cmp_i(format, "raw") == 0) {
