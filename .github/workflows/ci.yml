@@ -454,8 +454,6 @@ jobs:
 
     strategy:
       fail-fast: false
-      # GitHub runs at most five macOS jobs at once.
-      max-parallel: 1
       matrix:
         include:
           - arch: x86_64
@@ -516,8 +514,6 @@ jobs:
 
     strategy:
       fail-fast: false
-      # GitHub runs at most five macOS jobs at once.
-      max-parallel: 1
       matrix:
         include:
           - arch: x86_64
