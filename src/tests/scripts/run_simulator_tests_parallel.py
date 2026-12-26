@@ -1008,7 +1008,7 @@ def build_manifest() -> Manifest:
                "--conn-tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0&plc=ControlLogix&name=@connection"],
               T, server=None, ports_needed=1)
     sec.test("an async read fills the read cache and hits do not restart its window",
-              [exe("test_cip_ops"), "--mode=read-cache", cip_ops_base], F, server=cip_ops_server(50))
+              [exe("test_cip_ops"), "--mode=read-cache", cip_ops_base], F, server=cip_ops_server(0))
     # The CIP twin of the Modbus late-set test: the held reply keeps the fragmented auto write
     # between its requests (400 ms) longer than the test waits before its late set (100 ms).
     sec.test("a set between the requests of a fragmented auto write reaches the PLC (AB ControlLogix)",

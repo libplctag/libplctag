@@ -80,12 +80,6 @@
 #define CACHE_MS (500)
 #define CACHE_RUN_MS (1600)
 #define CACHE_POLL_MS (100)
-/*
- * A cache hit raises READ_COMPLETED too, so the events cannot tell it from a read that reached the
- * PLC.  The server delays each reply by CACHE_REPLY_DELAY_MS; a read that took at least half that
- * reached the PLC, and a hit returns at once.  Keep in step with the suite's cip_ops_server(50).
- */
-#define CACHE_REPLY_DELAY_MS (50)
 #define LATE_SET_ELEMS (2000)
 #define LATE_SET_WAIT_MS (100)
 #define AUTO_WRITE_MS (20)
@@ -524,9 +518,10 @@ static int32_t run_read_cache(const char *base) {
     char attrs[ATTR_LEN];
     int32_t failures = 0;
     int32_t id = 0;
+    int32_t conn_id = 0;
     int32_t rc = PLCTAG_STATUS_OK;
     int32_t calls = 0;
-    int32_t real_reads = 0;
+    int64_t real_reads = 0;
     int64_t end = 0;
 
     compat_snprintf(attrs, sizeof(attrs), "%s&elem_count=1&read_cache_ms=%d&name=TestBigArray[1]", base, CACHE_MS);
@@ -534,6 +529,15 @@ static int32_t run_read_cache(const char *base) {
     id = plc_tag_create_ex(attrs, callback, NULL, DATA_TIMEOUT);
     if(id < 0) {
         printf("FAIL: unable to create the tag, %s.\n", plc_tag_decode_error(id));
+        return 1;
+    }
+
+    compat_snprintf(attrs, sizeof(attrs), "%s&name=@connection", base);
+
+    conn_id = plc_tag_create(attrs, DATA_TIMEOUT);
+    if(conn_id < 0) {
+        printf("FAIL: unable to create the @connection tag, %s.\n", plc_tag_decode_error(conn_id));
+        plc_tag_destroy(id);
         return 1;
     }
 
@@ -560,10 +564,11 @@ static int32_t run_read_cache(const char *base) {
     /* blocking reads more often than the window: the hits must not keep it open. */
     compat_sleep_ms(CACHE_MS + CACHE_POLL_MS, NULL);
 
+    /* a cache hit raises READ_COMPLETED too, so count the requests the connection sent. */
+    real_reads = -plc_tag_get_int64_attribute(conn_id, "requests_sent", 0);
+
     end = compat_time_ms() + CACHE_RUN_MS;
     while(compat_time_ms() < end) {
-        int64_t start = compat_time_ms();
-
         rc = plc_tag_read(id, DATA_TIMEOUT);
         if(rc != PLCTAG_STATUS_OK) {
             printf("FAIL: a read returned %s.\n", plc_tag_decode_error(rc));
@@ -571,13 +576,13 @@ static int32_t run_read_cache(const char *base) {
             break;
         }
 
-        if(compat_time_ms() - start >= CACHE_REPLY_DELAY_MS / 2) { real_reads++; }
-
         calls++;
         compat_sleep_ms(CACHE_POLL_MS, NULL);
     }
 
-    printf("%" PRId32 " reads in %dms with a %dms cache reached the PLC %" PRId32 " time(s).\n", calls, CACHE_RUN_MS, CACHE_MS,
+    real_reads += plc_tag_get_int64_attribute(conn_id, "requests_sent", 0);
+
+    printf("%" PRId32 " reads in %dms with a %dms cache reached the PLC %" PRId64 " time(s).\n", calls, CACHE_RUN_MS, CACHE_MS,
            real_reads);
 
     /* about one real read per window: more than one proves the window ends, fewer than half the calls that it works. */
@@ -588,6 +593,7 @@ static int32_t run_read_cache(const char *base) {
 
     failures += check_value(id, 1);
 
+    plc_tag_destroy(conn_id);
     plc_tag_destroy(id);
 
     return failures;
