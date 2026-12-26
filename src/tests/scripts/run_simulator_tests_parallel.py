@@ -815,11 +815,13 @@ def build_manifest() -> Manifest:
     sec.test("find_or_create_tag finds or creates a shared tag (AB ControlLogix)",
               [exe("test_find_or_create_tag"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestBigArray[0]",
                f"--missing-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=No_Such_Tag"], T)
-    # Create reads are packed with a guessed reply size.  At a 1 ms delay, 10000 unpacked create
-    # reads take over 12 s on one connection; packed they take well under a second.  The LINT
-    # elements are bigger than the guess, so their packed create reads come back partial.  The
-    # empty-fragment server answers the first reads with no data at all, which must send those
-    # create reads again on their own rather than guess forever.
+    # Create reads are packed with a guessed reply size.  At a 1 ms delay, 10000 create reads on
+    # one connection take well under a second, but have taken 23 s under TSan on a slow CI machine.
+    # Unpacked they take about 15 s, or 45 s under TSan, so the 60 s limit only catches creates that
+    # get far slower, not ones that are no longer packed.  The LINT elements are bigger than the
+    # guess, so their packed create reads come back partial.  The empty-fragment server answers the
+    # first reads with no data at all, which must send those create reads again on their own rather
+    # than guess forever.
     many_tags_server = ServerSpec(
         exe_path=exe("ab_server"),
         args_template=["--plc=ControlLogix", "--port={PORT}", "--path=1,0", "--delay-ms=1",
@@ -834,7 +836,7 @@ def build_manifest() -> Manifest:
     )
     sec.test("10000 tags create packed, write and read back (AB ControlLogix)",
               [exe("test_many_tags"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix",
-               "--name=perfTag", "--tags=10000", "--max-create-ms=20000"], T, server=many_tags_server)
+               "--name=perfTag", "--tags=10000", "--max-create-ms=60000"], T, server=many_tags_server)
     sec.test("2000 LINT tags: packed create reads larger than the guess (AB ControlLogix)",
               [exe("test_many_tags"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix",
                "--name=perfLint", "--tags=2000", "--threads=4"], T, server=many_tags_server)
