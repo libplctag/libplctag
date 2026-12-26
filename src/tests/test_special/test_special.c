@@ -201,8 +201,8 @@ static int test_refusals(void) {
     int failed = 0;
 
     tag = plc_tag_create("protocol=system&name=version&destroy_tag_after_idle_sec=10", TAG_CREATE_TIMEOUT);
-    if(tag != PLCTAG_ERR_BAD_PARAM) {
-        fprintf(stderr, "Create with destroy_tag_after_idle_sec gave %d (%s), expected PLCTAG_ERR_BAD_PARAM!\n", (int)tag, plc_tag_decode_error(tag));
+    if(tag < 0 || plc_tag_get_int_attribute(tag, "destroy_tag_after_idle_sec", -1) != 0) {
+        fprintf(stderr, "A create did not ignore destroy_tag_after_idle_sec, %s!\n", plc_tag_decode_error(tag));
         failed++;
     }
     if(tag >= 0) { plc_tag_destroy(tag); }
@@ -214,8 +214,8 @@ static int test_refusals(void) {
     }
 
     rc = plc_tag_set_int_attribute(tag, "destroy_tag_after_idle_sec", 10);
-    if(rc != PLCTAG_ERR_NOT_ALLOWED) {
-        fprintf(stderr, "Setting destroy_tag_after_idle_sec gave %s, expected PLCTAG_ERR_NOT_ALLOWED!\n", plc_tag_decode_error(rc));
+    if(rc != PLCTAG_ERR_UNSUPPORTED) {
+        fprintf(stderr, "Setting destroy_tag_after_idle_sec gave %s, expected PLCTAG_ERR_UNSUPPORTED!\n", plc_tag_decode_error(rc));
         failed++;
     }
     plc_tag_destroy(tag);

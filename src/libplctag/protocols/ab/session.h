@@ -228,7 +228,7 @@ struct ab_request_t {
     int allow_packing;
 
     /*
-     * The CIP reply this request expects, header included, or 0 when unknown.  Only a PLC
+     * The largest CIP reply this request can get, header included, or 0 when unknown.  Only a PLC
      * without the fragmented services needs it: its reply cannot be cut short and continued,
      * so a packed request must leave room for every reply too.
      */
@@ -286,6 +286,7 @@ extern bool session_connected_conflicts(cip_conn_p session, int use_connected_ms
 /* true when the connection is identified and connected.  An unidentified one is unconnected for now. */
 extern bool session_is_connected(cip_conn_p session);
 extern int session_get_available_cip_payload_space(cip_conn_p session);
+extern int session_get_available_cip_payload_space_unsafe(cip_conn_p session);
 extern int session_create_request(cip_conn_p session, int tag_id, ab_request_p *request);
 /* reuses spare, a request the session no longer holds, when it is big enough; else releases it and creates one. */
 extern int session_reuse_request(cip_conn_p session, ab_request_p spare, int tag_id, ab_request_p *request);

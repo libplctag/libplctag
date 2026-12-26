@@ -1,0 +1,42 @@
+server: build-release/bin_dist/modbus_server --listen=127.0.0.1:50210 --holding-registers=100 --debug=WARN --delay-ms=1
+
+=== period 50 ms
+  period 50 ms, 100 tags: LATE (reads 6951 of 19900, p99 gap 160 ms, worst 180 ms, errors 0, client 4% CPU)
+  period 50 ms, 50 tags: LATE (reads 6919 of 9950, p99 gap 88 ms, worst 103 ms, errors 0, client 4% CPU)
+  period 50 ms, 25 tags: on time (reads 4815 of 4975, p99 gap 52 ms, worst 55 ms, errors 0, client 4% CPU)
+  period 50 ms, 37 tags: on time (reads 6905 of 7363, p99 gap 96 ms, worst 102 ms, errors 0, client 4% CPU)
+  period 50 ms, 43 tags: LATE (reads 6843 of 8600, p99 gap 104 ms, worst 144 ms, errors 0, client 4% CPU)
+  period 50 ms, 40 tags: LATE (reads 6950 of 7960, p99 gap 84 ms, worst 99 ms, errors 0, client 4% CPU)
+
+=== period 100 ms
+  period 100 ms, 100 tags: LATE (reads 6724 of 9900, p99 gap 184 ms, worst 205 ms, errors 0, client 5% CPU)
+  period 100 ms, 50 tags: on time (reads 4917 of 4950, p99 gap 121 ms, worst 138 ms, errors 0, client 3% CPU)
+  period 100 ms, 75 tags: on time (reads 6778 of 7425, p99 gap 176 ms, worst 201 ms, errors 0, client 4% CPU)
+  period 100 ms, 87 tags: LATE (reads 6922 of 8613, p99 gap 152 ms, worst 171 ms, errors 0, client 4% CPU)
+  period 100 ms, 81 tags: LATE (reads 6912 of 8019, p99 gap 160 ms, worst 185 ms, errors 0, client 4% CPU)
+
+=== period 250 ms
+  period 250 ms, 100 tags: on time (reads 3960 of 3900, p99 gap 258 ms, worst 279 ms, errors 0, client 3% CPU)
+  period 250 ms, 200 tags: LATE (reads 6819 of 7800, p99 gap 319 ms, worst 464 ms, errors 0, client 4% CPU)
+  period 250 ms, 150 tags: on time (reads 6021 of 5850, p99 gap 258 ms, worst 258 ms, errors 0, client 4% CPU)
+  period 250 ms, 175 tags: on time (reads 6890 of 6825, p99 gap 303 ms, worst 308 ms, errors 0, client 4% CPU)
+  period 250 ms, 187 tags: on time (reads 6784 of 7293, p99 gap 401 ms, worst 420 ms, errors 0, client 5% CPU)
+
+=== period 1000 ms
+  period 1000 ms, 100 tags: on time (reads 913 of 900, p99 gap 999 ms, worst 1002 ms, errors 0, client 1% CPU)
+  period 1000 ms, 200 tags: on time (reads 1884 of 1800, p99 gap 999 ms, worst 1015 ms, errors 0, client 2% CPU)
+  period 1000 ms, 400 tags: on time (reads 3949 of 3600, p99 gap 999 ms, worst 1004 ms, errors 0, client 3% CPU)
+  period 1000 ms, 800 tags: on time (reads 6824 of 7200, p99 gap 1212 ms, worst 1786 ms, errors 0, client 5% CPU)
+  period 1000 ms, 1600 tags: LATE (reads 6843 of 14400, p99 gap 2294 ms, worst 3159 ms, errors 0, client 5% CPU)
+  period 1000 ms, 1200 tags: LATE (reads 6867 of 10800, p99 gap 2687 ms, worst 2724 ms, errors 0, client 5% CPU)
+  period 1000 ms, 1000 tags: LATE (reads 6998 of 9000, p99 gap 2163 ms, worst 2298 ms, errors 0, client 4% CPU)
+  period 1000 ms, 900 tags: LATE (reads 6998 of 8100, p99 gap 1278 ms, worst 2049 ms, errors 0, client 4% CPU)
+  period 1000 ms, 850 tags: on time (reads 7052 of 7650, p99 gap 1212 ms, worst 1922 ms, errors 0, client 4% CPU)
+
+modbus: maximum on-time tags, 10 s runs, delay 1 ms
+
+period ms   max tags    reads/s  client %  first late
+       50         37        740       4.3          40
+      100         75        750       4.3          81
+      250        187        748       4.8         200
+     1000        850        850       4.1         900

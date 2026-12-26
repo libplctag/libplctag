@@ -80,6 +80,10 @@ struct {
 
 static atomic_int32_t library_state = ATOMIC_INT_STATIC_INIT;
 
+#if !defined(_WIN32) || defined(LIBPLCTAG_STATIC)
+static void shutdown_at_exit(void);
+#endif
+
 
 /*
  * find_tag_create_func()
@@ -324,7 +328,7 @@ int initialize_modules(void) {
      * must call plc_tag_shutdown() explicitly during orderly application
      * shutdown, while the workers are alive; DllMain handles the FreeLibrary case.
      */
-    atexit(plc_tag_shutdown);
+    atexit(shutdown_at_exit);
 #endif
 
     /* Transition to RUNNING - initialization complete */
@@ -334,3 +338,9 @@ int initialize_modules(void) {
 
     return PLCTAG_STATUS_OK;
 }
+
+
+#if !defined(_WIN32) || defined(LIBPLCTAG_STATIC)
+/* atexit() takes a function returning void. */
+static void shutdown_at_exit(void) { (void)plc_tag_shutdown(); }
+#endif

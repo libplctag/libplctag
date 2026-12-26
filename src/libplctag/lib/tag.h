@@ -114,6 +114,11 @@ extern const attr_def_t *attr_find_lib(const char *name);
  * negative size, PLCTAG_ERR_BUSY while a read or write is in flight. */
 extern int32_t tag_set_size_unsafe(plc_tag_p tag, int32_t new_size);
 
+/* Turn off automatic reads or writes on a tag that does not support them: one with no read or write function,
+ * such as an @connection tag, or whose protocol suppresses the attribute, as system tags do.  The caller holds
+ * tag->api_mutex, or the tag is not published yet. */
+extern void tag_drop_unsupported_auto_sync_unsafe(plc_tag_p tag);
+
 /* Helpers for an ATTR_TYPE_STRING accessor.  attr_copy_string() copies str and its
  * terminator into buffer and returns the number of bytes copied, or PLCTAG_ERR_TOO_SMALL.
  * attr_string_size() returns what plc_tag_get_attribute_size() should report for str. */
@@ -159,6 +164,12 @@ struct tag_vtable_t {
      * NULL for a protocol whose tags the generic tickler checks for idling.
      */
     tag_vtable_func idle_changed;
+
+    /*
+     * Called after auto_sync_read_ms or auto_sync_write_ms changes at runtime, while api_mutex is held.
+     * NULL for a protocol whose automatic reads and writes the generic tickler starts.
+     */
+    tag_vtable_func auto_sync_changed;
 
     /* Runtime attributes this protocol publishes, NULL-name-terminated.  Consulted before
      * the core table, so a protocol can override or suppress a core attribute. */
@@ -257,7 +268,6 @@ typedef void (*tag_extended_callback_func)(int32_t tag_id, int event, int status
     int64_t read_cache_expire;               \
     int64_t read_cache_ms;                   \
     mutex_t api_mutex;                       \
-    mutex_t ext_mutex;                       \
     tag_byte_order_t *byte_order;            \
     tag_extended_callback_func callback;     \
     /* the tag's connection (CIP session or Modbus PLC), NULL if it has none.  The protocol's   \
@@ -282,9 +292,11 @@ typedef void (*tag_extended_callback_func)(int32_t tag_id, int event, int status
     /* seconds without a read or write before the tickler destroys the tag; 0 = off.  Atomic: \
      * the tickler reads it without api_mutex to pick its tags. */ \
     atomic_int32_t destroy_idle_sec;         \
-    /* reads the tickler has completed, and the last one's result (last_read_rc), so a waiting \
-     * plc_tag_read() knows its own read ended even if the next one has started.  Under api_mutex. */ \
+    /* reads and writes that have ended, and the last one's result (last_read_rc, last_write_rc), so a \
+     * waiting plc_tag_read() or plc_tag_write() knows its own ended even if the next one has started. \
+     * Under api_mutex. */ \
     uint32_t reads_done;                     \
+    uint32_t writes_done;                    \
     int32_t size;                            \
     int32_t tag_id;                          \
     tag_event_t events[TAG_EVENT_RING_SIZE]; \
@@ -307,9 +319,17 @@ typedef void (*tag_extended_callback_func)(int32_t tag_id, int event, int status
     uint8_t event_head;  /* next to deliver */ \
     /* created with find_or_create_tag=1. */ \
     bool find_or_create_tag;                 \
+    /* plc_tag_lock() calls not yet unlocked, and the thread that made them.  Not an OS mutex: a locked tag can \
+     * be destroyed, and a locked mutex cannot.  Under api_mutex. */ \
+    uint32_t ext_lock_count;                 \
+    uint32_t ext_lock_owner;                 \
     int8_t last_read_rc;                     \
+    int8_t last_write_rc;                    \
     int8_t status;                           \
     uint8_t allow_field_resize : 1;          \
+    /* a protocol that starts its own automatic reads and writes has one running: read_in_flight and \
+     * write_in_flight are not set for those. */ \
+    uint8_t auto_op_in_flight : 1;           \
     /* holds PLC data, so destroy_idle_sec applies. */ \
     uint8_t can_auto_destroy : 1;            \
     /* CREATED is queued and not yet delivered. */ \
@@ -317,6 +337,8 @@ typedef void (*tag_extended_callback_func)(int32_t tag_id, int event, int status
     uint8_t event_read_complete_enable : 1;  \
     uint8_t event_write_complete_enable : 1; \
     uint8_t had_created_event : 1;           \
+    /* a timed create is running: events are queued, not delivered. */ \
+    uint8_t hold_events : 1;                 \
     uint8_t is_bit : 1;                      \
     uint8_t read_complete : 1;               \
     uint8_t read_in_flight : 1;              \
@@ -368,6 +390,7 @@ extern void plc_tag_generic_tickler(plc_tag_p tag);
 /* Destroy a tag that has idled past destroy_tag_after_idle_sec.  Call holding no tag or PLC lock. */
 extern void plc_tag_generic_auto_destroy(plc_tag_p tag);
 extern void plc_tag_generic_handle_event_callbacks(plc_tag_p tag);
+extern void plc_tag_generic_handle_event_callbacks_unsafe(plc_tag_p tag);
 /* Queue an event.  False only when the ring is full; with no callback the event is dropped. */
 extern bool tag_event_push(plc_tag_p tag, int event, int status);
 /* Queue a connection tag event; false when the ring is full so the caller retries next pass. */
@@ -381,6 +404,8 @@ extern int plc_tag_generic_init_tag(plc_tag_p tag, attr attributes,
                                     void *userdata);
 
 static inline void tag_raise_event(plc_tag_p tag, int event, int8_t status) {
+    bool create_ended_now = false;
+
     /*
      * CREATED, or the create read completing, ends the create, callback or not; a failure there
      * sticks.  A refusal (BUSY) of an operation tried before then is not the create's result.
@@ -389,6 +414,20 @@ static inline void tag_raise_event(plc_tag_p tag, int event, int8_t status) {
        && (event == PLCTAG_EVENT_CREATED || event == PLCTAG_EVENT_READ_COMPLETED)) {
         tag->create_done = true;
         tag->create_result = status;
+        create_ended_now = true;
+    }
+
+    /*
+     * CREATED is raised once, when the create ends, with the create's result.  Recorded even with
+     * no callback, so one registered later never gets a CREATED of its own.
+     */
+    if(!tag->had_created_event && tag->create_done && (event == PLCTAG_EVENT_CREATED || create_ended_now)) {
+        tag->had_created_event = 1;
+
+        if(tag->callback) {
+            tag->event_creation_complete = 1;
+            tag_event_push(tag, PLCTAG_EVENT_CREATED, tag->create_result);
+        }
     }
 
     /* do not stack up events if there is no callback. */
@@ -397,26 +436,17 @@ static inline void tag_raise_event(plc_tag_p tag, int event, int8_t status) {
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Event %d raised with status %s.", event, plc_tag_decode_error(status));
 
     switch(event) {
-        case PLCTAG_EVENT_ABORTED:
-        case PLCTAG_EVENT_READ_COMPLETED:
-        case PLCTAG_EVENT_WRITE_COMPLETED:
-        case PLCTAG_EVENT_CREATED:
-            /* CREATED comes first and only once; the first of these synthesizes it. */
-            if(!tag->had_created_event) {
-                tag->had_created_event = 1;
-                tag->event_creation_complete = 1;
-                /* an abort that ends the create is a failed create, whatever the abort returned. */
-                tag_event_push(tag, PLCTAG_EVENT_CREATED, (event == PLCTAG_EVENT_ABORTED) ? (int8_t)PLCTAG_ERR_ABORT : status);
-            } else if(event == PLCTAG_EVENT_CREATED) {
-                pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "PLCTAG_EVENT_CREATED skipped due to duplication.");
-            }
+        case PLCTAG_EVENT_CREATED: break;
 
-            if(event == PLCTAG_EVENT_ABORTED) {
-                tag_event_push(tag, event, status);
-            } else if(event == PLCTAG_EVENT_READ_COMPLETED && tag->event_read_complete_enable) {
+        case PLCTAG_EVENT_READ_COMPLETED:
+            if(tag->event_read_complete_enable) {
                 tag->event_read_complete_enable = 0;
                 tag_event_push(tag, event, status);
-            } else if(event == PLCTAG_EVENT_WRITE_COMPLETED && tag->event_write_complete_enable) {
+            }
+            break;
+
+        case PLCTAG_EVENT_WRITE_COMPLETED:
+            if(tag->event_write_complete_enable) {
                 tag->event_write_complete_enable = 0;
                 tag_event_push(tag, event, status);
             }
@@ -436,4 +466,28 @@ static inline void tag_raise_event(plc_tag_p tag, int event, int8_t status) {
 
         default: pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Unsupported event %d!", event); break;
     }
+}
+
+
+/* End the read in flight with rc: its one READ_COMPLETED, and a waiting plc_tag_read() sees it ended.  Under api_mutex. */
+static inline void tag_finish_read_unsafe(plc_tag_p tag, int32_t rc) {
+    tag->read_in_flight = 0;
+    /* a protocol that set it would end the read a second time. */
+    tag->read_complete = 0;
+    tag->status = (int8_t)rc;
+    tag->reads_done++;
+    tag->last_read_rc = (int8_t)rc;
+    tag_raise_event(tag, PLCTAG_EVENT_READ_COMPLETED, (int8_t)rc);
+}
+
+
+/* End the write in flight with rc: its one WRITE_COMPLETED, and a waiting plc_tag_write() sees it ended.  Under api_mutex. */
+static inline void tag_finish_write_unsafe(plc_tag_p tag, int32_t rc) {
+    tag->write_in_flight = 0;
+    /* a protocol that set it would end the write a second time. */
+    tag->write_complete = 0;
+    tag->status = (int8_t)rc;
+    tag->writes_done++;
+    tag->last_write_rc = (int8_t)rc;
+    tag_raise_event(tag, PLCTAG_EVENT_WRITE_COMPLETED, (int8_t)rc);
 }

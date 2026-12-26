@@ -160,6 +160,142 @@ static void test_ip_addr_segment(void **state) {
 }
 
 
+/* a path can cross several IP networks, one IP address port segment for each. */
+static void test_several_ip_hops(void **state) {
+    static const uint8_t want[] = {0x12, 0x08, '1', '0', '.', '1', '.', '1', '.', '1', 0x01, 0x00,
+                                   0x13, 0x0F, '1', '9', '2', '.', '1', '6', '8', '.', '1', '0', '0', '.', '1', '0', '0', 0x00,
+                                   0x01, 0x00,
+                                   0x12, 0x08, '1', '0', '.', '1', '.', '1', '.', '2', 0x01, 0x03};
+    uint8_t buf[MAX_CONN_PATH + MAX_IP_ADDR_SEG_LEN];
+    int needs_connection = 0;
+    int is_dhp = 0;
+    uint16_t dhp_dest = 0;
+    int size = (int)sizeof(buf);
+
+    (void)state;
+
+    assert_int_equal(cip_encode_path("18,10.1.1.1,1,0,19,192.168.100.100,1,0,18,10.1.1.2,1,3", &needs_connection, AB_PLC_LGX, buf,
+                                     &size, &is_dhp, &dhp_dest),
+                     PLCTAG_STATUS_OK);
+    assert_int_equal(size, (int)sizeof(want));
+    assert_int_equal(memcmp(buf, want, sizeof(want)), 0);
+}
+
+
+/* an IP address is at most 15 characters; the digits after that must not turn into another hop. */
+static void test_ip_addr_too_long(void **state) {
+    static const char *const bad[] = {"18,192.168.100.1001", "18,192.168.100.1001,1,0", "18,192.168.100.10018,10.1.1.1",
+                                      "18,000192.168.100.1"};
+    uint8_t buf[MAX_CONN_PATH + MAX_IP_ADDR_SEG_LEN];
+
+    (void)state;
+
+    for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        int needs_connection = 0;
+        int is_dhp = 0;
+        uint16_t dhp_dest = 0;
+        int size = (int)sizeof(buf);
+
+        assert_int_equal(cip_encode_path(bad[i], &needs_connection, AB_PLC_LGX, buf, &size, &is_dhp, &dhp_dest),
+                         PLCTAG_ERR_BAD_PARAM);
+    }
+}
+
+
+/* the DH+ port is a letter, of either case, or its number: 2 is A and 3 is B. */
+static void test_dhp_port_forms(void **state) {
+    static const struct {
+        const char *path;
+        uint8_t port;
+    } good[] = {{"1,2,A:1:7", 1}, {"1,2,a:1:7", 1}, {"1,2,2:1:7", 1}, {"1,2,2 : 1 : 7", 1},
+                {"1,2,B:1:7", 2}, {"1,2,b:1:7", 2}, {"1,2,3:1:7", 2}};
+    uint8_t buf[MAX_CONN_PATH + MAX_IP_ADDR_SEG_LEN];
+    int needs_connection = 0;
+    int is_dhp = 0;
+    uint16_t dhp_dest = 0;
+    int size = 0;
+
+    (void)state;
+
+    for(size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        const uint8_t want[] = {0x01, 0x02, 0x20, 0xA6, 0x24, good[i].port, 0x2C, 0x01};
+
+        needs_connection = 0;
+        dhp_dest = 0;
+        size = (int)sizeof(buf);
+        assert_int_equal(cip_encode_path(good[i].path, &needs_connection, AB_PLC_PLC5, buf, &size, &is_dhp, &dhp_dest),
+                         PLCTAG_STATUS_OK);
+        assert_int_equal(size, (int)sizeof(want));
+        assert_int_equal(memcmp(buf, want, sizeof(want)), 0);
+        assert_int_equal(is_dhp, 1);
+        assert_int_equal(needs_connection, 1);
+        assert_int_equal(dhp_dest, 7);
+    }
+
+    /* without the colons, 2 and 3 are plain hops. */
+    needs_connection = 0;
+    size = (int)sizeof(buf);
+    assert_int_equal(cip_encode_path("2,3", &needs_connection, AB_PLC_PLC5, buf, &size, &is_dhp, &dhp_dest), PLCTAG_STATUS_OK);
+    assert_int_equal(size, 2);
+    assert_int_equal(buf[0], 2);
+    assert_int_equal(buf[1], 3);
+    assert_int_equal(is_dhp, 0);
+
+    /* a DH+ hop must be the last one. */
+    size = (int)sizeof(buf);
+    assert_int_equal(cip_encode_path("2:1:7,1", &needs_connection, AB_PLC_PLC5, buf, &size, &is_dhp, &dhp_dest),
+                     PLCTAG_ERR_BAD_PARAM);
+}
+
+
+/* encode the path into a buffer of every size: it fits, or it fails without a write past the end. */
+static void check_every_buffer_size(const char *path, plc_type_t plc_type) {
+    uint8_t buf[2 * (MAX_CONN_PATH + MAX_IP_ADDR_SEG_LEN)];
+
+    for(size_t capacity = 0; capacity <= sizeof(buf) / 2; capacity++) {
+        int needs_connection = 1;
+        int is_dhp = 0;
+        uint16_t dhp_dest = 0;
+        int size = (int)capacity;
+        int rc = PLCTAG_STATUS_OK;
+
+        memset(buf, 0xAA, sizeof(buf));
+        rc = cip_encode_path(path, &needs_connection, plc_type, buf, &size, &is_dhp, &dhp_dest);
+
+        for(size_t i = capacity; i < sizeof(buf); i++) { assert_int_equal(buf[i], 0xAA); }
+
+        if(rc == PLCTAG_STATUS_OK) {
+            assert_true((size_t)size <= capacity);
+        } else {
+            assert_int_equal(rc, PLCTAG_ERR_TOO_LARGE);
+        }
+    }
+}
+
+
+static void test_path_stays_in_buffer(void **state) {
+    char path[1024];
+
+    (void)state;
+
+    check_every_buffer_size("1,0,18,192.168.100.100,1,0,19,10.1.1.1,1,0,18,192.168.100.101,1,0", AB_PLC_LGX);
+    check_every_buffer_size("1,0,18,192.168.100.100,1,0,A:1:2", AB_PLC_PLC5);
+
+    /* IP hops alone, more than any buffer here holds. */
+    path[0] = 0;
+    for(size_t i = 0; i < 20; i++) { strcat(path, "18,192.168.100.100,"); }
+    check_every_buffer_size(path, AB_PLC_LGX);
+
+    /* one IP hop after n one-byte hops, so that it ends at, before and past the end of the buffer. */
+    for(size_t n = 240; n < 280; n++) {
+        path[0] = 0;
+        for(size_t i = 0; i < n; i++) { strcat(path, "1,"); }
+        strcat(path, "18,192.168.100.100");
+        check_every_buffer_size(path, AB_PLC_LGX);
+    }
+}
+
+
 static void test_path_fits_8_bits(void **state) {
     int size = 0;
 
@@ -280,6 +416,10 @@ int main(void) {
         cmocka_unit_test(test_connection_id_skips_zero),
         cmocka_unit_test(test_path_fits_8_bits),
         cmocka_unit_test(test_ip_addr_segment),
+        cmocka_unit_test(test_several_ip_hops),
+        cmocka_unit_test(test_ip_addr_too_long),
+        cmocka_unit_test(test_dhp_port_forms),
+        cmocka_unit_test(test_path_stays_in_buffer),
         cmocka_unit_test(test_dhp_shares_connection),
         cmocka_unit_test(test_find_matches_messaging),
         cmocka_unit_test(test_session_lock_outlives_shutdown),

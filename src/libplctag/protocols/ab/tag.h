@@ -124,7 +124,7 @@ struct ab_tag_t {
     uint32_t next_id;
 
     /* used for UDT tags. */
-    uint8_t udt_get_fields;
+    uint16_t udt_get_fields;
     uint16_t udt_id;
 
     /* data_format, set at create. */

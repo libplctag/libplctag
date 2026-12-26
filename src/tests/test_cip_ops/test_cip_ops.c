@@ -103,7 +103,6 @@ static compat_atomic_int32_t callback_armed;
 static compat_atomic_int32_t callback_slept;
 static compat_atomic_int32_t writes_started;
 static compat_atomic_int32_t writes_completed;
-static compat_atomic_int32_t reads_completed;
 
 
 static int32_t value_of(int32_t index) { return index * 3 + 1; }
@@ -375,9 +374,6 @@ static void callback(int32_t tag_id, int event, int status, void *userdata) {
 
     if(event == PLCTAG_EVENT_WRITE_STARTED) { compat_atomic_add_int32(&writes_started, 1); }
     if(event == PLCTAG_EVENT_WRITE_COMPLETED) { compat_atomic_add_int32(&writes_completed, 1); }
-
-    /* a cache hit raises READ_STARTED only, so this counts reads that reached the PLC. */
-    if(event == PLCTAG_EVENT_READ_COMPLETED) { compat_atomic_add_int32(&reads_completed, 1); }
 }
 
 
@@ -522,9 +518,10 @@ static int32_t run_read_cache(const char *base) {
     char attrs[ATTR_LEN];
     int32_t failures = 0;
     int32_t id = 0;
+    int32_t conn_id = 0;
     int32_t rc = PLCTAG_STATUS_OK;
     int32_t calls = 0;
-    int32_t real_reads = 0;
+    int64_t real_reads = 0;
     int64_t end = 0;
 
     compat_snprintf(attrs, sizeof(attrs), "%s&elem_count=1&read_cache_ms=%d&name=TestBigArray[1]", base, CACHE_MS);
@@ -532,6 +529,15 @@ static int32_t run_read_cache(const char *base) {
     id = plc_tag_create_ex(attrs, callback, NULL, DATA_TIMEOUT);
     if(id < 0) {
         printf("FAIL: unable to create the tag, %s.\n", plc_tag_decode_error(id));
+        return 1;
+    }
+
+    compat_snprintf(attrs, sizeof(attrs), "%s&name=@connection", base);
+
+    conn_id = plc_tag_create(attrs, DATA_TIMEOUT);
+    if(conn_id < 0) {
+        printf("FAIL: unable to create the @connection tag, %s.\n", plc_tag_decode_error(conn_id));
+        plc_tag_destroy(id);
         return 1;
     }
 
@@ -557,7 +563,9 @@ static int32_t run_read_cache(const char *base) {
 
     /* blocking reads more often than the window: the hits must not keep it open. */
     compat_sleep_ms(CACHE_MS + CACHE_POLL_MS, NULL);
-    compat_atomic_store_int32(&reads_completed, 0);
+
+    /* a cache hit raises READ_COMPLETED too, so count the requests the connection sent. */
+    real_reads = -plc_tag_get_int64_attribute(conn_id, "requests_sent", 0);
 
     end = compat_time_ms() + CACHE_RUN_MS;
     while(compat_time_ms() < end) {
@@ -572,8 +580,9 @@ static int32_t run_read_cache(const char *base) {
         compat_sleep_ms(CACHE_POLL_MS, NULL);
     }
 
-    real_reads = compat_atomic_load_int32(&reads_completed);
-    printf("%" PRId32 " reads in %dms with a %dms cache reached the PLC %" PRId32 " time(s).\n", calls, CACHE_RUN_MS, CACHE_MS,
+    real_reads += plc_tag_get_int64_attribute(conn_id, "requests_sent", 0);
+
+    printf("%" PRId32 " reads in %dms with a %dms cache reached the PLC %" PRId64 " time(s).\n", calls, CACHE_RUN_MS, CACHE_MS,
            real_reads);
 
     /* about one real read per window: more than one proves the window ends, fewer than half the calls that it works. */
@@ -584,6 +593,7 @@ static int32_t run_read_cache(const char *base) {
 
     failures += check_value(id, 1);
 
+    plc_tag_destroy(conn_id);
     plc_tag_destroy(id);
 
     return failures;

@@ -178,6 +178,25 @@ static int32_t run_timeline(void) {
         plc_tag_destroy(rc);
     }
 
+    /* the library destroys an auto-destroy tag on its own, so plc_tag_lock() and auto-destroy refuse each other. */
+    printf("plc_tag_lock() and auto-destroy refuse each other.\n");
+    expect_rc(plc_tag_lock(tags[TAG_D]), PLCTAG_ERR_NOT_ALLOWED, "lock an auto-destroy tag");
+
+    rc = make_tag(ATTR_NAME "=0", TAG_SCRATCH);
+    if(rc < 0) {
+        fail(plc_tag_decode_error(rc), "plain tag");
+    } else {
+        expect_rc(plc_tag_lock(rc), PLCTAG_STATUS_OK, "lock a plain tag");
+        expect_rc(plc_tag_lock(rc), PLCTAG_STATUS_OK, "lock it again (recursive)");
+        expect_rc(plc_tag_set_int_attribute(rc, ATTR_NAME, 10), PLCTAG_ERR_NOT_ALLOWED, "destroy set on a locked tag");
+        expect_rc(plc_tag_unlock(rc), PLCTAG_STATUS_OK, "unlock once");
+        expect_rc(plc_tag_set_int_attribute(rc, ATTR_NAME, 10), PLCTAG_ERR_NOT_ALLOWED, "destroy set while still locked once");
+        expect_rc(plc_tag_unlock(rc), PLCTAG_STATUS_OK, "unlock again");
+        expect_rc(plc_tag_set_int_attribute(rc, ATTR_NAME, 10), PLCTAG_STATUS_OK, "destroy set once unlocked");
+        expect_rc(plc_tag_lock(rc), PLCTAG_ERR_NOT_ALLOWED, "lock it now that it auto-destroys");
+        plc_tag_destroy(rc);
+    }
+
     wait_until(5000);
     printf("5 s: read B, set data on A, D refuses auto-sync, D set to 0.\n");
     read_tag(tags[TAG_B], "B");

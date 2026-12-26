@@ -69,17 +69,17 @@ START_PACK typedef struct {
 } END_PACK embedded_pccc;
 
 
-static int tag_read_start(plc_tag_p tag_arg);
-static int tag_status(plc_tag_p tag_arg);
-static int tag_tickler(plc_tag_p tag_arg);
-static int tag_write_start(plc_tag_p tag_arg);
+static int tag_read_start_unsafe(plc_tag_p tag_arg);
+static int tag_status_unsafe(plc_tag_p tag_arg);
+static int tag_tickler_unsafe(plc_tag_p tag_arg);
+static int tag_write_start_unsafe(plc_tag_p tag_arg);
 
 struct tag_vtable_t lgx_pccc_vtable = {
-    .abort = ab_tag_vtable_abort,
-    .read = tag_read_start,
-    .status = tag_status,
-    .tickler = tag_tickler,
-    .write = tag_write_start,
+    .abort = ab_tag_vtable_abort_unsafe,
+    .read = tag_read_start_unsafe,
+    .status = tag_status_unsafe,
+    .tickler = tag_tickler_unsafe,
+    .write = tag_write_start_unsafe,
     .wake_plc = NULL,
     .tag_data_written = NULL,
 
@@ -91,11 +91,11 @@ static int check_read_status(ab_tag_p tag);
 static int check_write_status(ab_tag_p tag);
 
 /*
- * tag_status
+ * tag_status_unsafe
  *
  * CIP/PCCC-specific status.
  */
-int tag_status(plc_tag_p tag_arg) {
+int tag_status_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     if(!tag->session) {
         /* this is not OK.  This is fatal! */
@@ -110,13 +110,13 @@ int tag_status(plc_tag_p tag_arg) {
 }
 
 
-int tag_tickler(plc_tag_p tag_arg) {
+int tag_tickler_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
     pdebug(DEBUG_MODULE_AB_EIP_LGX_PCCC, DEBUG_SPEW, tag->tag_id, "Starting.");
 
-    rc = check_request_status(tag);
+    rc = check_request_status_unsafe(tag);
     if(rc != PLCTAG_STATUS_OK) { return rc; }
 
     if(tag->read_in_progress) {
@@ -156,12 +156,12 @@ int tag_tickler(plc_tag_p tag_arg) {
 
 
 /*
- * tag_read_start
+ * tag_read_start_unsafe
  *
  * Start a PCCC tag read (PLC5, SLC).
  */
 
-int tag_read_start(plc_tag_p tag_arg) {
+int tag_read_start_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
     ab_request_p req = NULL;
@@ -198,7 +198,7 @@ int tag_read_start(plc_tag_p tag_arg) {
             break;
         }
 
-        rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
+        rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
         if(rc != PLCTAG_STATUS_OK) {
             tag->read_in_progress = 0;
             pdebug(DEBUG_MODULE_AB_EIP_LGX_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request. rc=%d", rc);
@@ -241,7 +241,7 @@ int tag_read_start(plc_tag_p tag_arg) {
         if(rc != PLCTAG_STATUS_OK) {
             pdebug(DEBUG_MODULE_AB_EIP_LGX_PCCC, DEBUG_ERROR, tag->tag_id, "Unable to add request to session! rc=%d", rc);
             req = rc_dec(req);
-            ab_tag_abort_request(tag);
+            ab_tag_abort_request_unsafe(tag);
             break;
         }
         tag->req = req;
@@ -363,19 +363,19 @@ static int check_read_status(ab_tag_p tag) {
         mem_copy(tag->encoded_type_info, type_start, tag->encoded_type_info_size);
 
         // /* have the IO thread take care of the request buffers */
-        // ab_tag_abort_request(tag);
+        // ab_tag_abort_request_unsafe(tag);
 
         rc = PLCTAG_STATUS_OK;
     } while(0);
 
-    ab_tag_abort_request(tag);
+    ab_tag_abort_request_unsafe(tag);
 
     /* if this is a pre-read for a write, then pass off the the write routine */
     if(rc == PLCTAG_STATUS_OK && tag->pre_write_read) {
         pdebug(DEBUG_MODULE_AB_EIP_LGX_PCCC, DEBUG_DETAIL, tag->tag_id, "Restarting write call now.");
 
         tag->pre_write_read = 0;
-        rc = tag_write_start((plc_tag_p)tag);
+        rc = tag_write_start_unsafe((plc_tag_p)tag);
     }
 
     pdebug(DEBUG_MODULE_AB_EIP_LGX_PCCC, DEBUG_SPEW, tag->tag_id, "Done.");
@@ -384,7 +384,7 @@ static int check_read_status(ab_tag_p tag) {
 }
 
 
-int tag_write_start(plc_tag_p tag_arg) {
+int tag_write_start_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
     ab_request_p req = NULL;
@@ -412,7 +412,7 @@ int tag_write_start(plc_tag_p tag_arg) {
                    "No read has completed yet, doing pre-read to get type information.");
             tag->pre_write_read = 1;
             tag->write_in_progress = 0;
-            rc = tag_read_start((plc_tag_p)tag);
+            rc = tag_read_start_unsafe((plc_tag_p)tag);
             break;
         }
 
@@ -430,7 +430,7 @@ int tag_write_start(plc_tag_p tag_arg) {
             break;
         }
 
-        rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
+        rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
         if(rc != PLCTAG_STATUS_OK) {
             tag->write_in_progress = 0;
             pdebug(DEBUG_MODULE_AB_EIP_LGX_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request. rc=%d", rc);
@@ -475,7 +475,7 @@ int tag_write_start(plc_tag_p tag_arg) {
         if(rc != PLCTAG_STATUS_OK) {
             pdebug(DEBUG_MODULE_AB_EIP_LGX_PCCC, DEBUG_ERROR, tag->tag_id, "Unable to add request to session! rc=%d", rc);
             req = rc_dec(req);
-            ab_tag_abort_request(tag);
+            ab_tag_abort_request_unsafe(tag);
             break;
         }
         tag->req = req;
@@ -526,7 +526,7 @@ static int check_write_status(ab_tag_p tag) {
         rc = PLCTAG_STATUS_OK;
     } while(0);
 
-    ab_tag_abort_request(tag);
+    ab_tag_abort_request_unsafe(tag);
 
     pdebug(DEBUG_MODULE_AB_EIP_LGX_PCCC, DEBUG_SPEW, tag->tag_id, "Done.");
 

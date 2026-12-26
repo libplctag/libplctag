@@ -150,7 +150,7 @@ int main(int argc, char **argv) {
 /*
  * Read the shared tag for one holder.  *tag is that holder's handle, 0 before its first call; it
  * is updated when the tag has to be created again.  If holders run on different threads, they
- * share one data buffer: see plc_tag_lock() and plc_tag_unlock().
+ * share one data buffer: put a mutex around each sequence of calls, as multithread.c does.
  */
 int32_t read_shared_tag(const char *who, int32_t *tag) {
     int32_t rc = PLCTAG_STATUS_OK;

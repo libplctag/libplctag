@@ -137,23 +137,26 @@ static int check_read_status(ab_tag_p tag);
 static int check_write_status(ab_tag_p tag);
 static int calculate_write_data_per_packet(ab_tag_p tag);
 static bool uses_segments(ab_tag_p tag);
+static bool is_counted_string(ab_tag_p tag);
+static int max_read_data_size(ab_tag_p tag);
 static bool name_has_index(ab_tag_p tag);
 static int segment_read_budget(ab_tag_p tag);
 static bool reads_in_segments(ab_tag_p tag);
 static int encode_segment_path(ab_tag_p tag, uint8_t *dest, int byte_offset, int size);
 static int check_size_probe_status(ab_tag_p tag);
+static int64_t max_reply_data_size(ab_tag_p tag);
 
-static int tag_read_start(plc_tag_p tag_arg);
-static int tag_tickler(plc_tag_p tag_arg);
-static int tag_write_start(plc_tag_p tag_arg);
+static int tag_read_start_unsafe(plc_tag_p tag_arg);
+static int tag_tickler_unsafe(plc_tag_p tag_arg);
+static int tag_write_start_unsafe(plc_tag_p tag_arg);
 
 /* define the exported vtable for this tag type. */
 struct tag_vtable_t eip_cip_vtable = {
-    .abort = ab_tag_vtable_abort,
-    .read = tag_read_start,
-    .status = ab_tag_status,
-    .tickler = tag_tickler,
-    .write = tag_write_start,
+    .abort = ab_tag_vtable_abort_unsafe,
+    .read = tag_read_start_unsafe,
+    .status = ab_tag_status_unsafe,
+    .tickler = tag_tickler_unsafe,
+    .write = tag_write_start_unsafe,
     .wake_plc = NULL,
     .tag_data_written = NULL,
 
@@ -248,6 +251,10 @@ tag_byte_order_t omron_tag_byte_order = {.is_allocated = 0,
 #define CIP_SYMBOLIC_SEGMENT ((uint8_t)0x91)
 #define CIP_CMD_GET_ATTRIBUTES_ALL ((uint8_t)0x01)
 #define CIP_DATA_TYPE_STRING ((uint8_t)0xD0)
+
+/* the Logix STRING is a built-in UDT with this fixed handle: a 4-byte count, 82 characters and 2 pad bytes. */
+#define LOGIX_STRING_STRUCT_HANDLE ((uint16_t)0x0FCE)
+#define LOGIX_STRING_SIZE (88)
 #define CIP_DATA_TYPE_SHORT_STRING ((uint8_t)0xDA)
 
 
@@ -256,13 +263,13 @@ tag_byte_order_t omron_tag_byte_order = {.is_allocated = 0,
  ************************************************************************/
 
 
-int tag_tickler(plc_tag_p tag_arg) {
+int tag_tickler_unsafe(plc_tag_p tag_arg) {
     int rc = PLCTAG_STATUS_OK;
     ab_tag_p tag = (ab_tag_p)tag_arg;
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_SPEW, tag->tag_id, "Starting.");
 
-    rc = check_request_status(tag);
+    rc = check_request_status_unsafe(tag);
     if(rc != PLCTAG_STATUS_OK) { return rc; }
 
     if(tag->read_in_progress) {
@@ -306,7 +313,7 @@ int tag_tickler(plc_tag_p tag_arg) {
 
 
 /*
- * tag_read_start
+ * tag_read_start_unsafe
  *
  * This function must be called only from within one thread, or while
  * the tag's mutex is locked.
@@ -314,7 +321,7 @@ int tag_tickler(plc_tag_p tag_arg) {
  * The function starts the process of getting tag data from the PLC.
  */
 
-int tag_read_start(plc_tag_p tag_arg) {
+int tag_read_start_unsafe(plc_tag_p tag_arg) {
     int rc = PLCTAG_STATUS_OK;
     ab_tag_p tag = (ab_tag_p)tag_arg;
 
@@ -345,7 +352,7 @@ int tag_read_start(plc_tag_p tag_arg) {
 
 
 /*
- * tag_write_start
+ * tag_write_start_unsafe
  *
  * This must be called from one thread alone, or while the tag mutex is
  * locked.
@@ -353,7 +360,7 @@ int tag_read_start(plc_tag_p tag_arg) {
  * The routine starts the process of writing to a tag.
  */
 
-int tag_write_start(plc_tag_p tag_arg) {
+int tag_write_start_unsafe(plc_tag_p tag_arg) {
     int rc = PLCTAG_STATUS_OK;
     ab_tag_p tag = (ab_tag_p)tag_arg;
 
@@ -381,7 +388,7 @@ int tag_write_start(plc_tag_p tag_arg) {
         tag->pre_write_read = 1;
         tag->write_in_progress = 0; /* temporarily mask this off */
 
-        return tag_read_start((plc_tag_p)tag);
+        return tag_read_start_unsafe((plc_tag_p)tag);
     }
 
 
@@ -416,7 +423,7 @@ int build_read_request(ab_tag_p tag, int byte_offset) {
     pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_INFO, tag->tag_id, "Starting.");
 
     /* get a request buffer */
-    rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
+    rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_ERROR, tag->tag_id, "Unable to get new request.  rc=%d", rc);
         return rc;
@@ -474,8 +481,8 @@ int build_read_request(ab_tag_p tag, int byte_offset) {
             *((uint32_le *)data) = h2le32((uint32_t)byte_offset);
             data += sizeof(uint32_le);
         } else if(tag->size > 0) {
-            /* the size the last read found.  A create read does not know it, so it goes alone. */
-            req->reply_size = (int)sizeof(cip_header) + CIP_MAX_REPLY_TYPE_INFO_SIZE + tag->size;
+            /* a create read does not know its size, so it goes alone. */
+            req->reply_size = (int)sizeof(cip_header) + CIP_MAX_REPLY_TYPE_INFO_SIZE + max_read_data_size(tag);
         }
     }
 
@@ -488,7 +495,7 @@ int build_read_request(ab_tag_p tag, int byte_offset) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "Request payload (%d bytes) exceeds available space (%d bytes)!",
                packet_payload_size, available_payload);
         rc_dec(req); /* the new request is still only ours. */
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return PLCTAG_ERR_TOO_LARGE;
     }
 
@@ -504,7 +511,7 @@ int build_read_request(ab_tag_p tag, int byte_offset) {
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "Unable to add request to session! rc=%d", rc);
         rc_dec(req); /* the new request is still only ours. */
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return rc;
     }
 
@@ -528,7 +535,7 @@ int build_write_bit_request(ab_tag_p tag) {
     pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_INFO, tag->tag_id, "Starting.");
 
     /* get a request buffer */
-    rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
+    rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_ERROR, tag->tag_id, "Unable to get new request.  rc=%d", rc);
         return rc;
@@ -649,7 +656,7 @@ int build_write_bit_request(ab_tag_p tag) {
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_ERROR, tag->tag_id, "Unable to add request to session! rc=%d", rc);
         rc_dec(req); /* the new request is still only ours. */
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return rc;
     }
 
@@ -678,7 +685,7 @@ int build_write_request(ab_tag_p tag, int byte_offset) {
     if(tag->is_bit) { return build_write_bit_request(tag); }
 
     /* get a request buffer */
-    rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
+    rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_ERROR, tag->tag_id, "Unable to get new request.  rc=%d", rc);
         return rc;
@@ -797,7 +804,7 @@ int build_write_request(ab_tag_p tag, int byte_offset) {
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_ERROR, tag->tag_id, "Unable to add request to session! rc=%d", rc);
         rc_dec(req); /* the new request is still only ours. */
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return rc;
     }
 
@@ -953,6 +960,15 @@ static int check_read_status(ab_tag_p tag) {
             /* check payload size now that we have bumped past the data type info. */
             payload_size = (data_end - data);
 
+            /* the reply's type gives the most data that many elements can take; a PLC sending more is broken or hostile. */
+            if(max_reply_data_size(tag) > 0 && (int64_t)payload_size + tag->offset > max_reply_data_size(tag)) {
+                pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id,
+                       "Reply data of %" PRId64 " bytes is more than %" PRId64 " bytes, the most %d elements of type 0x%02x can take!",
+                       (int64_t)payload_size + tag->offset, max_reply_data_size(tag), tag->elem_count, tag->encoded_type_info[0]);
+                rc = PLCTAG_ERR_BAD_REPLY;
+                break;
+            }
+
             /* copy the data into the tag and realloc if we need more space. */
             if(payload_size + tag->offset > tag->size) {
                 /* a PLC can keep returning fragments forever.  Do not grow without bound. */
@@ -1011,10 +1027,10 @@ static int check_read_status(ab_tag_p tag) {
     } while(0);
 
     /* clean up the request */
-    ab_tag_abort_request_only(tag);
+    ab_tag_abort_request_only_unsafe(tag);
 
     /* the size probe goes next. */
-    if(rc == PLCTAG_STATUS_PENDING) { rc = tag_read_start((plc_tag_p)tag); }
+    if(rc == PLCTAG_STATUS_PENDING) { rc = tag_read_start_unsafe((plc_tag_p)tag); }
 
     /* are we actually done? */
     if(rc == PLCTAG_STATUS_OK) {
@@ -1026,9 +1042,20 @@ static int check_read_status(ab_tag_p tag) {
             rc = PLCTAG_ERR_PARTIAL;
         } else if(!tag->pre_write_read && partial_data) {
             /* call read start again to get the next piece */
-            pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_DETAIL, tag->tag_id, "calling tag_read_start() to get the next chunk.");
-            rc = tag_read_start((plc_tag_p)tag);
+            pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_DETAIL, tag->tag_id, "calling tag_read_start_unsafe() to get the next chunk.");
+            rc = tag_read_start_unsafe((plc_tag_p)tag);
         } else {
+            /*
+             * The PLC's data can be smaller than last time: a packed string that got shorter.  The
+             * tag takes the PLC's size, so no stale bytes are left at the end to read or write back.
+             */
+            if(!tag->pre_write_read && tag->offset > 0 && tag->offset < tag->size) {
+                pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_DETAIL, tag->tag_id, "Shrinking tag data from %d to %d bytes.", tag->size,
+                       tag->offset);
+                tag->size = tag->offset;
+                tag->elem_size = tag->size / tag->elem_count;
+            }
+
             tag->offset = 0;
 
             /* the transfer is over one way or the other, so start the next one clean. */
@@ -1038,7 +1065,7 @@ static int check_read_status(ab_tag_p tag) {
             if(tag->pre_write_read) {
                 pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_DETAIL, tag->tag_id, "Restarting write call now.");
                 tag->pre_write_read = 0;
-                rc = tag_write_start((plc_tag_p)tag);
+                rc = tag_write_start_unsafe((plc_tag_p)tag);
             } else if(tag->is_bit && tag->bit >= tag->size * 8) {
                 /* the name cannot say how wide the element is; the first read does.  A bit tag is one element. */
                 pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "Bit %d is past the end of a %d byte element!", tag->bit,
@@ -1058,7 +1085,7 @@ static int check_read_status(ab_tag_p tag) {
         }
 
         /* clean up everything if this tag is not pending. */
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
     }
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_SPEW, tag->tag_id, "Done.");
@@ -1107,13 +1134,13 @@ static int check_write_status(ab_tag_p tag) {
         }
     } while(0);
 
-    ab_tag_abort_request_only(tag);
+    ab_tag_abort_request_only_unsafe(tag);
 
     if(rc == PLCTAG_STATUS_OK) {
         if(tag->offset < tag->size) {
 
             pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_DETAIL, tag->tag_id, "Write not complete, triggering next round.");
-            rc = tag_write_start((plc_tag_p)tag);
+            rc = tag_write_start_unsafe((plc_tag_p)tag);
         } else {
             /* only clear this if we are done. */
             tag->offset = 0;
@@ -1244,14 +1271,27 @@ int calculate_write_data_per_packet(ab_tag_p tag) {
 static bool uses_segments(ab_tag_p tag) {
     if(ab_plc_type_get(tag->plc_type)->fragmented || tag->is_bit || name_has_index(tag)) { return false; }
 
-    if(tag->elem_type == AB_TYPE_STRING || tag->elem_type == AB_TYPE_SHORT_STRING) { return false; }
+    return !is_counted_string(tag);
+}
 
-    if(tag->encoded_type_info_size > 0
-       && (tag->encoded_type_info[0] == CIP_DATA_TYPE_STRING || tag->encoded_type_info[0] == CIP_DATA_TYPE_SHORT_STRING)) {
-        return false;
-    }
 
-    return true;
+/* each element is a count and that many characters, so its size changes with its text. */
+static bool is_counted_string(ab_tag_p tag) {
+    if(tag->elem_type == AB_TYPE_STRING || tag->elem_type == AB_TYPE_SHORT_STRING) { return true; }
+
+    return tag->encoded_type_info_size > 0
+           && (tag->encoded_type_info[0] == CIP_DATA_TYPE_STRING || tag->encoded_type_info[0] == CIP_DATA_TYPE_SHORT_STRING);
+}
+
+
+/*
+ * The most data a read of the whole tag can return: the size the last read found or, for strings,
+ * whose text can have grown since, the most their type can hold.
+ */
+static int max_read_data_size(ab_tag_p tag) {
+    int64_t type_max = is_counted_string(tag) ? max_reply_data_size(tag) : 0;
+
+    return (type_max > tag->size) ? (int)type_max : tag->size;
 }
 
 
@@ -1283,6 +1323,71 @@ static int segment_read_budget(ab_tag_p tag) {
                  - 8; /* MAGIC fudge factor, as for writes */
 
     return (budget / split) * split;
+}
+
+
+/*
+ * The most data bytes a read reply can hold for the tag's elements, from the reply's type byte, or
+ * 0 for no limit.  Atomic types are a fixed size and the counted strings hold at most what their
+ * count can say.  A structure has no limit here: on Micro800 its size on the wire changes with
+ * the strings in it.
+ */
+static int64_t max_reply_data_size(ab_tag_p tag) {
+    int64_t elem_max = 0;
+
+    if(tag->encoded_type_info_size == 0) { return 0; }
+
+    switch(tag->encoded_type_info[0]) {
+        case AB_CIP_DATA_BIT:
+        case AB_CIP_DATA_SINT:
+        case AB_CIP_DATA_USINT:
+        case AB_CIP_DATA_BYTE: elem_max = 1; break;
+
+        case AB_CIP_DATA_INT:
+        case AB_CIP_DATA_UINT:
+        case AB_CIP_DATA_WORD:
+        case AB_CIP_DATA_DATE:
+        case AB_CIP_DATA_ITIME:
+        case AB_CIP_DATA_ENGUNIT: elem_max = 2; break;
+
+        case AB_CIP_DATA_DINT:
+        case AB_CIP_DATA_UDINT:
+        case AB_CIP_DATA_DWORD:
+        case AB_CIP_DATA_REAL:
+        case AB_CIP_DATA_STIME:
+        case AB_CIP_DATA_TIME_OF_DAY:
+        case AB_CIP_DATA_FTIME:
+        case AB_CIP_DATA_TIME: elem_max = 4; break;
+
+        case AB_CIP_DATA_LINT:
+        case AB_CIP_DATA_ULINT:
+        case AB_CIP_DATA_LWORD:
+        case AB_CIP_DATA_LREAL:
+        case AB_CIP_DATA_DATE_AND_TIME:
+        case AB_CIP_DATA_LTIME: elem_max = 8; break;
+
+        case AB_CIP_DATA_SHORT_STRING: elem_max = 1 + 255; break;
+        /*
+         * The CIP STRING holds a 2-byte count and 82 bytes of characters on every PLC.  Only the
+         * wire encoding differs: Rockwell sends all 84 bytes; Omron sends the count, the valid
+         * characters and a NUL, which is one byte more than 84 if all 82 are used.
+         */
+        case AB_CIP_DATA_STRING: elem_max = 2 + 82 + 1; break;
+        case AB_CIP_DATA_STRING2: elem_max = 2 + (2 * 65535); break;
+
+        /* other structures have no limit by type; their size comes from the UDT definition. */
+        case AB_CIP_DATA_ABREV_STRUCT:
+            if(tag->plc_type == AB_PLC_LGX && tag->encoded_type_info_size >= 4
+               && (uint16_t)(tag->encoded_type_info[2] | (tag->encoded_type_info[3] << 8)) == LOGIX_STRING_STRUCT_HANDLE) {
+                elem_max = LOGIX_STRING_SIZE;
+                break;
+            }
+            return 0;
+
+        default: return 0;
+    }
+
+    return elem_max * (tag->elem_count > 0 ? tag->elem_count : 1);
 }
 
 
@@ -1369,13 +1474,13 @@ static int check_size_probe_status(ab_tag_p tag) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_DETAIL, tag->tag_id, "Variable is %d bytes, reading it in segments.", tag->size);
     } while(0);
 
-    ab_tag_abort_request_only(tag);
+    ab_tag_abort_request_only_unsafe(tag);
 
-    if(rc == PLCTAG_STATUS_OK) { rc = tag_read_start((plc_tag_p)tag); }
+    if(rc == PLCTAG_STATUS_OK) { rc = tag_read_start_unsafe((plc_tag_p)tag); }
 
     if(rc != PLCTAG_STATUS_PENDING) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "Error reading tag data! rc=%d %s", rc, plc_tag_decode_error(rc));
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
     }
 
     return rc;

@@ -74,6 +74,8 @@ static void test_mem_free(const void *mem);
 
 static int32_t failures = 0;
 
+/* the watch_* state is shared with test_rc_dec() and logger(), which also run on the tickler thread. */
+static mutex_t watch_mu;
 static const char *watch_func = NULL;
 static plc_tag_p watch_tag = NULL;
 static int32_t saved_tag_id = 0;
@@ -88,11 +90,14 @@ static size_t freed_count = 0;
 
 
 static void *test_rc_dec(const char *func, int line_num, void *ref) {
-    if(watch_func && ref == (void *)watch_tag && strcmp(func, watch_func) == 0 && !released) {
-        released = true;
-        saved_tag_id = watch_tag->tag_id;
-        watch_tag->tag_id = POISON_TAG_ID;
-        watch_tag->status = SENTINEL_STATUS;
+    /* the rc_dec macro sends the tickler thread's releases here too. */
+    critical_block(&watch_mu) {
+        if(watch_func && ref == (void *)watch_tag && strcmp(func, watch_func) == 0 && !released) {
+            released = true;
+            saved_tag_id = watch_tag->tag_id;
+            watch_tag->tag_id = POISON_TAG_ID;
+            watch_tag->status = SENTINEL_STATUS;
+        }
     }
 
     return rc_dec_impl(func, line_num, ref);
@@ -118,10 +123,10 @@ static bool logged_by(const char *message, const char *func) {
 
 
 static void logger(int32_t tag_id, int debug_level, const char *message) {
-    const char *func = watch_func;
-
     /* C1 is about the API call's own code.  The tickler thread logs the tag's ID too, but under its own reference. */
-    if(tag_id == POISON_TAG_ID && func && logged_by(message, func)) { saw_poison = true; }
+    critical_block(&watch_mu) {
+        if(tag_id == POISON_TAG_ID && watch_func && logged_by(message, watch_func)) { saw_poison = true; }
+    }
 
     if(strstr(message, " plc_tag_register_logger:") || strstr(message, " plc_tag_unregister_logger:")) {
         logger_lines++;
@@ -139,18 +144,28 @@ static void ext_callback(int32_t tag_id, int event, int status, void *user_data)
 
 
 static void watch(const char *func, plc_tag_p tag) {
-    watch_func = func;
-    watch_tag = tag;
-    released = false;
-    saw_poison = false;
+    critical_block(&watch_mu) {
+        watch_func = func;
+        watch_tag = tag;
+        released = false;
+        saw_poison = false;
+    }
 }
 
 
 static void check_untouched(const char *func) {
-    if(!released) {
+    bool was_released = false;
+    bool poisoned = false;
+
+    critical_block(&watch_mu) {
+        was_released = released;
+        poisoned = saw_poison;
+        watch_func = NULL;
+    }
+
+    if(!was_released) {
         fprintf(stderr, "FAIL %s: never released its reference.\n", func);
         failures++;
-        watch_func = NULL;
         return;
     }
 
@@ -159,13 +174,12 @@ static void check_untouched(const char *func) {
         failures++;
     }
 
-    if(saw_poison) {
+    if(poisoned) {
         fprintf(stderr, "FAIL %s: read tag->tag_id after rc_dec() (C1).\n", func);
         failures++;
     }
 
     watch_tag->tag_id = saved_tag_id;
-    watch_func = NULL;
 }
 
 
@@ -423,6 +437,11 @@ static void test_get_int64_attribute(void) {
 
 
 int main(void) {
+    if(mutex_init(&watch_mu) != PLCTAG_STATUS_OK) {
+        fprintf(stderr, "FAIL: unable to create the watch mutex.\n");
+        return 1;
+    }
+
     plc_tag_set_debug_level(PLCTAG_DEBUG_DETAIL);
     (void)plc_tag_register_logger(logger);
 
@@ -437,6 +456,7 @@ int main(void) {
 
     (void)plc_tag_unregister_logger();
     plc_tag_shutdown();
+    mutex_destroy(&watch_mu);
 
     printf("%s: %" PRId32 " failure(s).\n", failures ? "FAILED" : "PASSED", failures);
 

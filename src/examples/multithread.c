@@ -47,9 +47,9 @@
 #define MAX_THREADS (300)
 
 /*
- * Many threads read, change and write one tag.  plc_tag_lock() keeps each thread's read,
- * change and write together, so no thread writes back a value another thread has already
- * changed.
+ * Many threads read, change and write one tag.  A mutex keeps each thread's read, change and
+ * write together, so no thread writes back a value another thread has already changed.  Do not
+ * take such a mutex in a tag callback: that can deadlock.
  *
  *     multithread --tag=<tag string> [--threads=N] [--seconds=S]
  *
@@ -67,7 +67,7 @@
 
 static compat_atomic_int32_t done = {0};
 
-/* the number of lock, read or write calls that failed, in all threads. */
+/* the number of read or write calls that failed, in all threads. */
 static compat_atomic_int32_t failures = {0};
 
 void interrupt_handler(void) { compat_atomic_store_int32(&done, 1); }
@@ -75,6 +75,9 @@ void interrupt_handler(void) { compat_atomic_store_int32(&done, 1); }
 
 /* global to cheat on passing it to threads. */
 volatile int32_t tag;
+
+/* held by a thread for its whole read, change and write of the tag. */
+static compat_mutex_t tag_mutex;
 
 /* 2 or 4: the size of the tag's integer. */
 static int32_t elem_size = 0;
@@ -96,45 +99,36 @@ void *thread_func(void *data) {
         /* capture the starting time */
         start = compat_time_ms();
 
-        /* use do/while to allow easy exit without return */
-        do {
-            rc = plc_tag_lock(tag);
+        compat_mutex_lock(&tag_mutex);
 
-            if(rc != PLCTAG_STATUS_OK) {
-                value = 1000;
-                break; /* punt, no lock */
-            }
+        rc = plc_tag_read(tag, DATA_TIMEOUT);
 
-            rc = plc_tag_read(tag, DATA_TIMEOUT);
+        if(rc != PLCTAG_STATUS_OK) {
+            value = 1001;
+        } else {
+            value = (elem_size == 2) ? (int)plc_tag_get_int16(tag, 0) : (int)plc_tag_get_int32(tag, 0);
 
-            if(rc != PLCTAG_STATUS_OK) {
-                value = 1001;
+            /* increment the value */
+            value = (value > 500 ? 0 : value + 1);
+
+            // NOLINTNEXTLINE
+            fprintf(stderr, "Thread %d setting tag to value %d.\n", tid, value);
+
+            /* yes, we should be checking this return value too... */
+            if(elem_size == 2) {
+                plc_tag_set_int16(tag, 0, (int16_t)value);
             } else {
-                value = (elem_size == 2) ? (int)plc_tag_get_int16(tag, 0) : (int)plc_tag_get_int32(tag, 0);
-
-                /* increment the value */
-                value = (value > 500 ? 0 : value + 1);
-
-                // NOLINTNEXTLINE
-                fprintf(stderr, "Thread %d setting tag to value %d.\n", tid, value);
-
-                /* yes, we should be checking this return value too... */
-                if(elem_size == 2) {
-                    plc_tag_set_int16(tag, 0, (int16_t)value);
-                } else {
-                    plc_tag_set_int32(tag, 0, (int32_t)value);
-                }
-
-                /* write the value */
-                rc = plc_tag_write(tag, DATA_TIMEOUT);
+                plc_tag_set_int32(tag, 0, (int32_t)value);
             }
 
-            /* yes, we should look at the return value */
-            plc_tag_unlock(tag);
+            /* write the value */
+            rc = plc_tag_write(tag, DATA_TIMEOUT);
+        }
 
-            /* give up the CPU */
-            compat_sleep_ms(10, NULL);
-        } while(0);
+        compat_mutex_unlock(&tag_mutex);
+
+        /* give up the CPU */
+        compat_sleep_ms(10, NULL);
 
         end = compat_time_ms();
 
@@ -230,6 +224,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if(compat_mutex_init(&tag_mutex) != 0) {
+        // NOLINTNEXTLINE
+        fprintf(stderr, "ERROR: could not create the mutex!\n");
+        plc_tag_destroy(tag);
+        return 1;
+    }
+
     /* create the read threads */
     // NOLINTNEXTLINE
     fprintf(stderr, "Creating %d threads.\n", num_threads);
@@ -245,6 +246,7 @@ int main(int argc, char **argv) {
 
     for(thread_id = 0; thread_id < num_threads; thread_id++) { compat_thread_join(thread[thread_id], NULL); }
 
+    compat_mutex_destroy(&tag_mutex);
     plc_tag_destroy(tag);
 
     // NOLINTNEXTLINE

@@ -63,7 +63,7 @@ typedef enum {
  * ================================================================ */
 
 #define ARGS_MAX_FLAGS 64
-#define ARGS_MAX_REPETITIONS 256
+#define ARGS_MAX_REPETITIONS 1000
 
 /* ================================================================
  * Type Definitions

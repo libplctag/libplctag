@@ -1,0 +1,118 @@
+[1/29] tags=1 conns=1 run 1
+[1/29] tags=1 conns=1 run 2
+[1/29] tags=1 conns=1 run 3
+[2/29] tags=2 conns=1 run 1
+[2/29] tags=2 conns=1 run 2
+[2/29] tags=2 conns=1 run 3
+[3/29] tags=2 conns=2 run 1
+[3/29] tags=2 conns=2 run 2
+[3/29] tags=2 conns=2 run 3
+[4/29] tags=5 conns=1 run 1
+[4/29] tags=5 conns=1 run 2
+[4/29] tags=5 conns=1 run 3
+[5/29] tags=5 conns=5 run 1
+[5/29] tags=5 conns=5 run 2
+[5/29] tags=5 conns=5 run 3
+[6/29] tags=10 conns=1 run 1
+[6/29] tags=10 conns=1 run 2
+[6/29] tags=10 conns=1 run 3
+[7/29] tags=10 conns=2 run 1
+[7/29] tags=10 conns=2 run 2
+[7/29] tags=10 conns=2 run 3
+[8/29] tags=10 conns=5 run 1
+[8/29] tags=10 conns=5 run 2
+[8/29] tags=10 conns=5 run 3
+[9/29] tags=10 conns=10 run 1
+[9/29] tags=10 conns=10 run 2
+[9/29] tags=10 conns=10 run 3
+[10/29] tags=100 conns=1 run 1
+[10/29] tags=100 conns=1 run 2
+[10/29] tags=100 conns=1 run 3
+[11/29] tags=100 conns=2 run 1
+[11/29] tags=100 conns=2 run 2
+[11/29] tags=100 conns=2 run 3
+[12/29] tags=100 conns=5 run 1
+[12/29] tags=100 conns=5 run 2
+[12/29] tags=100 conns=5 run 3
+[13/29] tags=100 conns=10 run 1
+[13/29] tags=100 conns=10 run 2
+[13/29] tags=100 conns=10 run 3
+[14/29] tags=100 conns=20 run 1
+[14/29] tags=100 conns=20 run 2
+[14/29] tags=100 conns=20 run 3
+[15/29] tags=200 conns=1 run 1
+[15/29] tags=200 conns=1 run 2
+[15/29] tags=200 conns=1 run 3
+[16/29] tags=200 conns=2 run 1
+[16/29] tags=200 conns=2 run 2
+[16/29] tags=200 conns=2 run 3
+[17/29] tags=200 conns=5 run 1
+[17/29] tags=200 conns=5 run 2
+[17/29] tags=200 conns=5 run 3
+[18/29] tags=200 conns=10 run 1
+[18/29] tags=200 conns=10 run 2
+[18/29] tags=200 conns=10 run 3
+[19/29] tags=200 conns=20 run 1
+[19/29] tags=200 conns=20 run 2
+[19/29] tags=200 conns=20 run 3
+[20/29] tags=500 conns=1 run 1
+[20/29] tags=500 conns=1 run 2
+[20/29] tags=500 conns=1 run 3
+[21/29] tags=500 conns=2 run 1
+[21/29] tags=500 conns=2 run 2
+[21/29] tags=500 conns=2 run 3
+[22/29] tags=500 conns=5 run 1
+[22/29] tags=500 conns=5 run 2
+[22/29] tags=500 conns=5 run 3
+[23/29] tags=500 conns=10 run 1
+[23/29] tags=500 conns=10 run 2
+[23/29] tags=500 conns=10 run 3
+[24/29] tags=500 conns=20 run 1
+[24/29] tags=500 conns=20 run 2
+[24/29] tags=500 conns=20 run 3
+[25/29] tags=1000 conns=1 run 1
+[25/29] tags=1000 conns=1 run 2
+[25/29] tags=1000 conns=1 run 3
+[26/29] tags=1000 conns=2 run 1
+[26/29] tags=1000 conns=2 run 2
+[26/29] tags=1000 conns=2 run 3
+[27/29] tags=1000 conns=5 run 1
+[27/29] tags=1000 conns=5 run 2
+[27/29] tags=1000 conns=5 run 3
+[28/29] tags=1000 conns=10 run 1
+[28/29] tags=1000 conns=10 run 2
+[28/29] tags=1000 conns=10 run 3
+[29/29] tags=1000 conns=20 run 1
+[29/29] tags=1000 conns=20 run 2
+[29/29] tags=1000 conns=20 run 3
+
+  tags conns  ok      ops/s  cpu us/op  peak RSS KB  RSS growth KB
+     1     1   3      23331      62.39         2069            389
+     2     1   3      43549      32.52         2075            395
+     2     2   3      31509      56.48         2123            443
+     5     1   3      78531      17.44         2091            384
+     5     5   3      46543      50.94         2208            501
+    10     1   3     115442      11.42         2213            491
+    10     2   3     103084      16.43         2240            517
+    10     5   3      71294      34.38         2304            581
+    10    10   3      57266      49.33         2421            699
+   100     1   3     187392       6.05         3045           1045
+   100     2   3     272781       5.04         3061           1061
+   100     5   3     276178       8.85         3141           1141
+   100    10   3     130268      25.38         3243           1243
+   100    20   3      91298      38.32         3477           1477
+   200     1   3     220857       5.15         3872           1568
+   200     2   3     356091       3.80         3925           1621
+   200     5   3     327284       7.66         3979           1675
+   200    10   3     142609      24.58         4091           1787
+   200    20   3      93872      40.35         4325           2021
+   500     1   3     267555       4.37         6384           3184
+   500     2   3     459822       3.15         6357           3168
+   500     5   3     425295       5.91         6427           3227
+   500    10   3     180832      17.50         6565           3365
+   500    20   3     121748      28.45         6795           3595
+  1000     1   3     358726       3.68        10555           5851
+  1000     2   3     588136       2.65        10533           5829
+  1000     5   3     588029       4.57        10576           5872
+  1000    10   3     259363      10.90        10715           6011
+  1000    20   3     146878      24.39        11019           6315

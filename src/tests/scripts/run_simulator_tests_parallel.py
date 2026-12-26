@@ -330,19 +330,20 @@ def list_tags_cip_tests(sec, label: str, tag: str, content: str, **kw) -> None:
                                              expected=1, json=True))
 
 
-def data_format_refused(sec, label: str, tag: str, error: str = "PLCTAG_ERR_UNSUPPORTED", **kw) -> None:
-    """The create fails with error."""
-    sec.test(f"data_format refused: {label}", [exe("test_data_format"), f"--tag={tag}", f"--expect={error}"], Group.FUNCTIONAL, **kw)
+def data_format_ignored(sec, label: str, tag: str, **kw) -> None:
+    """A tag other than @tags or @udt/N is created as if data_format were not there."""
+    sec.test(f"data_format ignored: {label}", [exe("test_data_format"), f"--tag={tag}", "--expect=PLCTAG_STATUS_OK"],
+             Group.FUNCTIONAL, **kw)
 
 
 REQUIRED_EXECUTABLES = [
-    "ab_server", "modbus_server", "list_tags_cip", "test_tag_listing_reread", "scan_eip_network", "get_identity", "identity_shared", "test_create_shutdown_race",
+    "ab_server", "modbus_server", "list_tags_cip", "test_tag_listing_reread", "scan_eip_network", "get_identity", "identity_shared", "test_create_shutdown_race", "test_callback_rules", "test_lock_destroy", "test_read_write_events",
     "strings", "simple", "bits", "async", "multithread", "shared_tag",
     "tag_rw2", "test_connection_stress", "test_create_from_tag", "test_data_format", "test_connection_tag",
     "test_callback_destroy", "test_timeout_next", "test_create_fail_callback", "test_cip_ops", "test_modbus_ops", "test_modbus_split_write",
     "test_connection_tag_late_join", "test_fairness", "test_auto_sync", "test_callback",
     "test_callback_ex", "test_callback_ex_async", "test_idle_disconnect", "test_retry_attr", "test_conn_settings",
-    "test_modbus_multiple", "test_omron_destroy", "test_omron_frag", "test_raw_cip", "test_reconnect_after_outage_async",
+    "test_modbus_multiple", "test_string_size_change", "test_omron_destroy", "test_omron_frag", "test_raw_cip", "test_reconnect_after_outage_async",
     "test_reconnect_after_outage_sync", "test_idle_peer_close", "test_shutdown", "test_shutdown_drain", "test_ab_server_framing", "test_modbus_server_framing",
     "test_set_size_fixed", "test_shutdown_restart", "test_special", "test_string", "test_tag_attributes",
     "test_tag_type_attribute", "thread_stress", "stress_rc_mem", "test_indexed_tags",
@@ -662,7 +663,7 @@ def build_manifest() -> Manifest:
               check=CheckSpec(log_file=lgx_udt_uc.server_log_file, pattern=r"Template 5 read from [1-9]\d*:",
                               expected=1, at_least=True))
 
-    # data_format: @tags and @udt/N as JSON or raw, and refused on every other tag.
+    # data_format: @tags and @udt/N as JSON or raw, and ignored on every other tag.
     lgx_base = "protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0"
     data_format_json_tests(sec, "AB ControlLogix", f"{lgx_base}&plc=ControlLogix",
                            r'^JSON: (?=.*\{"name":"Grid","instance_id":\d+,"type":\{"kind":"atomic","code":195,"name":"INT"\},"elem_size":2,"dims":\[2,3\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=1,0&plc=ControlLogix&elem_count=6&name=Grid"\})'
@@ -675,15 +676,17 @@ def build_manifest() -> Manifest:
               server=listing_server)
     sec.test("check: data_format reads back as raw (AB ControlLogix)", None, F, depends_on=lgx_raw.id, ports_needed=0,
               check=CheckSpec(log_file=lgx_raw.log_file, pattern=r'^data_format is "raw"\.$', expected=1))
-    for label, attrs, error in (
-            ("not raw or json", "plc=ControlLogix&name=@tags&data_format=xml", "PLCTAG_ERR_BAD_PARAM"),
-            ("json on a data tag", "plc=ControlLogix&name=TestString&data_format=json", "PLCTAG_ERR_UNSUPPORTED"),
-            ("raw on a data tag", "plc=ControlLogix&name=TestString&data_format=raw", "PLCTAG_ERR_UNSUPPORTED"),
-            ("json on a data tag, PLC type from Identity", "name=TestString&data_format=json", "PLCTAG_ERR_UNSUPPORTED"),
-            ("json on @identity", "plc=ControlLogix&name=@identity&data_format=json", "PLCTAG_ERR_UNSUPPORTED"),
-            ("json on @raw", "plc=ControlLogix&name=@raw&data_format=json", "PLCTAG_ERR_UNSUPPORTED"),
-            ("json on @connection", "plc=ControlLogix&name=@connection&data_format=json", "PLCTAG_ERR_UNSUPPORTED")):
-        data_format_refused(sec, f"{label} (AB ControlLogix)", f"{lgx_base}&{attrs}", error, server=listing_server)
+    sec.test("data_format refused: not raw or json (AB ControlLogix)",
+              [exe("test_data_format"), f"--tag={lgx_base}&plc=ControlLogix&name=@tags&data_format=xml",
+               "--expect=PLCTAG_ERR_BAD_PARAM"], F, server=listing_server)
+    for label, attrs in (
+            ("json on a data tag", "plc=ControlLogix&name=TestString&data_format=json"),
+            ("raw on a data tag", "plc=ControlLogix&name=TestString&data_format=raw"),
+            ("json on a data tag, PLC type from Identity", "name=TestString&data_format=json"),
+            ("json on @identity", "plc=ControlLogix&name=@identity&data_format=json"),
+            ("json on @raw", "plc=ControlLogix&name=@raw&data_format=json"),
+            ("json on @connection", "plc=ControlLogix&name=@connection&data_format=json")):
+        data_format_ignored(sec, f"{label} (AB ControlLogix)", f"{lgx_base}&{attrs}", server=listing_server)
     # Several raw tags at once so the connection bundles their CIP messages into one
     # Multiple Service Packet, which assembles and splits differently from a lone request.
     # Writing a tag the caller never read: the library has to fetch the type itself and
@@ -812,11 +815,13 @@ def build_manifest() -> Manifest:
     sec.test("find_or_create_tag finds or creates a shared tag (AB ControlLogix)",
               [exe("test_find_or_create_tag"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=TestBigArray[0]",
                f"--missing-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=No_Such_Tag"], T)
-    # Create reads are packed with a guessed reply size.  At a 1 ms delay, 10000 unpacked create
-    # reads take over 12 s on one connection; packed they take well under a second.  The LINT
-    # elements are bigger than the guess, so their packed create reads come back partial.  The
-    # empty-fragment server answers the first reads with no data at all, which must send those
-    # create reads again on their own rather than guess forever.
+    # Create reads are packed with a guessed reply size.  At a 1 ms delay, 10000 create reads on
+    # one connection take well under a second, but have taken 23 s under TSan on a slow CI machine.
+    # Unpacked they take about 15 s, or 45 s under TSan, so the 60 s limit only catches creates that
+    # get far slower, not ones that are no longer packed.  The LINT elements are bigger than the
+    # guess, so their packed create reads come back partial.  The empty-fragment server answers the
+    # first reads with no data at all, which must send those create reads again on their own rather
+    # than guess forever.
     many_tags_server = ServerSpec(
         exe_path=exe("ab_server"),
         args_template=["--plc=ControlLogix", "--port={PORT}", "--path=1,0", "--delay-ms=1",
@@ -831,7 +836,7 @@ def build_manifest() -> Manifest:
     )
     sec.test("10000 tags create packed, write and read back (AB ControlLogix)",
               [exe("test_many_tags"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix",
-               "--name=perfTag", "--tags=10000", "--max-create-ms=20000"], T, server=many_tags_server)
+               "--name=perfTag", "--tags=10000", "--max-create-ms=60000"], T, server=many_tags_server)
     sec.test("2000 LINT tags: packed create reads larger than the guess (AB ControlLogix)",
               [exe("test_many_tags"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix",
                "--name=perfLint", "--tags=2000", "--threads=4"], T, server=many_tags_server)
@@ -875,6 +880,17 @@ def build_manifest() -> Manifest:
     sec.test("shutdown drains 60 slow connections in parallel and leaves no threads",
               [exe("test_shutdown_drain"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestDINT",
                "--conns=60", "--max-ms=3000"], T, server=shutdown_drain_server)
+    # Every read and write raises one STARTED and one COMPLETED with its result (a timeout, an
+    # abort, a cache hit included); a refused call raises one STARTED with the error (#699).
+    # Each reply is delayed 500 ms, so a 100 ms timeout always expires.
+    slow_reply_server = ServerSpec(
+        exe_path=exe("ab_server"),
+        args_template=["--plc=ControlLogix", "--port={PORT}", "--path=1,0", "--delay-ms=500",
+                        "--tag=TestDINT:DINT[1]"],
+        startup_wait_s=1,
+    )
+    sec.test("read and write events: one STARTED and one COMPLETED, refusals one STARTED",
+              [exe("test_read_write_events"), f"--gateway={gw}"], T, server=slow_reply_server)
     sec.test("connection tag connection state transitions (ControlLogix)",
               [exe("test_connection_tag"), f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&connection_inactivity_timeout_ms=5000&name=@connection"], T)
     # The status must be the connection's own and not only what callbacks were told, so an app
@@ -1415,10 +1431,20 @@ def build_manifest() -> Manifest:
     # shutdown got its DESTROYED event.
     sec.test("create racing shutdown leaves no tag behind",
               [exe("test_create_shutdown_race")], F, server=None, ports_needed=0)
-    # The system tags: version and debug, and what they refuse (auto-destroy, other names).
+    # From a tag callback (application and library thread) or the logger callback,
+    # plc_tag_shutdown(), plc_tag_lock() and timed create/read/write are refused; a negative
+    # timeout is BAD_PARAM; a logger callback that calls the library while another thread
+    # unregisters the logger does not deadlock.  Needs no server.
+    sec.test("callbacks: waiting calls refused, negative timeouts, logger unregister does not deadlock",
+              [exe("test_callback_rules")], F, server=None, ports_needed=0)
+    # A tag destroyed (plc_tag_destroy() or plc_tag_shutdown()) while one thread holds its
+    # plc_tag_lock() and another waits: the waiter returns NOT_FOUND.  Needs no server.
+    sec.test("plc_tag_lock() waiter returns when the locked tag is destroyed",
+              [exe("test_lock_destroy")], F, server=None, ports_needed=0)
+    # The system tags: version and debug, auto-destroy ignored and other names refused.
     sec.test("system tags, and their refusals",
               [exe("test_special")], F, server=None, ports_needed=0)
-    data_format_refused(sec, "json on a system tag", "protocol=system&name=version&data_format=json", server=None,
+    data_format_ignored(sec, "json on a system tag", "protocol=system&name=version&data_format=json", server=None,
                         ports_needed=0)
     sec.test("plc_tag_set_size is refused on a system tag",
               [exe("test_set_size_fixed"), "--tag=protocol=system&name=version"], F, server=None, ports_needed=0)
@@ -1531,6 +1557,11 @@ def build_manifest() -> Manifest:
                "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&plc=micro800&elem_count=4"
                "&allow_field_resize=1&name=VarShort",
                "--debug=4", "--write=w0,ww1,www2,wwww3"], F)
+    # One tag writes strings that grow, shrink and empty the packed array; a second tag reads it
+    # back.  The reader's size must follow each change, and its strings and bytes must match.
+    sec.test("Micro800 packed SHORT_STRING size change seen by a second tag",
+              [exe("test_string_size_change"),
+               "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&plc=micro800&elem_count=4&name=VarShort"], F)
 
     # --- Omron section ---------------------------------------------------------
     omron_server = ServerSpec(
@@ -1583,6 +1614,9 @@ def build_manifest() -> Manifest:
               check=CheckSpec(log_file=var_str_test.log_file,
                               pattern=r'^data\[0\]="a"$|^data\[1\]="bb"$|^data\[2\]="ccc"$|^data\[3\]="dddd"$',
                               expected=4))
+    sec.test("Omron variable-length CIP STRING size change seen by a second tag",
+              [exe("test_string_size_change"),
+               f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=4&name=VarStrings"], F)
 
     # discovery: ab_server answers ListIdentity with the interface that faces the scanner.
     list_identity(sec, "Omron", 47, 14, 142, "NX102-9000")
@@ -1645,7 +1679,7 @@ def build_manifest() -> Manifest:
                            r'^JSON: (?=.*\{"name":"P1","instance_id":\d+,"type":\{"kind":"udt","udt_id":1\},"elem_size":12,"dims":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=18,127\.0\.0\.1&plc=omron-njnx&elem_count=1&name=P1"\})'
                            r'(?=.*\{"name":"_SysFlag","instance_id":\d+,"type":\{"kind":"system","code":196,"name":"DINT"\},"elem_size":4,"dims":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=18,127\.0\.0\.1&plc=omron-njnx&elem_count=1&name=_SysFlag"\})',
                            POINT_UDT_JSON)
-    data_format_refused(sec, "json on a data tag (Omron)",
+    data_format_ignored(sec, "json on a data tag (Omron)",
                         f"protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray&data_format=json")
 
     # The Omron module has its own copies of the attribute checks -- same wording, different
@@ -2003,7 +2037,7 @@ def build_manifest() -> Manifest:
 
     sec = m.section("plc5", server=plc5_server)
     list_identity(sec, "PLC/5", 1, 14, 18, "PLC-5/30 C/K - 1785-ENET 2.17 ")
-    data_format_refused(sec, "json on a data file (PLC-5)",
+    data_format_ignored(sec, "json on a data file (PLC-5)",
                         f"protocol=ab-eip&gateway={pgw}&plc=plc5&elem_count=1&name=N7:0&data_format=json")
     missing = sec.test("async create of a missing data file fails for good",
               [exe("test_write_before_read"), "--missing-tag",
@@ -2126,9 +2160,15 @@ def build_manifest() -> Manifest:
                "--cycles=2",
                f"--data-tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10",
                "--idle-timeout-ms=5000"], T)
-    data_format_refused(sec, "json on a register (Modbus)", f"protocol=modbus-tcp&gateway={mbgw}&path=0&name=hr10&data_format=json")
-    data_format_refused(sec, "json on @connection (Modbus)",
+    data_format_ignored(sec, "json on a register (Modbus)", f"protocol=modbus-tcp&gateway={mbgw}&path=0&name=hr10&data_format=json")
+    data_format_ignored(sec, "json on @connection (Modbus)",
                         f"protocol=modbus-tcp&gateway={mbgw}&path=0&name=@connection&data_format=json")
+    # New data during a read ends it with READ_COMPLETED(BUSY), then the automatic write runs.
+    sec.test("read and write events: new data ends a read with BUSY (Modbus)",
+              [exe("test_read_write_events"), f"--modbus-gateway={mbgw}"], T,
+              server=ServerSpec(exe_path=exe("modbus_server"),
+                                args_template=["--listen=127.0.0.1:{PORT}", "--delay-ms=500"],
+                                startup_wait_s=1))
     sec.test("plc_tag_set_size is refused on a Modbus tag",
               [exe("test_set_size_fixed"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10"], F)
     sec.test("auto-destroy idle tags (Modbus)",

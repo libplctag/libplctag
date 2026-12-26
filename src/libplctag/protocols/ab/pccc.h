@@ -82,7 +82,7 @@ extern uint8_t *pccc_decode_dt_byte(uint8_t *data, int data_size, int *pccc_res_
 /* PLC/5, SLC and MicroLogix, through CIP or a DH+ bridge */
 /* checks the reply is ours; *pccc_reply, when asked for, is where the PCCC command reply starts. */
 extern int pccc_check_response_header(ab_tag_p tag, uint8_t **pccc_reply);
-extern int pccc_tag_status(plc_tag_p tag_arg);
-extern int pccc_tag_tickler(plc_tag_p tag_arg);
-extern int pccc_tag_read_start(plc_tag_p tag_arg);
-extern int pccc_tag_write_start(plc_tag_p tag_arg);
+extern int pccc_tag_status_unsafe(plc_tag_p tag_arg);
+extern int pccc_tag_tickler_unsafe(plc_tag_p tag_arg);
+extern int pccc_tag_read_start_unsafe(plc_tag_p tag_arg);
+extern int pccc_tag_write_start_unsafe(plc_tag_p tag_arg);

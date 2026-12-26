@@ -48,19 +48,19 @@
 
 /* raw tag functions */
 // static int raw_tag_read_start(ab_tag_p tag);
-static int raw_tag_tickler(plc_tag_p tag_arg);
-static int raw_tag_write_start(plc_tag_p tag_arg);
+static int raw_tag_tickler_unsafe(plc_tag_p tag_arg);
+static int raw_tag_write_start_unsafe(plc_tag_p tag_arg);
 static int raw_tag_check_write_status(ab_tag_p tag);
 static int raw_tag_build_write_request(ab_tag_p tag);
 
 
 /* define the vtable for raw tag type. */
 struct tag_vtable_t raw_tag_vtable = {
-    .abort = ab_tag_vtable_abort,
+    .abort = ab_tag_vtable_abort_unsafe,
     .read = NULL,
-    .status = ab_tag_status,
-    .tickler = raw_tag_tickler,
-    .write = raw_tag_write_start,
+    .status = ab_tag_status_unsafe,
+    .tickler = raw_tag_tickler_unsafe,
+    .write = raw_tag_write_start_unsafe,
     .wake_plc = NULL,
     .tag_data_written = NULL,
 
@@ -90,13 +90,13 @@ int setup_raw_tag(ab_tag_p tag) {
 }
 
 
-int raw_tag_tickler(plc_tag_p tag_arg) {
+int raw_tag_tickler_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_SPEW, tag->tag_id, "Starting.");
 
-    rc = check_request_status(tag);
+    rc = check_request_status_unsafe(tag);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "Error %s getting request status!",
                plc_tag_decode_error(rc));
@@ -105,7 +105,7 @@ int raw_tag_tickler(plc_tag_p tag_arg) {
 
     if(tag->read_in_progress) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Something started a read on a raw tag.  This is not supported!");
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
 
         /* fire the event anyway */
         tag->read_complete = 1;
@@ -130,14 +130,14 @@ int raw_tag_tickler(plc_tag_p tag_arg) {
 
 
 /*
- * raw_tag_write_start
+ * raw_tag_write_start_unsafe
  *
  * This must be called from one thread alone, or while the tag mutex is
  * locked.
  *
  * The routine starts the process of writing to a tag.
  */
-int raw_tag_write_start(plc_tag_p tag_arg) {
+int raw_tag_write_start_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
@@ -193,7 +193,7 @@ int raw_tag_check_write_status(ab_tag_p tag) {
     }
 
     /* clean up regardless */
-    ab_tag_abort_request(tag);
+    ab_tag_abort_request_unsafe(tag);
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_SPEW, tag->tag_id, "Done.");
 
@@ -208,7 +208,7 @@ int raw_tag_build_write_request(ab_tag_p tag) {
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_INFO, tag->tag_id, "Starting.");
 
     /* get a request buffer */
-    rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &tag->req);
+    rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &tag->req);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_ERROR, tag->tag_id, "Unable to get new request.  rc=%s",
                plc_tag_decode_error(rc));
@@ -217,7 +217,7 @@ int raw_tag_build_write_request(ab_tag_p tag) {
 
     if(tag->size > tag->req->request_capacity || tag->size > session_get_available_cip_payload_space(tag->session)) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Raw request of %d bytes is too large!", tag->size);
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return PLCTAG_ERR_TOO_LARGE;
     }
 
@@ -236,7 +236,7 @@ int raw_tag_build_write_request(ab_tag_p tag) {
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_ERROR, tag->tag_id, "Unable to add request to session! Error %s",
                plc_tag_decode_error(rc));
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return rc;
     }
 

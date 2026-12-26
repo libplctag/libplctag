@@ -73,6 +73,9 @@
 #define OMRON_KIND_SYSTEM ((uint16_t)1)
 #define OMRON_KIND_USER ((uint16_t)2)
 
+/* instance IDs are 16 bits in the requests built here, so there are at most this many. */
+#define OMRON_MAX_INSTANCE ((uint32_t)UINT16_MAX)
+
 /* variables asked for per instance list request; the PLC returns fewer if they do not fit. */
 #define OMRON_LIST_BATCH ((uint32_t)100)
 
@@ -114,8 +117,8 @@ typedef struct {
     uint32_t nesting_id;
 } omron_vto_t;
 
-static int omron_special_read_start(plc_tag_p tag_arg);
-static int omron_special_tickler(plc_tag_p tag_arg);
+static int omron_special_read_start_unsafe(plc_tag_p tag_arg);
+static int omron_special_tickler_unsafe(plc_tag_p tag_arg);
 static int send_next_request(ab_tag_p tag);
 static int32_t encode_listing_request(ab_tag_p tag, uint8_t *dest);
 static int32_t encode_udt_request(ab_tag_p tag, uint8_t *dest);
@@ -131,10 +134,10 @@ static uint32_t get_u32(const uint8_t *data);
 static int encode_result(ab_tag_p tag);
 
 static struct tag_vtable_t omron_special_vtable = {
-    .abort = ab_tag_vtable_abort,
-    .read = omron_special_read_start,
-    .status = ab_tag_status,
-    .tickler = omron_special_tickler,
+    .abort = ab_tag_vtable_abort_unsafe,
+    .read = omron_special_read_start_unsafe,
+    .status = ab_tag_status_unsafe,
+    .tickler = omron_special_tickler_unsafe,
     .write = NULL,
     .wake_plc = NULL,
     .tag_data_written = NULL,
@@ -209,7 +212,7 @@ int omron_setup_udt_tag(ab_tag_p tag, const char *name) {
 }
 
 
-static int omron_special_read_start(plc_tag_p tag_arg) {
+static int omron_special_read_start_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
@@ -237,15 +240,15 @@ static int omron_special_read_start(plc_tag_p tag_arg) {
 }
 
 
-static int omron_special_tickler(plc_tag_p tag_arg) {
+static int omron_special_tickler_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
-    int rc = check_request_status(tag);
+    int rc = check_request_status_unsafe(tag);
 
     if(rc != PLCTAG_STATUS_OK) { return rc; }
 
     if(tag->write_in_progress) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Writing a listing tag is not supported!");
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         tag->write_complete = 1;
         return PLCTAG_ERR_UNSUPPORTED;
     }
@@ -255,7 +258,7 @@ static int omron_special_tickler(plc_tag_p tag_arg) {
     rc = decode_reply(tag);
 
     /* the reply is used up whatever it said.  This also clears read_in_progress. */
-    ab_tag_abort_request_only(tag);
+    ab_tag_abort_request_only_unsafe(tag);
 
     if(rc == PLCTAG_STATUS_PENDING) {
         tag->read_in_progress = 1;
@@ -272,7 +275,7 @@ static int omron_special_tickler(plc_tag_p tag_arg) {
     } else {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "%s read failed: %s!",
                (tag->elem_type == AB_TYPE_TAG_UDT ? "UDT" : "Tag listing"), plc_tag_decode_error(rc));
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         reset_read(tag);
     }
 
@@ -297,7 +300,7 @@ static int send_next_request(ab_tag_p tag) {
         return PLCTAG_ERR_TOO_LARGE;
     }
 
-    rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
+    rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_ERROR, tag->tag_id, "Unable to get new request.  rc=%d", rc);
         return rc;
@@ -422,6 +425,7 @@ static int decode_instance_list(ab_tag_p tag, uint8_t *data, int32_t data_size) 
     uint8_t *cur = data + 4;
     uint16_t count = 0;
     bool more = false;
+    uint32_t min_instance = tag->next_id;
 
     if(data_size < 4) { return PLCTAG_ERR_TOO_SMALL; }
 
@@ -440,6 +444,16 @@ static int decode_instance_list(ab_tag_p tag, uint8_t *data, int32_t data_size) 
         name_len = cur[12];
         if(rest_len < 7 + name_len || end - cur < 6 + rest_len) { return PLCTAG_ERR_OUT_OF_BOUNDS; }
 
+        /* instances come in increasing order from the one asked for; anything else is a duplicate or loops. */
+        if(get_u32(cur + 8) < min_instance) {
+            pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
+                   "Variable instance %u is not after the previous one, expected at least %u!", (unsigned int)get_u32(cur + 8),
+                   (unsigned int)min_instance);
+            return PLCTAG_ERR_BAD_REPLY;
+        }
+
+        min_instance = get_u32(cur + 8) + 1;
+
         mem_copy(entry, cur + 8, 4); /* the variable's instance. */
         entry[LIST_ENTRY_NAME_LEN_OFFSET] = (uint8_t)name_len;
 
@@ -452,6 +466,14 @@ static int decode_instance_list(ab_tag_p tag, uint8_t *data, int32_t data_size) 
 
         tag->elem_count++;
         cur += 6 + rest_len;
+    }
+
+    /* a listing that runs past the last instance is not real, and would otherwise go on. */
+    if((uint64_t)tag->next_id + count > (uint64_t)OMRON_MAX_INSTANCE + 1) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
+               "Instance list of %u variables from instance %u runs past instance %u!", (unsigned int)count,
+               (unsigned int)tag->next_id, (unsigned int)OMRON_MAX_INSTANCE);
+        return PLCTAG_ERR_BAD_REPLY;
     }
 
     tag->next_id += count;
@@ -546,6 +568,13 @@ static int decode_udt_header(ab_tag_p tag, omron_vto_t *vto) {
         return PLCTAG_ERR_BAD_PARAM;
     }
 
+    /* the member requests carry 16-bit instances. */
+    if(vto->nesting_id > OMRON_MAX_INSTANCE) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "UDT %u gives first member %u, past instance %u!",
+               (unsigned int)tag->udt_id, (unsigned int)vto->nesting_id, (unsigned int)OMRON_MAX_INSTANCE);
+        return PLCTAG_ERR_BAD_REPLY;
+    }
+
     header[0] = (uint8_t)(tag->udt_id & 0xFF);
     header[1] = (uint8_t)(tag->udt_id >> 8);
     for(int32_t i = 0; i < 4; i++) { header[6 + i] = (uint8_t)(vto->size >> (8 * i)); }
@@ -591,6 +620,17 @@ static int decode_udt_member(ab_tag_p tag, omron_vto_t *vto) {
     uint32_t words = 0;
     uint8_t zero = 0;
     int rc = PLCTAG_STATUS_OK;
+
+    /*
+     * tag->next_id is this member's instance.  The next member's is higher, up to the last
+     * 16-bit instance, or 0 at the end; anything else loops.
+     */
+    if(vto->next_id != 0 && (vto->next_id <= tag->next_id || vto->next_id > OMRON_MAX_INSTANCE)) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
+               "UDT member %u gives next member %u, which is not after it or is past instance %u!",
+               (unsigned int)tag->next_id, (unsigned int)vto->next_id, (unsigned int)OMRON_MAX_INSTANCE);
+        return PLCTAG_ERR_BAD_REPLY;
+    }
 
     if(elem_type == OMRON_TYPE_STRUCT || elem_type == OMRON_TYPE_ABBREV_STRUCT) {
         logix_type = (uint16_t)(LOGIX_TYPE_STRUCT | (vto->nesting_id & LOGIX_TYPE_ID_MASK));

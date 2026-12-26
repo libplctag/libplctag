@@ -226,6 +226,30 @@ target_include_directories(test_udt_size PRIVATE
 
 target_link_libraries(test_udt_size PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
 
+# test_cip_read_type_limit: a read reply cannot hold more than its type allows.
+add_executable(test_cip_read_type_limit test_cip_read_type_limit.c)
+
+target_include_directories(test_cip_read_type_limit PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag/modules
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
+    ${PLATFORM_SHIM_PATH}
+)
+
+target_link_libraries(test_cip_read_type_limit PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
+
+# test_omron_udt_walk: an Omron UDT's next member instance must go up, or the walk can loop.
+add_executable(test_omron_udt_walk test_omron_udt_walk.c)
+
+target_include_directories(test_omron_udt_walk PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag/modules
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
+    ${PLATFORM_SHIM_PATH}
+)
+
+target_link_libraries(test_omron_udt_walk PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
+
 # test_special_json: data_format=json, the @tags and @udt/N encoders on hand-built data.
 add_executable(test_special_json test_special_json.c)
 
@@ -260,6 +284,20 @@ target_include_directories(test_debug_limit PRIVATE
 )
 
 target_link_libraries(test_debug_limit PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
+
+# test_tag_size_changes: every accessor stays inside a tag size that grows and shrinks.
+add_executable(test_tag_size_changes test_tag_size_changes.c)
+
+target_include_directories(test_tag_size_changes PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag/modules
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
+    ${PLATFORM_SHIM_PATH}
+)
+
+target_link_libraries(test_tag_size_changes PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
+
+add_test(NAME unit_test_tag_size_changes COMMAND test_tag_size_changes)
 
 # test_lib_safety: API safety in lib.c (review C1, C4, C6, C7, C8).  Compiles lib.c in to hook
 # rc_dec() and mem_free().
@@ -311,6 +349,23 @@ if(NOT WIN32)
     add_test(NAME unit_test_eip_response_validation COMMAND test_eip_response_validation)
 
     set(EXTRA_UNIT_TESTS test_eip_response_validation)
+
+    # test_eip_refused_request: issue #697.  A raw tag's request goes bare by default, and a CIP refusal
+    # of a whole Multiple Service Packet reaches the tags once, without a retry.  POSIX sockets, so not on Windows.
+    add_executable(test_eip_refused_request test_eip_refused_request.c)
+
+    target_include_directories(test_eip_refused_request PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag/modules
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
+        ${PLATFORM_SHIM_PATH}
+    )
+
+    target_link_libraries(test_eip_refused_request PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
+
+    add_test(NAME unit_test_eip_refused_request COMMAND test_eip_refused_request)
+
+    set(EXTRA_UNIT_TESTS ${EXTRA_UNIT_TESTS} test_eip_refused_request)
 
     # test_eip_forward_open_peer_close: checks that a peer close (FIN) at Forward Open
     # errors the session instead of livelocking the session handler. Same POSIX-socket
@@ -416,6 +471,8 @@ add_test(NAME unit_test_byte_slice COMMAND test_byte_slice)
 add_test(NAME unit_test_byte_buffer COMMAND test_byte_buffer)
 add_test(NAME unit_test_udt_size COMMAND test_udt_size)
 add_test(NAME unit_test_special_json COMMAND test_special_json)
+add_test(NAME unit_test_omron_udt_walk COMMAND test_omron_udt_walk)
+add_test(NAME unit_test_cip_read_type_limit COMMAND test_cip_read_type_limit)
 # add_test(NAME unit_test_tag_schedule COMMAND test_tag_schedule)
 add_test(NAME unit_test_debug_limit COMMAND test_debug_limit)
 

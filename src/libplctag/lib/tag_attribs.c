@@ -508,12 +508,20 @@ static int32_t core_set_auto_sync_read_ms(plc_tag_p tag, int32_t value) {
         return PLCTAG_ERR_OUT_OF_BOUNDS;
     }
 
+    /* no read function, nothing to run automatically. */
+    if(value > 0 && (!tag->vtable || !tag->vtable->read)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "auto_sync_read_ms is not supported on a tag without reads!");
+        return PLCTAG_ERR_UNSUPPORTED;
+    }
+
     if(value > 0 && atomic_get_int32(&tag->destroy_idle_sec) > 0) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "auto_sync_read_ms cannot be used with destroy_tag_after_idle_sec!");
         return PLCTAG_ERR_NOT_ALLOWED;
     }
 
     tag->auto_sync_read_ms = value;
+
+    if(tag->vtable && tag->vtable->auto_sync_changed) { tag->vtable->auto_sync_changed(tag); }
 
     return PLCTAG_STATUS_OK;
 }
@@ -532,12 +540,29 @@ static int32_t core_set_auto_sync_write_ms(plc_tag_p tag, int32_t value) {
         return PLCTAG_ERR_OUT_OF_BOUNDS;
     }
 
+    /* no write function, nothing to run automatically. */
+    if(value > 0 && (!tag->vtable || !tag->vtable->write)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "auto_sync_write_ms is not supported on a tag without writes!");
+        return PLCTAG_ERR_UNSUPPORTED;
+    }
+
     if(value > 0 && atomic_get_int32(&tag->destroy_idle_sec) > 0) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "auto_sync_write_ms cannot be used with destroy_tag_after_idle_sec!");
         return PLCTAG_ERR_NOT_ALLOWED;
     }
 
     tag->auto_sync_write_ms = value;
+
+    /*
+     * Data still waiting for an automatic write is no longer sent.  Left marked, it would refuse every read and
+     * keep the tickler at its minimum wait.
+     */
+    if(value == 0) {
+        tag->tag_is_dirty = 0;
+        tag->auto_sync_next_write = 0;
+    }
+
+    if(tag->vtable && tag->vtable->auto_sync_changed) { tag->vtable->auto_sync_changed(tag); }
 
     return PLCTAG_STATUS_OK;
 }
@@ -558,12 +583,18 @@ static int32_t core_set_destroy_tag_after_idle_sec(plc_tag_p tag, int32_t value)
     }
 
     if(value > 0 && !tag_can_auto_destroy(tag)) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "destroy_tag_after_idle_sec cannot be used with this kind of tag!");
-        return PLCTAG_ERR_NOT_ALLOWED;
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "destroy_tag_after_idle_sec is not supported on this kind of tag!");
+        return PLCTAG_ERR_UNSUPPORTED;
     }
 
     if(value > 0 && (tag->auto_sync_read_ms > 0 || tag->auto_sync_write_ms > 0)) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "destroy_tag_after_idle_sec cannot be used with auto-sync!");
+        return PLCTAG_ERR_NOT_ALLOWED;
+    }
+
+    /* held by plc_tag_lock(): the library would destroy the tag, and the lock with it, without the application knowing. */
+    if(value > 0 && tag->ext_lock_count > 0) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "destroy_tag_after_idle_sec cannot be set on a locked tag!");
         return PLCTAG_ERR_NOT_ALLOWED;
     }
 

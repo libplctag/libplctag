@@ -199,6 +199,7 @@ static void encode_large_forward_open(cip_conn_p session);
 static void request_destroy(void *req_arg);
 static int session_request_increase_buffer(ab_request_p request, int new_capacity);
 static inline void session_publish_event(cip_conn_p session, int32_t event_type, int32_t status, int32_t reason);
+static inline bool session_publish_event_unsafe(cip_conn_p session, int32_t event_type, int32_t status, int32_t reason);
 static void session_apply_plc_type(cip_conn_p session, const cip_plc_type_t *plc);
 static void identify_step(cip_conn_p session, struct session_sm_s *sm);
 static void connected_step(cip_conn_p session, struct session_sm_s *sm);
@@ -285,26 +286,34 @@ int session_get_available_cip_payload_space(cip_conn_p session) {
         return 0;
     }
 
-    critical_block(&session->session_mutex) {
-        int max_payload_size = session->max_payload_size;
-        result = max_payload_size;
+    critical_block(&session->session_mutex) { result = session_get_available_cip_payload_space_unsafe(session); }
 
-        pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_DETAIL, 0, "Session payload calculation: max_payload_size=%d", max_payload_size);
+    return result;
+}
 
-        /* a type that packs sends every request in a Multiple Service Packet, even a lone one. */
-        {
-            const cip_plc_type_t *plc = ab_plc_type_get(session->plc_type);
 
-            if(plc && plc->allow_packing) { result -= (int)(sizeof(cip_multi_req_header) + sizeof(uint16_le)); }
-        }
+/* As session_get_available_cip_payload_space(), for a caller that holds session_mutex. */
+int session_get_available_cip_payload_space_unsafe(cip_conn_p session) {
+    int result = 0;
 
-        /* Account for CPF data item overhead */
-        if(session->use_connected_msg) {
-            result -= (int)sizeof(cpf_connected_data_item);
-        } else {
-            result -= (int)sizeof(cpf_unconnected_data_item);
-            result -= (int)(session->route_path_size) + 2; /* encoded route size plus two bytes for length and padding */
-        }
+    int max_payload_size = session->max_payload_size;
+    result = max_payload_size;
+
+    pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_DETAIL, 0, "Session payload calculation: max_payload_size=%d", max_payload_size);
+
+    /* a type that packs sends every request in a Multiple Service Packet, even a lone one. */
+    {
+        const cip_plc_type_t *plc = ab_plc_type_get(session->plc_type);
+
+        if(plc && plc->allow_packing) { result -= (int)(sizeof(cip_multi_req_header) + sizeof(uint16_le)); }
+    }
+
+    /* Account for CPF data item overhead */
+    if(session->use_connected_msg) {
+        result -= (int)sizeof(cpf_connected_data_item);
+    } else {
+        result -= (int)sizeof(cpf_unconnected_data_item);
+        result -= (int)(session->route_path_size) + 2; /* encoded route size plus two bytes for length and padding */
     }
     if(result < 0) {
         pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, 0, "Available payload space is negative (%d bytes)! This should not happen!",
@@ -827,7 +836,7 @@ cip_conn_p session_create_unsafe(int max_payload_capacity, const char *host, con
      * connection tag seeds status_ring_read_idx to this same index to mean "I've
      * already seen this one." Both of those need ring[0] to hold a real DOWN
      * entry, not the zeroed garbage rc_alloc() leaves behind. */
-    session->conn_status_ring[0].event_type = PLCTAG_CONN_STATUS_DOWN + PLCTAG_EVENT_CONN_STATUS_OFFSET;
+    session->conn_status_ring[0].event_type = PLCTAG_EVENT_CONN_STATUS_DOWN;
     session->conn_status_ring[0].status = PLCTAG_STATUS_OK;
     atomic_init_int32(&session->conn_status_ring_write_idx, 0);
 
@@ -1046,7 +1055,8 @@ int session_unregister(cip_conn_p session, exchange_t *ex) {
 /*
  * Forward Close and unregister, then close the socket.  The exchange deadline bounds each step.
  * The handler does this as it stops, so a shutdown closes every connection in parallel; the
- * destructor calls it again, which then does nothing.  Caller holds the session mutex.
+ * destructor calls it again, which then does nothing.  No lock: the socket, session handle and
+ * connection ID belong to the handler thread, and the destructor runs after it is joined.
  */
 void session_say_goodbye(cip_conn_p session) {
     exchange_t ex = {.state = EX_IDLE};
@@ -1124,9 +1134,13 @@ void session_destroy(void *session_arg) {
 
 
     /* this needs to be handled in the mutex to prevent double frees due to queued requests. */
+    /*
+     * the handler has normally said goodbye already; this covers one that never ran.  Outside
+     * session_mutex: it is network I/O and publishes events, and the handler is joined.
+     */
+    session_say_goodbye(session);
+
     critical_block(&session->session_mutex) {
-        /* the handler has normally said goodbye already; this covers one that never ran. */
-        session_say_goodbye(session);
 
         /* release all the requests that are in the queue. */
         if(session->requests) {
@@ -1289,24 +1303,29 @@ static void session_apply_plc_type(cip_conn_p session, const cip_plc_type_t *plc
 static inline void session_publish_event(cip_conn_p session, int32_t event_type, int32_t status, int32_t reason) {
     bool published = false;
 
-    critical_block(&session->session_mutex) {
-        int32_t write_idx = atomic_get_int32(&session->conn_status_ring_write_idx);
-
-        if(session->conn_status_ring[write_idx].event_type == event_type && session->conn_status_ring[write_idx].status == status) {
-            break;
-        }
-
-        write_idx = (write_idx + 1) & SESSION_CONN_STATUS_RING_SIZE_MASK;
-
-        session->conn_status_ring[write_idx].event_type = event_type;
-        session->conn_status_ring[write_idx].status = status;
-        session->conn_status_ring[write_idx].reason = reason;
-
-        atomic_set_int32(&session->conn_status_ring_write_idx, write_idx);
-        published = true;
-    }
+    critical_block(&session->session_mutex) { published = session_publish_event_unsafe(session, event_type, status, reason); }
 
     if(published) { plc_tag_tickler_wake(); }
+}
+
+
+/* Put the event in the ring unless it repeats the last one.  The caller holds session_mutex and wakes the tickler if this returns true. */
+static inline bool session_publish_event_unsafe(cip_conn_p session, int32_t event_type, int32_t status, int32_t reason) {
+    int32_t write_idx = atomic_get_int32(&session->conn_status_ring_write_idx);
+
+    if(session->conn_status_ring[write_idx].event_type == event_type && session->conn_status_ring[write_idx].status == status) {
+        return false;
+    }
+
+    write_idx = (write_idx + 1) & SESSION_CONN_STATUS_RING_SIZE_MASK;
+
+    session->conn_status_ring[write_idx].event_type = event_type;
+    session->conn_status_ring[write_idx].status = status;
+    session->conn_status_ring[write_idx].reason = reason;
+
+    atomic_set_int32(&session->conn_status_ring_write_idx, write_idx);
+
+    return true;
 }
 
 
@@ -1325,7 +1344,9 @@ static inline void session_set_connection_status(cip_conn_p session, int32_t new
         atomic_set_int32(&session->connection_status, new_status);
         if(old_status != new_status) {
             conn_stats_status_changed(&session->stats, old_status, new_status);
-            session_publish_event(session, new_status + PLCTAG_EVENT_CONN_STATUS_OFFSET, PLCTAG_STATUS_OK, new_reason);
+            if(session_publish_event_unsafe(session, new_status + PLCTAG_EVENT_CONN_STATUS_OFFSET, PLCTAG_STATUS_OK, new_reason)) {
+                plc_tag_tickler_wake();
+            }
         }
     }
 }
@@ -2027,7 +2048,7 @@ THREAD_FUNC(session_handler) {
     requeue_batch(session, &sm.batch);
 
     /* each handler says its own goodbye, so a shutdown closes every connection at once. */
-    critical_block(&session->session_mutex) { session_say_goodbye(session); }
+    session_say_goodbye(session);
 
     /*
      * One last time before we exit.
@@ -2093,7 +2114,7 @@ int purge_aborted_requests_unsafe(cip_conn_p session) {
  * The Multiple Service Packet reply as a whole: its status, then a count and offsets that are
  * inside the packet.  Each request's own status is that request's business.
  */
-static int check_packed_reply(cip_conn_p session, req_batch_t *b) {
+static int check_packed_reply(cip_conn_p session, req_batch_t *b, int *refused_rc) {
     int rc = PLCTAG_STATUS_OK;
     cip_multi_resp_header *multi_resp = NULL;
     size_t reply_offset = 0;
@@ -2102,13 +2123,14 @@ static int check_packed_reply(cip_conn_p session, req_batch_t *b) {
 
     multi_resp = (cip_multi_resp_header *)(session->data + reply_offset);
 
-    /* punt if we got an overall error or it is not a partial/bundled error. */
+    /* the PLC refused the whole packet: a well-formed answer, so it is every request's error. */
     if(multi_resp->status != AB_EIP_OK && multi_resp->status != AB_CIP_ERR_PARTIAL_ERROR) {
         size_t status_size = cip_error_data_size(&multi_resp->status, session->data + session->data_size);
 
         pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, 0, "Received CIP error %s.",
                decode_cip_error_short(&multi_resp->status, status_size));
-        return decode_cip_error_code(&multi_resp->status, status_size);
+        *refused_rc = decode_cip_error_code(&multi_resp->status, status_size);
+        return PLCTAG_STATUS_OK;
     }
 
     /*
@@ -2196,7 +2218,7 @@ static int take_batch(cip_conn_p session, req_batch_t *b) {
 
         if(!vector_length(session->requests)) { break; }
 
-        remaining_space = session_get_available_cip_payload_space(session);
+        remaining_space = session_get_available_cip_payload_space_unsafe(session);
         first = vector_get(session->requests, 0);
         first_size = get_payload_size(session, first);
 
@@ -2342,6 +2364,34 @@ static int deliver_batch(cip_conn_p session, req_batch_t *b) {
 }
 
 
+/* the PLC refused the whole batch: each request gets the error, once.  The connection stays up. */
+static void fail_batch(cip_conn_p session, req_batch_t *b, int error) {
+    int32_t aborted = 0;
+
+    for(int i = 0; i < b->count; i++) {
+        if(atomic_get_int32(&b->reqs[i]->abort_request)) { aborted++; }
+
+        spin_block(&b->reqs[i]->lock) {
+            b->reqs[i]->status = error;
+            b->reqs[i]->request_size = 0;
+            b->reqs[i]->resp_received = 1;
+        }
+
+        pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_DETAIL, b->reqs[i]->tag_id, "rc_dec: Releasing request reference.");
+        atomic_set_bool(&b->reqs[i]->in_session, false);
+        b->reqs[i] = rc_dec(b->reqs[i]);
+    }
+
+    conn_stats_tag_ops(&session->stats, 0, b->count);
+    conn_stats_aborted_in_flight(&session->stats, aborted);
+
+    plc_tag_tickler_wake();
+
+    b->count = 0;
+    b->state = REQ_START;
+}
+
+
 /*
  * One request, bare.  REQ_START takes it and sends it; REQ_EXCHANGE waits for the reply and
  * hands it over.  PLCTAG_STATUS_PENDING while one is in flight.
@@ -2374,11 +2424,13 @@ static int requests_single_step(cip_conn_p session, session_sm_t *sm) {
 /*
  * Requests inside a Multiple Service Packet, one or more.  REQ_START fills and sends it;
  * REQ_EXCHANGE waits for the reply, checks the packet as a whole, and hands each request its
- * reply.  A bad packet sends the batch back to the queue and drops the connection.
+ * reply.  A refused packet fails each request; a bad one sends the batch back to the queue and
+ * drops the connection.
  */
 static int requests_packed_step(cip_conn_p session, session_sm_t *sm) {
     req_batch_t *b = &sm->batch;
     int rc = PLCTAG_STATUS_OK;
+    int refused_rc = PLCTAG_STATUS_OK;
 
     if(b->state == REQ_START) {
         if(!take_batch(session, b)) { return PLCTAG_STATUS_OK; }
@@ -2397,10 +2449,15 @@ static int requests_packed_step(cip_conn_p session, session_sm_t *sm) {
         case EX_DONE: break;
     }
 
-    if((rc = check_packed_reply(session, b)) != PLCTAG_STATUS_OK) {
+    if((rc = check_packed_reply(session, b, &refused_rc)) != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, 0, "Bad packed reply, %s!", plc_tag_decode_error(rc));
         requeue_batch(session, b);
         return rc;
+    }
+
+    if(refused_rc != PLCTAG_STATUS_OK) {
+        fail_batch(session, b, refused_rc);
+        return PLCTAG_STATUS_OK;
     }
 
     return deliver_batch(session, b);
@@ -3578,7 +3635,7 @@ int session_create_request(cip_conn_p session, int tag_id, ab_request_p *req) {
     uint8_t *buffer = NULL;
 
     critical_block(&session->session_mutex) {
-        int available_payload = session_get_available_cip_payload_space(session);
+        int available_payload = session_get_available_cip_payload_space_unsafe(session);
 
         // FIXME: no logging in a mutex!
         // pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_DETAIL, "FIXME: available payload space %d", available_payload);
@@ -3624,7 +3681,7 @@ extern int session_reuse_request(cip_conn_p session, ab_request_p spare, int tag
     REQUEST_SPARE_UNPOISON(spare);
 
     critical_block(&session->session_mutex) {
-        request_capacity = session_get_available_cip_payload_space(session) + EIP_CIP_PREFIX_SIZE;
+        request_capacity = session_get_available_cip_payload_space_unsafe(session) + EIP_CIP_PREFIX_SIZE;
     }
 
     /* the connection's payload can grow after a new Forward Open. */

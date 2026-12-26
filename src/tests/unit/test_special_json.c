@@ -36,6 +36,9 @@
  * the Logix way for Logix and Omron alike, into JSON.  Hand-built buffers cover escaping,
  * dimensions, system and unknown types, BOOL bits, arrays, missing names, the ';' in a Logix
  * UDT name, data that runs short, tag strings, and the renaming and dropping of program entries.
+ * GHSA-6q98-prqj-73mc: a PLC that splits an entry header across two reply fragments, or claims a
+ * name longer than the bytes it sent, gets an error, never a read or write past the buffer.
+ * Run under ASan: the tag buffers are allocated to exactly their size.
  *
  * special_tags.c is compiled in to reach its static program-listing helpers.
  */
@@ -63,6 +66,7 @@ static int32_t put_entry(uint8_t *buf, int32_t offset, uint32_t instance, uint16
 static int32_t put_member(uint8_t *buf, int32_t offset, uint16_t metadata, uint16_t type, uint32_t member_offset);
 static int32_t put_name(uint8_t *buf, int32_t offset, const char *name);
 static void set_data(struct ab_tag_t *tag, const uint8_t *data, int32_t size, ab_data_format_t format);
+static int32_t put_long_entry(uint8_t *buf, int32_t offset, const char *name, int32_t name_len, uint16_t claimed_len);
 static void assert_data(struct ab_tag_t *tag, const char *expected);
 
 
@@ -211,6 +215,140 @@ static void test_tags_entry_past_the_end(void **state) {
 }
 
 
+/* each reply fragment must hold whole entries: a header split over two fragments is refused. */
+static void test_fragment_with_partial_entry_is_refused(void **state) {
+    static const uint32_t no_dims[3] = {0, 0, 0};
+    struct ab_tag_t tag;
+    uint8_t raw[BUF_SIZE];
+    int32_t first = put_entry(raw, 0, 5, 0x00C4, 4, no_dims, "A", 1);
+    int32_t size = put_entry(raw, first, 9, 0x00C4, 4, no_dims, "Bb", 2);
+
+    (void)state;
+
+    memset(&tag, 0, sizeof(tag));
+
+    assert_int_equal(scan_listing_fragment(&tag, raw, raw + size), PLCTAG_STATUS_OK);
+    assert_int_equal(tag.next_id, 10);
+    assert_int_equal(tag.elem_count, 2);
+
+    /* the first 21 bytes of the second header, then its last byte as the next fragment. */
+    tag.next_id = 0;
+    assert_int_equal(scan_listing_fragment(&tag, raw, raw + first + ENTRY_HEADER_SIZE - 1), PLCTAG_ERR_OUT_OF_BOUNDS);
+    assert_int_equal(scan_listing_fragment(&tag, raw + first + ENTRY_HEADER_SIZE - 1, raw + first + ENTRY_HEADER_SIZE),
+                     PLCTAG_ERR_OUT_OF_BOUNDS);
+
+    /* a whole header whose name is cut short. */
+    tag.next_id = 0;
+    assert_int_equal(scan_listing_fragment(&tag, raw, raw + size - 1), PLCTAG_ERR_OUT_OF_BOUNDS);
+}
+
+
+/* instance IDs only go up: a duplicate, or one below where the fragment was asked from, would loop. */
+static void test_fragment_instances_must_increase(void **state) {
+    static const uint32_t no_dims[3] = {0, 0, 0};
+    struct ab_tag_t tag;
+    uint8_t raw[BUF_SIZE];
+    int32_t size = 0;
+
+    (void)state;
+
+    /* the same instance twice. */
+    size = put_entry(raw, 0, 5, 0x00C4, 4, no_dims, "A", 1);
+    size = put_entry(raw, size, 5, 0x00C4, 4, no_dims, "B", 1);
+    memset(&tag, 0, sizeof(tag));
+    assert_int_equal(scan_listing_fragment(&tag, raw, raw + size), PLCTAG_ERR_BAD_REPLY);
+
+    /* going backward. */
+    size = put_entry(raw, 0, 5, 0x00C4, 4, no_dims, "A", 1);
+    size = put_entry(raw, size, 3, 0x00C4, 4, no_dims, "B", 1);
+    memset(&tag, 0, sizeof(tag));
+    assert_int_equal(scan_listing_fragment(&tag, raw, raw + size), PLCTAG_ERR_BAD_REPLY);
+
+    /* a later fragment that repeats the last instance of the one before. */
+    size = put_entry(raw, 0, 5, 0x00C4, 4, no_dims, "A", 1);
+    memset(&tag, 0, sizeof(tag));
+    assert_int_equal(scan_listing_fragment(&tag, raw, raw + size), PLCTAG_STATUS_OK);
+    assert_int_equal(scan_listing_fragment(&tag, raw, raw + size), PLCTAG_ERR_BAD_REPLY);
+}
+
+
+/* a controller listing that ends in a header with no name bytes: no program is looked for past it. */
+static void test_find_program_entry_stops_at_a_short_entry(void **state) {
+    static const uint32_t no_dims[3] = {0, 0, 0};
+    struct ab_tag_t tag;
+    uint8_t raw[BUF_SIZE];
+    int32_t good = put_entry(raw, 0, 1, 0x00C4, 4, no_dims, "A", 1);
+    int32_t size = put_long_entry(raw, good, "", 0, 20);
+
+    (void)state;
+
+    set_data(&tag, raw, size, AB_DATA_FORMAT_JSON);
+    tag.list_programs = true;
+    tag.controller_end = -1;
+    tag.program_entry = -1;
+
+    assert_int_equal(find_program_entry(&tag, 0), -1);
+    assert_int_equal(list_next_program(&tag), PLCTAG_ERR_BAD_DATA);
+
+    /* only part of a header. */
+    tag.size = good + ENTRY_HEADER_SIZE - 1;
+    tag.controller_end = tag.size;
+    assert_int_equal(find_program_entry(&tag, 0), -1);
+
+    mem_free(tag.data);
+}
+
+
+/* a Program: entry that claims more name than it has is not used to start a program listing. */
+static void test_find_program_entry_refuses_a_long_program_name(void **state) {
+    struct ab_tag_t tag;
+    uint8_t raw[BUF_SIZE];
+    int32_t size = put_long_entry(raw, 0, "Program:Main", 12, 200);
+
+    (void)state;
+
+    set_data(&tag, raw, size, AB_DATA_FORMAT_JSON);
+    tag.list_programs = true;
+    tag.controller_end = -1;
+    tag.program_entry = -1;
+
+    assert_int_equal(list_next_program(&tag), PLCTAG_ERR_BAD_DATA);
+    assert_int_equal(tag.program_entry, -1);
+
+    mem_free(tag.data);
+}
+
+
+/* a program listing whose last entry claims a 60000-byte name: refused, the buffer unchanged. */
+static void test_prefix_program_entries_refuses_a_long_name(void **state) {
+    static const uint32_t no_dims[3] = {0, 0, 0};
+    struct ab_tag_t tag;
+    uint8_t raw[BUF_SIZE];
+    int32_t program = 0;
+    int32_t program_start = 0;
+    int32_t size = 0;
+
+    (void)state;
+
+    program = size;
+    size = put_entry(raw, size, 2, 0x1068, 0, no_dims, "Program:Main", 12);
+    program_start = size;
+    size = put_entry(raw, size, 1, 0x00C4, 4, no_dims, "x", 1);
+    size = put_long_entry(raw, size, "y", 1, 60000);
+
+    set_data(&tag, raw, size, AB_DATA_FORMAT_JSON);
+    tag.controller_end = program_start;
+    tag.program_entry = program;
+    tag.program_start = program_start;
+
+    assert_int_equal(prefix_program_entries(&tag), PLCTAG_ERR_BAD_DATA);
+    assert_int_equal(tag.size, size);
+    assert_int_equal(memcmp(tag.data, raw, (size_t)size), 0);
+
+    mem_free(tag.data);
+}
+
+
 static void test_tags_raw_is_untouched(void **state) {
     static const uint32_t no_dims[3] = {0, 0, 0};
     struct ab_tag_t tag;
@@ -296,6 +434,11 @@ int main(void) {
         cmocka_unit_test(test_program_entries_are_prefixed),
         cmocka_unit_test(test_failed_program_is_dropped),
         cmocka_unit_test(test_tags_entry_past_the_end),
+        cmocka_unit_test(test_fragment_with_partial_entry_is_refused),
+        cmocka_unit_test(test_fragment_instances_must_increase),
+        cmocka_unit_test(test_find_program_entry_stops_at_a_short_entry),
+        cmocka_unit_test(test_find_program_entry_refuses_a_long_program_name),
+        cmocka_unit_test(test_prefix_program_entries_refuses_a_long_name),
         cmocka_unit_test(test_tags_raw_is_untouched),
         cmocka_unit_test(test_udt_json),
         cmocka_unit_test(test_udt_too_short_for_its_members),
@@ -374,4 +517,15 @@ static void assert_data(struct ab_tag_t *tag, const char *expected) {
     mem_free(tag->data);
 
     assert_true(same);
+}
+
+
+/* an entry with name_len bytes of name that claims claimed_len. */
+static int32_t put_long_entry(uint8_t *buf, int32_t offset, const char *name, int32_t name_len, uint16_t claimed_len) {
+    static const uint32_t no_dims[3] = {0, 0, 0};
+    int32_t end = put_entry(buf, offset, 3, 0x00C4, 4, no_dims, name, name_len);
+
+    put_u16(buf, offset + ENTRY_NAME_LEN_OFFSET, claimed_len);
+
+    return end;
 }

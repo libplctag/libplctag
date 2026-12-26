@@ -116,7 +116,6 @@ atomic_bool lib_active = false;
 static int64_t tag_tickler_wait_timeout_end = 0;
 
 
-
 /* helper functions. */
 static plc_tag_p lookup_tag(int32_t id);
 static int add_tag_lookup(plc_tag_p tag, const char *reuse_str, plc_tag_p *existing);
@@ -133,6 +132,8 @@ static void auto_destroy_tag(lib_instance_p inst, plc_tag_p tag);
 static int tag_id_inc(int id);
 static THREAD_FUNC(tag_tickler_func);
 static int plc_tag_abort_impl(plc_tag_p tag);
+static int plc_tag_abort_impl_unsafe(plc_tag_p tag);
+static int32_t refuse_operation(plc_tag_p tag, int event, int32_t rc);
 static int inherit_byte_order(plc_tag_p tag, plc_tag_p src_tag);
 static int set_tag_byte_order(plc_tag_p tag, attr attribs);
 static int check_byte_order_str(const char *byte_order, int length, int32_t tag_id);
@@ -435,25 +436,9 @@ void plc_tag_generic_tickler(plc_tag_p tag) {
     if(tag) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Tickling tag %d.", tag->tag_id);
 
-        /* first check for aborts */
+        /* an abort ends what is in flight with its COMPLETED event, whichever thread gets here first. */
         if(atomic_get_bool(&tag->abort_requested)) {
-            if(tag->vtable && tag->vtable->abort) { tag->vtable->abort(tag); }
-
-            pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Aborting ongoing operation if any!");
-
-            if(tag->read_in_flight || tag->write_in_flight) { tag->status = PLCTAG_ERR_ABORT; }
-
-            tag->read_complete = 0;
-            tag->read_in_flight = 0;
-            tag->write_complete = 0;
-            tag->write_in_flight = 0;
-
-            /* clear the flag so we do not do this again. */
-            atomic_set_bool(&tag->abort_requested, false);
-
-            tag_raise_event(tag, PLCTAG_EVENT_ABORTED, PLCTAG_ERR_ABORT);
-
-            /* do not do anything else. */
+            plc_tag_abort_impl_unsafe(tag);
             return;
         }
 
@@ -461,18 +446,19 @@ void plc_tag_generic_tickler(plc_tag_p tag) {
         if(tag->auto_sync_write_ms > 0) {
             /* has the tag been written to? */
             if(tag->tag_is_dirty) {
-                /* abort any in flight read if the tag is dirty. */
+                /*
+                 * A read in flight would overwrite the new data: end it with BUSY, the error a new read
+                 * gets now.  The tag is idle, with data waiting, until the write starts.
+                 */
                 if(tag->read_in_flight) {
+                    pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Ending in-flight read for new data!");
+
                     if(tag->vtable && tag->vtable->abort) { tag->vtable->abort(tag); }
 
-                    pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Aborting in-flight automatic read!");
+                    tag_finish_read_unsafe(tag, PLCTAG_ERR_BUSY);
+                    tag->status = PLCTAG_STATUS_OK;
 
-                    tag->read_complete = 0;
-                    tag->read_in_flight = 0;
-
-                    /* TODO - should we report an ABORT event here? */
-                    // tag->event_operation_aborted = 1;
-                    tag_raise_event(tag, PLCTAG_EVENT_ABORTED, PLCTAG_ERR_ABORT);
+                    cond_signal(tag->tag_cond_wait);
                 }
 
                 /* have we already done something about automatic reads? */
@@ -483,23 +469,25 @@ void plc_tag_generic_tickler(plc_tag_p tag) {
                     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Queueing up automatic write in %dms.",
                            tag->auto_sync_write_ms);
                 } else if(!tag->write_in_flight && tag->auto_sync_next_write <= time_ms()) {
+                    int32_t rc = PLCTAG_ERR_NOT_IMPLEMENTED;
+
                     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Triggering automatic write start.");
-
-                    /* clear out any outstanding reads. */
-                    if(tag->read_in_flight) {
-                        if(tag->vtable && tag->vtable->abort) { tag->vtable->abort(tag); }
-
-                        tag->read_in_flight = 0;
-                    }
 
                     tag->tag_is_dirty = 0;
                     tag->write_in_flight = 1;
+                    tag->status = PLCTAG_STATUS_PENDING;
                     tag->auto_sync_next_write = 0;
 
-                    if(tag->vtable && tag->vtable->write) { tag->status = (int8_t)tag->vtable->write(tag); }
+                    tag_raise_event(tag, PLCTAG_EVENT_WRITE_STARTED, PLCTAG_STATUS_OK);
 
-                    // tag->event_write_started = 1;
-                    tag_raise_event(tag, PLCTAG_EVENT_WRITE_STARTED, tag->status);
+                    if(tag->vtable && tag->vtable->write) { rc = tag->vtable->write(tag); }
+
+                    /* ended at once. */
+                    if(rc != PLCTAG_STATUS_PENDING) {
+                        if(rc != PLCTAG_STATUS_OK && tag->vtable && tag->vtable->abort) { tag->vtable->abort(tag); }
+
+                        tag_finish_write_unsafe(tag, rc);
+                    }
                 }
             }
         }
@@ -518,15 +506,23 @@ void plc_tag_generic_tickler(plc_tag_p tag) {
                 /* make sure that we do not have an outstanding read or write. */
                 if(!tag->read_in_flight && !tag->tag_is_dirty && !tag->write_in_flight) {
                     int64_t periods = 0;
+                    int32_t rc = PLCTAG_ERR_NOT_IMPLEMENTED;
 
                     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Triggering automatic read start.");
 
                     tag->read_in_flight = 1;
+                    tag->status = PLCTAG_STATUS_PENDING;
 
-                    if(tag->vtable && tag->vtable->read) { tag->status = (int8_t)tag->vtable->read(tag); }
+                    tag_raise_event(tag, PLCTAG_EVENT_READ_STARTED, PLCTAG_STATUS_OK);
 
-                    // tag->event_read_started = 1;
-                    tag_raise_event(tag, PLCTAG_EVENT_READ_STARTED, tag->status);
+                    if(tag->vtable && tag->vtable->read) { rc = tag->vtable->read(tag); }
+
+                    /* ended at once. */
+                    if(rc != PLCTAG_STATUS_PENDING) {
+                        if(rc != PLCTAG_STATUS_OK && tag->vtable && tag->vtable->abort) { tag->vtable->abort(tag); }
+
+                        tag_finish_read_unsafe(tag, rc);
+                    }
 
                     /*
                      * schedule the next read.
@@ -605,49 +601,75 @@ bool tag_push_conn_event(plc_tag_p tag, int32_t event_type, int32_t status, bool
 }
 
 
-/* Run the callback for each queued event, oldest first. */
+/* Run the callback for each queued event, oldest first.  Takes the API mutex: callbacks run with it held. */
 void plc_tag_generic_handle_event_callbacks(plc_tag_p tag) {
     if(!tag) { return; }
 
-    critical_block(&tag->api_mutex) {
-        /*
-         * Under the API mutex, not before: plc_tag_destroy() clears the callback under this same
-         * mutex, and a handler thread holding its own reference can get here after that.
-         * A callback may queue more events, or unregister itself; the loop sees both.
-         */
-        /* called from a callback: the outer loop delivers these after it returns. */
-        if(tag->dispatching) { break; }
+    critical_block(&tag->api_mutex) { plc_tag_generic_handle_event_callbacks_unsafe(tag); }
+}
 
-        tag->dispatching = true;
 
-        while(tag->event_count > 0) {
-            tag_event_t event = tag->events[tag->event_head];
+/*
+ * How many tag callbacks this thread is inside (a callback can call another tag, whose callback
+ * runs nested).  Callbacks run on the library's own threads too, and plc_tag_shutdown() joins
+ * those, so it refuses while this is non-zero.
+ */
+static THREAD_LOCAL int tag_callback_depth = 0;
 
-            if(!tag->callback) {
-                tag->event_count = 0;
-                break;
-            }
 
-            tag->event_head = (uint8_t)((tag->event_head + 1) & TAG_EVENT_RING_MASK);
-            tag->event_count--;
+/*
+ * True while this thread runs a tag callback or the logger callback.  Anything that would wait
+ * is refused there with PLCTAG_ERR_NOT_ALLOWED: a callback holds the tag's API mutex and may run
+ * on one of the library's own threads, so a wait can stall that thread or never end.  Best
+ * effort: it catches the waits the API can see, not the application's own.
+ */
+static bool in_user_callback(void) { return tag_callback_depth > 0 || debug_in_logger_callback(); }
 
-            if(event.event == PLCTAG_EVENT_CREATED) { tag->event_creation_complete = 0; }
 
-            pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Dispatching event %d with status %s.", (int)event.event,
-                   plc_tag_decode_error(event.status));
+/* As plc_tag_generic_handle_event_callbacks(), for a caller that holds the API mutex. */
+void plc_tag_generic_handle_event_callbacks_unsafe(plc_tag_p tag) {
+    /*
+     * Under the API mutex, not before: plc_tag_destroy() clears the callback under this same
+     * mutex, and a handler thread holding its own reference can get here after that.
+     * A callback may queue more events, or unregister itself; the loop sees both.
+     */
+    /* called from a callback: the outer loop delivers these after it returns. */
+    if(tag->dispatching) { return; }
 
-            tag->callback(tag->tag_id, (int)event.event, (int)event.status, tag->userdata);
+    /* a timed create still running delivers nothing yet. */
+    if(tag->hold_events) { return; }
 
-            /* DESTROYED is last; userdata may already be freed. */
-            if(event.event == PLCTAG_EVENT_DESTROYED) {
-                tag->callback = NULL;
-                tag->userdata = NULL;
-                tag->event_count = 0;
-            }
+    tag->dispatching = true;
+
+    while(tag->event_count > 0) {
+        tag_event_t event = tag->events[tag->event_head];
+
+        if(!tag->callback) {
+            tag->event_count = 0;
+            break;
         }
 
-        tag->dispatching = false;
+        tag->event_head = (uint8_t)((tag->event_head + 1) & TAG_EVENT_RING_MASK);
+        tag->event_count--;
+
+        if(event.event == PLCTAG_EVENT_CREATED) { tag->event_creation_complete = 0; }
+
+        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Dispatching event %d with status %s.", (int)event.event,
+               plc_tag_decode_error(event.status));
+
+        tag_callback_depth++;
+        tag->callback(tag->tag_id, (int)event.event, (int)event.status, tag->userdata);
+        tag_callback_depth--;
+
+        /* DESTROYED is last; userdata may already be freed. */
+        if(event.event == PLCTAG_EVENT_DESTROYED) {
+            tag->callback = NULL;
+            tag->userdata = NULL;
+            tag->event_count = 0;
+        }
     }
+
+    tag->dispatching = false;
 }
 
 
@@ -663,12 +685,6 @@ int plc_tag_generic_init_tag(plc_tag_p tag, attr attribs,
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id,
                "Connection group ID must be between 0 and 32767, inclusive, but was %d!", tag->connection_group_id);
         return PLCTAG_ERR_OUT_OF_BOUNDS;
-    }
-
-    rc = mutex_init(&(tag->ext_mutex));
-    if(rc != PLCTAG_STATUS_OK) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Unable to create tag external mutex!");
-        return PLCTAG_ERR_CREATE;
     }
 
     rc = mutex_init(&(tag->api_mutex));
@@ -783,6 +799,8 @@ THREAD_FUNC(tag_tickler_func) {
                     tag->write_complete = 0;
                     tag->write_in_flight = 0;
                     op_completed = true;
+                    tag->writes_done++;
+                    tag->last_write_rc = tag->status;
                     tag->auto_sync_next_write = 0;
 
                     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Raising write complete event.");
@@ -806,10 +824,12 @@ THREAD_FUNC(tag_tickler_func) {
                 /*
                  * wake up earlier if the next read is sooner, but only for a tag that could start it.  A tag
                  * with an operation in flight waits for the IO thread's wake when it completes; its overdue
-                 * read time would otherwise hold the tickler at its minimum wait.
+                 * read time would otherwise hold the tickler at its minimum wait.  So would the time left behind
+                 * on a tag whose automatic reads were turned off.
                  */
-                if(tag->auto_sync_next_read && tag->auto_sync_next_read < tag_tickler_wait_timeout_end
-                   && !tag->read_in_flight && !tag->write_in_flight && !tag->tag_is_dirty) {
+                if(tag->auto_sync_read_ms > 0 && tag->auto_sync_next_read
+                   && tag->auto_sync_next_read < tag_tickler_wait_timeout_end && !tag->read_in_flight && !tag->write_in_flight
+                   && !tag->tag_is_dirty) {
                     tag_tickler_wait_timeout_end = tag->auto_sync_next_read;
                 }
 
@@ -856,7 +876,7 @@ THREAD_FUNC(tag_tickler_func) {
 }
 
 
-/* must be called with a valid tag pointer and the API mutex held!*/
+/* Abort the tag's operation.  Takes the API mutex; the callbacks run after. */
 static int plc_tag_abort_impl(plc_tag_p tag) {
     int rc = PLCTAG_STATUS_OK;
 
@@ -867,7 +887,6 @@ static int plc_tag_abort_impl(plc_tag_p tag) {
      * Otherwise we will wait until any long running operation
      * completes (such as a plc_tag_read() call with a wait).
      */
-
     atomic_set_bool(&tag->abort_requested, true);
 
     /* wake the tag tickler */
@@ -877,76 +896,93 @@ static int plc_tag_abort_impl(plc_tag_p tag) {
      * this blocks until we get the mutex by which time any
      * long running operation is done.
      */
-    critical_block(&tag->api_mutex) {
-        tag->read_cache_expire = (uint64_t)0;
-        tag->abort_count = (uint8_t)(tag->abort_count + 1); /* wraps; only a change matters. */
-
-        /* an abort before the create ended fails the create for good. */
-        if(!tag->create_done) {
-            tag->create_done = true;
-            tag->create_result = PLCTAG_ERR_ABORT;
-        }
-
-        /* Is the abort flag still set? This may be synchronous. */
-        if(atomic_get_bool(&tag->abort_requested)) {
-            /* Clear the abort flag so the tickler won't process it again */
-            atomic_set_bool(&tag->abort_requested, false);
-
-            /* the read start left the status PENDING, and no protocol abort resets it. */
-            if(tag->read_in_flight || tag->write_in_flight) { tag->status = PLCTAG_ERR_ABORT; }
-
-            /*
-             * Operation-aware cleanup of in-flight flags.
-             *
-             * Handle flags BEFORE calling protocol abort, since the protocol
-             * abort function may modify these flags. We need to know what
-             * was in flight at the time of the abort.
-             *
-             * An aborted operation is finished here.  The complete flags are cleared, not
-             * set: a set flag outlives the abort and "completes" the next operation the
-             * moment it starts (#687).  A blocking read waits on reads_done, a blocking
-             * write on the status, so both wake on the signal below.
-             */
-            if(tag->read_in_flight) {
-                tag->reads_done++;
-                tag->last_read_rc = PLCTAG_ERR_ABORT;
-                tag_raise_event(tag, PLCTAG_EVENT_READ_COMPLETED, PLCTAG_ERR_ABORT);
-            }
-
-            if(tag->write_in_flight) { tag_raise_event(tag, PLCTAG_EVENT_WRITE_COMPLETED, PLCTAG_ERR_ABORT); }
-
-            tag->read_in_flight = 0;
-            tag->read_complete = 0;
-            tag->write_in_flight = 0;
-            tag->write_complete = 0;
-
-            /* Call protocol-specific abort to clean up protocol state */
-            if(tag->vtable && tag->vtable->abort) {
-                rc = tag->vtable->abort(tag);
-            } else {
-                pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Tag does not have an abort function.");
-                rc = PLCTAG_ERR_NOT_IMPLEMENTED;
-            }
-
-            /* Raise abort event */
-            tag_raise_event(tag, PLCTAG_EVENT_ABORTED, (int8_t)rc);
-
-            /* Signal any waiting threads */
-            cond_signal(tag->tag_cond_wait);
-        } else {
-            /*
-             * The abort was already handled by the tickler or PLC thread.
-             * Do not touch the flags - a new operation may have started.
-             */
-            pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, tag->tag_id, "Abort flag is not set, so abort already completed.");
-            rc = PLCTAG_STATUS_OK;
-        }
-
-        /* a tag without a tickler has a PLC thread to wake.  Under api_mutex: a deferred CIP tag swaps its vtable. */
-        if(tag->vtable && tag->vtable->wake_plc) { (void)tag->vtable->wake_plc(tag); }
-    }
+    critical_block(&tag->api_mutex) { rc = plc_tag_abort_impl_unsafe(tag); }
 
     plc_tag_generic_handle_event_callbacks(tag);
+
+    return rc;
+}
+
+
+/* The abort itself, if abort_requested is still set.  The caller sets it, holds the API mutex and runs the callbacks afterwards. */
+static int plc_tag_abort_impl_unsafe(plc_tag_p tag) {
+    int rc = PLCTAG_STATUS_OK;
+
+    tag->read_cache_expire = (uint64_t)0;
+    tag->abort_count = (uint8_t)(tag->abort_count + 1); /* wraps; only a change matters. */
+
+    /* an abort before the create ended fails the create for good.  The create has ended: CREATED says so. */
+    if(!tag->create_done) {
+        tag->create_done = true;
+        tag->create_result = PLCTAG_ERR_ABORT;
+        tag_raise_event(tag, PLCTAG_EVENT_CREATED, PLCTAG_ERR_ABORT);
+    }
+
+    /* Is the abort flag still set? This may be synchronous. */
+    if(atomic_get_bool(&tag->abort_requested)) {
+        /* Clear the abort flag so the tickler won't process it again */
+        atomic_set_bool(&tag->abort_requested, false);
+
+        bool was_in_flight = (tag->read_in_flight || tag->write_in_flight);
+
+        /* the read start left the status PENDING, and no protocol abort resets it. */
+        if(was_in_flight) { tag->status = PLCTAG_ERR_ABORT; }
+
+        /*
+         * Operation-aware cleanup of in-flight flags.
+         *
+         * Handle flags BEFORE calling protocol abort, since the protocol
+         * abort function may modify these flags. We need to know what
+         * was in flight at the time of the abort.
+         *
+         * An aborted operation is finished here.  The complete flags are cleared, not
+         * set: a set flag outlives the abort and "completes" the next operation the
+         * moment it starts (#687).  A blocking read waits on reads_done, a blocking
+         * write on writes_done, so both wake on the signal below.
+         */
+        if(tag->read_in_flight) {
+            tag->reads_done++;
+            tag->last_read_rc = PLCTAG_ERR_ABORT;
+            tag_raise_event(tag, PLCTAG_EVENT_READ_COMPLETED, PLCTAG_ERR_ABORT);
+        }
+
+        if(tag->write_in_flight) {
+            tag->writes_done++;
+            tag->last_write_rc = PLCTAG_ERR_ABORT;
+            tag_raise_event(tag, PLCTAG_EVENT_WRITE_COMPLETED, PLCTAG_ERR_ABORT);
+        }
+
+        tag->read_in_flight = 0;
+        tag->read_complete = 0;
+        tag->write_in_flight = 0;
+        tag->write_complete = 0;
+
+        /*
+         * Protocol-specific cleanup.  With nothing in flight there was nothing to abort: OK, and no
+         * event (PLCTAG_EVENT_ABORTED is deprecated and no longer raised).
+         */
+        if(tag->vtable && tag->vtable->abort) {
+            int32_t abort_rc = tag->vtable->abort(tag);
+
+            if(was_in_flight) { rc = abort_rc; }
+        } else if(was_in_flight) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Tag does not have an abort function.");
+            rc = PLCTAG_ERR_NOT_IMPLEMENTED;
+        }
+
+        /* Signal any waiting threads */
+        cond_signal(tag->tag_cond_wait);
+    } else {
+        /*
+         * The abort was already handled by the tickler or PLC thread.
+         * Do not touch the flags - a new operation may have started.
+         */
+        pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, tag->tag_id, "Abort flag is not set, so abort already completed.");
+        rc = PLCTAG_STATUS_OK;
+    }
+
+    /* a tag without a tickler has a PLC thread to wake.  Under api_mutex: a deferred CIP tag swaps its vtable. */
+    if(tag->vtable && tag->vtable->wake_plc) { (void)tag->vtable->wake_plc(tag); }
 
     return rc;
 }
@@ -969,6 +1005,8 @@ static int plc_tag_status_impl(plc_tag_p tag) {
         if(tag->read_complete) {
             tag->read_complete = 0;
             tag->read_in_flight = 0;
+            tag->reads_done++;
+            tag->last_read_rc = tag->status;
             if(tag->status == PLCTAG_STATUS_OK) { tag->read_cache_expire = time_ms() + tag->read_cache_ms; }
             pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Raising read complete event.");
             tag_raise_event(tag, PLCTAG_EVENT_READ_COMPLETED, tag->status);
@@ -978,6 +1016,8 @@ static int plc_tag_status_impl(plc_tag_p tag) {
         if(tag->write_complete) {
             tag->write_complete = 0;
             tag->write_in_flight = 0;
+            tag->writes_done++;
+            tag->last_write_rc = tag->status;
             pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Raising write complete event.");
             tag_raise_event(tag, PLCTAG_EVENT_WRITE_COMPLETED, tag->status);
             cond_signal(tag->tag_cond_wait);
@@ -1194,6 +1234,12 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
     /* we are creating a tag, there is no ID yet. */
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "Starting");
 
+    /* a create that waits is not allowed in a callback; one with no timeout is. */
+    if(timeout > 0 && in_user_callback()) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "Create with a timeout called from a callback. Refused.");
+        return PLCTAG_ERR_NOT_ALLOWED;
+    }
+
     // /* check to see if the library is initialized. */
     // if(!atomic_get_bool(&lib_active)) {
     //     pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, "The plctag library is in the process of shutting down!");
@@ -1358,9 +1404,18 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
         tag->auto_sync_next_write = 0;
     }
 
+    tag_drop_unsupported_auto_sync_unsafe(tag);
+
     destroy_idle_sec = attr_get_int(attribs, "destroy_tag_after_idle_sec", 0);
+    if(destroy_idle_sec != 0 && !tag_can_auto_destroy(tag)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id,
+               "Ignoring destroy_tag_after_idle_sec: it is not supported on this kind of tag.");
+        destroy_idle_sec = 0;
+    }
+
     if(destroy_idle_sec < 0 || (destroy_idle_sec > 0 && destroy_idle_sec < TAG_AUTO_DESTROY_MIN_SEC)) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "destroy_tag_after_idle_sec must be zero or at least %d!", TAG_AUTO_DESTROY_MIN_SEC);
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "destroy_tag_after_idle_sec must be zero or at least %d!",
+               TAG_AUTO_DESTROY_MIN_SEC);
         attr_destroy(attribs);
         rc_dec(tag);
         return PLCTAG_ERR_OUT_OF_BOUNDS;
@@ -1368,13 +1423,6 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
 
     if(destroy_idle_sec > 0 && (tag->auto_sync_read_ms > 0 || tag->auto_sync_write_ms > 0)) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "destroy_tag_after_idle_sec cannot be used with auto-sync!");
-        attr_destroy(attribs);
-        rc_dec(tag);
-        return PLCTAG_ERR_BAD_PARAM;
-    }
-
-    if(destroy_idle_sec > 0 && !tag_can_auto_destroy(tag)) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "destroy_tag_after_idle_sec cannot be used with this kind of tag!");
         attr_destroy(attribs);
         rc_dec(tag);
         return PLCTAG_ERR_BAD_PARAM;
@@ -1418,6 +1466,9 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
      */
     rc_inc(tag);
 
+    /* a timed create delivers no event until it returns: a failed one returns only its error. */
+    if(timeout > 0) { tag->hold_events = 1; }
+
     /* map the tag to a tag ID */
     if(reuse == 1) {
         char *reuse_key = attr_canonical_str(attrib_str);
@@ -1457,7 +1508,7 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
      * The tag is already published into the hashtable (add_tag_lookup() above), so the
      * PLC handler thread can already find and tickle it -- activate() must take api_mutex
      * like status()/abort() below do, or its reads/writes of tag fields (e.g. tag->op in
-     * mb_activate/mb_read_start) race the handler thread's tickle_tag(), which changes
+     * mb_activate_unsafe/mb_read_start_unsafe) race the handler thread's tickle_tag(), which changes
      * tag->op under api_mutex + plc->mutex (see modbus.c tickle_all_tags). */
     critical_block(&tag->api_mutex) {
         if(tag->vtable && tag->vtable->activate) { tag->vtable->activate(tag); }
@@ -1511,17 +1562,35 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
                 return create_failed(tag, rc);
             }
 
-            /* get the tag status. */
+            /*
+             * get the tag status.  A create that has ended says so: the protocol status stays
+             * PENDING while automatic reads run back to back.
+             */
             critical_block(&tag->api_mutex) {
-                if(tag->vtable && tag->vtable->status) {
+                if(tag->create_done) {
+                    rc = tag->create_result;
+                } else if(tag->vtable && tag->vtable->status) {
                     rc = tag->vtable->status(tag);
                 } else {
                     pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Tag does not have a status function!");
                 }
             }
 
-            /* are we out of time? FIXME - this is too complicated.  Refactor. */
-            if(rc == PLCTAG_STATUS_PENDING && time_ms() >= end_time) { rc = PLCTAG_ERR_TIMEOUT; }
+            /*
+             * Out of time.  Decided under the mutex: a create that ended OK in the meantime stands, and
+             * once this one has failed, a late end of the create cannot undo it.
+             */
+            if(rc == PLCTAG_STATUS_PENDING && time_ms() >= end_time) {
+                critical_block(&tag->api_mutex) {
+                    if(tag->create_done) {
+                        rc = tag->create_result;
+                    } else {
+                        rc = PLCTAG_ERR_TIMEOUT;
+                        tag->create_done = true;
+                        tag->create_result = (int8_t)rc;
+                    }
+                }
+            }
         } while(rc == PLCTAG_STATUS_PENDING);
 
         /* check to see if there was an error during tag creation. */
@@ -1532,8 +1601,12 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
 
         /* clear up any remaining flags.  This should be refactored. */
         critical_block(&tag->api_mutex) {
-            tag->read_in_flight = 0;
-            tag->write_in_flight = 0;
+            /* an automatic read may already be in flight; leave it. */
+            if(!tag->vtable || !tag->vtable->status || tag->vtable->status(tag) != PLCTAG_STATUS_PENDING) {
+                tag->read_in_flight = 0;
+                tag->write_in_flight = 0;
+            }
+
             tag->create_done = true;
             tag->create_result = (int8_t)PLCTAG_STATUS_OK;
 
@@ -1543,6 +1616,9 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
 
         pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, tag->tag_id, "tag set up elapsed time %" PRId64 "ms", (time_ms() - start_time));
     }
+
+    /* the create succeeded: deliver what was held, CREATED first. */
+    critical_block(&tag->api_mutex) { tag->hold_events = 0; }
 
     /* dispatch any outstanding events. */
     plc_tag_generic_handle_event_callbacks(tag);
@@ -1564,11 +1640,21 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
  * recover all system resources when a process is terminated and this will not be necessary.
  */
 
-LIB_EXPORT void plc_tag_shutdown(void) {
+LIB_EXPORT int32_t plc_tag_shutdown(void) {
     int tag_table_entries = 0;
     lib_instance_p inst = NULL;
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "Starting.");
+
+    /*
+     * Not from a callback.  A callback may run on the tag tickler or a Modbus handler thread,
+     * which shutdown joins: a thread cannot wait for itself to exit.  From an application thread
+     * it would destroy the tag whose callback is still running.
+     */
+    if(in_user_callback()) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "plc_tag_shutdown() called from a callback. Refused.");
+        return PLCTAG_ERR_NOT_ALLOWED;
+    }
 
     /* Atomically close the gate: exactly one caller -- concurrent or repeated --
      * can ever observe current_instance non-NULL and clear it. Every other caller
@@ -1583,7 +1669,7 @@ LIB_EXPORT void plc_tag_shutdown(void) {
     if(!inst) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0,
                "plc_tag_shutdown() called after previous shutdown, or library not running. Ignoring.");
-        return;
+        return PLCTAG_STATUS_OK;
     }
 
     /* terminate anything waiting on the library and prevent any tags from being created. */
@@ -1658,6 +1744,8 @@ LIB_EXPORT void plc_tag_shutdown(void) {
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "Modules destroyed successfully.");
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, 0, "Done.");
+
+    return PLCTAG_STATUS_OK;
 }
 
 
@@ -1679,15 +1767,16 @@ LIB_EXPORT void plc_tag_shutdown(void) {
  *      * a tag write being aborted.
  *      * a tag being destroyed
  *
- * The callback is called outside of the internal tag mutex so it can call any tag functions safely.   However,
- * the callback is called in the context of the internal tag helper thread and not the client library thread(s).
- * This means that YOU are responsible for making sure that all client application data structures the callback
- * function touches are safe to access by the callback!
+ * The callback is called with the internal tag mutex held.  Callbacks run on the library's threads and on
+ * application threads that are inside an API call; without the mutex another thread could remove the callback
+ * and its user data while it runs.  It may call tag functions on its own tag, but not ones that wait.
+ * YOU are responsible for making sure that all client application data structures the callback function
+ * touches are safe to access by the callback!
  *
  * Do not do any operations in the callback that block for any significant time.   This will cause library
  * performance to be poor or even to start failing!
  *
- * When the callback is called with the PLCTAG_EVENT_DESTROY_STARTED, do not call any tag functions.  It is
+ * When the callback is called with the PLCTAG_EVENT_DESTROYED, do not call any tag functions.  It is
  * not guaranteed that they will work and they will possibly hang or fail.
  *
  * Return values:
@@ -1741,15 +1830,16 @@ LIB_EXPORT int plc_tag_register_callback(int32_t tag_id, tag_callback_func callb
  *      * a tag write being aborted.
  *      * a tag being destroyed
  *
- * The callback is called outside of the internal tag mutex so it can call any tag functions safely.   However,
- * the callback is called in the context of the internal tag helper thread and not the client library thread(s).
- * This means that YOU are responsible for making sure that all client application data structures the callback
- * function touches are safe to access by the callback!
+ * The callback is called with the internal tag mutex held.  Callbacks run on the library's threads and on
+ * application threads that are inside an API call; without the mutex another thread could remove the callback
+ * and its user data while it runs.  It may call tag functions on its own tag, but not ones that wait.
+ * YOU are responsible for making sure that all client application data structures the callback function
+ * touches are safe to access by the callback!
  *
  * Do not do any operations in the callback that block for any significant time.   This will cause library
  * performance to be poor or even to start failing!
  *
- * When the callback is called with the PLCTAG_EVENT_DESTROY_STARTED, do not call any tag functions.  It is
+ * When the callback is called with the PLCTAG_EVENT_DESTROYED, do not call any tag functions.  It is
  * not guaranteed that they will work and they will possibly hang or fail.
  *
  * Return values:
@@ -1823,6 +1913,10 @@ LIB_EXPORT int plc_tag_unregister_callback(int32_t tag_id) {
             rc = PLCTAG_STATUS_OK;
             tag->callback = NULL;
             tag->userdata = NULL;
+
+            /* the events not delivered yet, a CREATED included, are not for the next callback. */
+            tag->event_count = 0;
+            tag->event_creation_complete = 0;
         } else {
             rc = PLCTAG_ERR_NOT_FOUND;
         }
@@ -1909,35 +2003,60 @@ LIB_EXPORT int plc_tag_unregister_logger(void) {
 
 LIB_EXPORT int plc_tag_lock(int32_t id) {
     int rc = PLCTAG_STATUS_OK;
-    plc_tag_p tag = lookup_tag(id);
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, id, "Starting.");
 
-    if(!tag) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag not found.");
-        return PLCTAG_ERR_NOT_FOUND;
+    /* it waits, with no timeout, for whoever holds the lock. */
+    if(in_user_callback()) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "plc_tag_lock() called from a callback. Refused.");
+        return PLCTAG_ERR_NOT_ALLOWED;
     }
 
-    /* FIXME - there has to be a better way that this! */
-    /* we cannot nest the mutexes otherwise we will deadlock. */
+    /*
+     * Look the tag up on every try.  A tag destroyed while another thread holds its lock can
+     * never be unlocked (that thread's plc_tag_unlock() no longer finds it), so a waiter that
+     * kept one reference for the whole wait would wait for ever and keep the tag alive.  Each
+     * try takes and drops its own reference, and the wait ends with PLCTAG_ERR_NOT_FOUND once
+     * the tag is gone.
+     */
     do {
-        critical_block(&tag->api_mutex) { rc = mutex_try_lock(&tag->ext_mutex); }
+        plc_tag_p tag = lookup_tag(id);
 
-        /* if the mutex is already locked then we get a mutex lock error. */
+        if(!tag) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag not found.");
+            return PLCTAG_ERR_NOT_FOUND;
+        }
+
+        critical_block(&tag->api_mutex) {
+            /* the library destroys an auto-destroy tag on its own: the lock would be lost without the application knowing. */
+            if(atomic_get_int32(&tag->destroy_idle_sec) > 0) {
+                rc = PLCTAG_ERR_NOT_ALLOWED;
+                break;
+            }
+
+            /* the owner can lock it again. */
+            if(tag->ext_lock_count == 0 || tag->ext_lock_owner == debug_get_thread_id()) {
+                tag->ext_lock_owner = debug_get_thread_id();
+                tag->ext_lock_count++;
+                rc = PLCTAG_STATUS_OK;
+            } else {
+                rc = PLCTAG_ERR_MUTEX_LOCK;
+            }
+        }
+
+        rc_dec(tag);
+
         if(rc == PLCTAG_ERR_MUTEX_LOCK) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "Mutex already locked, wait and retry.");
+            pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "Tag already locked, wait and retry.");
             sleep_ms(10);
         }
     } while(rc == PLCTAG_ERR_MUTEX_LOCK);
 
     if(rc == PLCTAG_STATUS_OK) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "External mutex locked.");
+        pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "Tag locked.");
     } else {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Error %s trying to lock external mutex!", plc_tag_decode_error(rc));
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Error %s trying to lock the tag!", plc_tag_decode_error(rc));
     }
-
-    pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-    rc_dec(tag);
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, id, "Done.");
 
@@ -1963,7 +2082,14 @@ LIB_EXPORT int plc_tag_unlock(int32_t id) {
         return PLCTAG_ERR_NOT_FOUND;
     }
 
-    critical_block(&tag->api_mutex) { rc = mutex_unlock(&tag->ext_mutex); }
+    critical_block(&tag->api_mutex) {
+        if(tag->ext_lock_count > 0 && tag->ext_lock_owner == debug_get_thread_id()) {
+            tag->ext_lock_count--;
+        } else {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "This thread does not hold the lock!");
+            rc = PLCTAG_ERR_MUTEX_UNLOCK;
+        }
+    }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
     rc_dec(tag);
@@ -2072,6 +2198,12 @@ extern void plc_tag_generic_auto_destroy(plc_tag_p tag) {
 static void destroy_tag_common(plc_tag_p tag) {
     int32_t tag_id = tag->tag_id;
 
+    /* no automatic read or write starts between the abort and DESTROYED: it would have no COMPLETED event. */
+    critical_block(&tag->api_mutex) {
+        tag->auto_sync_read_ms = 0;
+        tag->auto_sync_write_ms = 0;
+    }
+
     /* abort anything in flight */
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "Aborting any in-flight operations.");
 
@@ -2084,8 +2216,10 @@ static void destroy_tag_common(plc_tag_p tag) {
      * dropped.
      */
     critical_block(&tag->api_mutex) {
+        /* destroyed while its timed create runs (shutdown): the create returns the id, so deliver. */
+        tag->hold_events = 0;
         tag_raise_event(tag, PLCTAG_EVENT_DESTROYED, PLCTAG_STATUS_OK);
-        plc_tag_generic_handle_event_callbacks(tag);
+        plc_tag_generic_handle_event_callbacks_unsafe(tag);
     }
 
     /* wake the tickler, unless it skips this tag: a wake is a full scan of every tag. */
@@ -2135,25 +2269,47 @@ LIB_EXPORT int plc_tag_destroy(int32_t tag_id) {
 
 
 /*
+ * A read or write refused before it starts: one STARTED event carrying the error, and no COMPLETED.
+ * Pushed, not raised, so the next COMPLETED is not taken as this one's.  Drops the caller's reference.
+ */
+static int32_t refuse_operation(plc_tag_p tag, int event, int32_t rc) {
+    critical_block(&tag->api_mutex) { tag_event_push(tag, event, rc); }
+
+    plc_tag_generic_handle_event_callbacks(tag);
+
+    pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
+    rc_dec(tag);
+
+    return rc;
+}
+
+
+/*
  * plc_tag_read()
  *
  * This function calls through the vtable in the passed tag to call
  * the protocol-specific implementation.  That starts the read operation.
- * If there is a timeout passed, then this routine waits for either
- * a timeout or an error.
+ * A negative timeout is an error.  Zero returns once the read is started.
+ * Above zero waits for the read to end, or aborts it when the timeout passes.
  *
  * The status of the operation is returned.
  */
 
 LIB_EXPORT int plc_tag_read(int32_t id, int timeout) {
     uint32_t reads_done_before = 0;
-    bool own_read_done = false;
     bool cache_hit = false;
     int rc = PLCTAG_STATUS_OK;
     plc_tag_p tag = lookup_tag(id);
     int is_done = 0;
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, id, "Starting.");
+
+    /* a read that waits is not allowed in a callback; one with no timeout is.  Refused for any id. */
+    if(timeout > 0 && in_user_callback()) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Read with a timeout called from a callback. Refused.");
+        if(!tag) { return PLCTAG_ERR_NOT_ALLOWED; }
+        return refuse_operation(tag, PLCTAG_EVENT_READ_STARTED, PLCTAG_ERR_NOT_ALLOWED);
+    }
 
     if(!tag) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag not found.");
@@ -2162,23 +2318,27 @@ LIB_EXPORT int plc_tag_read(int32_t id, int timeout) {
 
     if(timeout < 0) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Timeout must not be negative!");
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        return PLCTAG_ERR_BAD_PARAM;
+        return refuse_operation(tag, PLCTAG_EVENT_READ_STARTED, PLCTAG_ERR_BAD_PARAM);
     }
 
+    /*
+     * Every read that starts raises one READ_STARTED with OK and one READ_COMPLETED with its result.
+     * A read refused before it starts raises only READ_STARTED, with the error (#699).
+     */
     critical_block(&tag->api_mutex) {
         uint8_t abort_count = 0;
 
         tag->last_activity_ms = time_ms();
 
-        /* check read cache, if not expired, return existing data. */
-        if(tag->read_cache_expire > time_ms()) {
+        /*
+         * The cache answers a read that starts and ends here.  Not while another read is in flight:
+         * this READ_COMPLETED would be taken as that read's.
+         */
+        if(!tag->read_in_flight && tag->read_cache_expire > time_ms()) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, id, "Returning cached data.");
 
-            /* a cached read still counts as a read for the callback. */
             tag_raise_event(tag, PLCTAG_EVENT_READ_STARTED, PLCTAG_STATUS_OK);
-            plc_tag_generic_handle_event_callbacks(tag);
+            tag_raise_event(tag, PLCTAG_EVENT_READ_COMPLETED, PLCTAG_STATUS_OK);
 
             rc = PLCTAG_STATUS_OK;
             cache_hit = true;
@@ -2188,65 +2348,66 @@ LIB_EXPORT int plc_tag_read(int32_t id, int timeout) {
 
         if(tag->create_done && tag->create_result != PLCTAG_STATUS_OK) {
             rc = tag->create_result;
-            is_done = 1;
-            break;
-        }
-
-        if(tag->read_in_flight || tag->write_in_flight) {
+        } else if(!tag->create_done) {
+            /* refused, not aborted: an abort would fail the create for good. */
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "The tag's create has not finished!");
+            rc = PLCTAG_ERR_BUSY;
+        } else if(tag->read_in_flight || tag->write_in_flight || tag->auto_op_in_flight) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "An operation is already in flight!");
             rc = PLCTAG_ERR_BUSY;
-            is_done = 1;
-            break;
-        }
-
-        if(tag->tag_is_dirty) {
+        } else if(tag->tag_is_dirty) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has locally updated data that will be overwritten!");
             rc = PLCTAG_ERR_BUSY;
+        } else if(!tag->vtable || !tag->vtable->read) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attempt to call read on a tag that does not support reads.");
+            rc = PLCTAG_ERR_NOT_IMPLEMENTED;
+        }
+
+        /* refused: tag_event_push(), not tag_raise_event(), so no READ_COMPLETED is expected after it. */
+        if(rc != PLCTAG_STATUS_OK) {
+            tag_event_push(tag, PLCTAG_EVENT_READ_STARTED, rc);
             is_done = 1;
             break;
         }
 
-        /* not raised for a refused read. */
+        /*
+         * In flight before READ_STARTED: a read the callback starts is refused as busy, and an
+         * abort from the callback ends this read with READ_COMPLETED and PLCTAG_ERR_ABORT.
+         */
+        tag->read_in_flight = 1;
+        tag->status = PLCTAG_STATUS_PENDING;
+        reads_done_before = tag->reads_done;
         abort_count = tag->abort_count;
 
-        tag_raise_event(tag, PLCTAG_EVENT_READ_STARTED, PLCTAG_STATUS_OK);
-        plc_tag_generic_handle_event_callbacks(tag);
+        /* cleared before the callback runs, so an abort from it still wakes a waiting read. */
+        cond_clear(tag->tag_cond_wait);
 
-        /* the callback aborted or destroyed the tag, so the read must not start. */
+        tag_raise_event(tag, PLCTAG_EVENT_READ_STARTED, PLCTAG_STATUS_OK);
+        plc_tag_generic_handle_event_callbacks_unsafe(tag);
+
+        /* the callback aborted or destroyed the tag; the abort raised READ_COMPLETED. */
         if(tag->abort_count != abort_count) {
             rc = PLCTAG_ERR_ABORT;
             is_done = 1;
             break;
         }
 
-        tag->read_in_flight = 1;
-        tag->status = PLCTAG_STATUS_PENDING;
-        reads_done_before = tag->reads_done;
-
-        /* clear the condition var */
-        cond_clear(tag->tag_cond_wait);
-
         /* the protocol implementation does not do the timeout. */
-        if(tag->vtable && tag->vtable->read) {
-            rc = tag->vtable->read(tag);
-        } else {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attempt to call read on a tag that does not support reads.");
-            rc = PLCTAG_ERR_NOT_IMPLEMENTED;
-        }
+        rc = tag->vtable->read(tag);
 
-        /* if not pending then check for success or error. */
+        /* ended at once, with data or an error. */
         if(rc != PLCTAG_STATUS_PENDING) {
             if(rc != PLCTAG_STATUS_OK) {
-                /* not pending and not OK, so error. Abort and clean up. */
-
                 pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Response from read command returned error %s!",
                        plc_tag_decode_error(rc));
 
-                /* the abort's own result must not mask the error that caused it. */
-                plc_tag_abort_impl(tag);
+                /* not in flight, so the abort raises no READ_COMPLETED of its own.  The mutex is held here. */
+                tag->read_in_flight = 0;
+                atomic_set_bool(&tag->abort_requested, true);
+                plc_tag_abort_impl_unsafe(tag);
             }
 
-            tag->read_in_flight = 0;
+            tag_finish_read_unsafe(tag, rc);
             is_done = 1;
             break;
         }
@@ -2259,27 +2420,23 @@ LIB_EXPORT int plc_tag_read(int32_t id, int timeout) {
     if(!is_done && timeout > 0) {
         int64_t start_time = time_ms();
         int64_t end_time = start_time + timeout;
+        bool own_read_done = false;
 
         /* wake up the tickler in case it is needed to read the tag. */
         plc_tag_tickler_wake();
 
-        /* we loop as long as we have time left to wait. */
-        do {
-            int64_t timeout_left = end_time - time_ms();
+        while(true) {
+            int64_t timeout_left = 0;
 
-            /*
-             * The deadline has passed. cond_wait() rejects a zero or negative
-             * timeout with PLCTAG_ERR_BAD_PARAM, which would reach the caller as
-             * a bad-parameter error instead of the timeout that actually
-             * happened, so stop here and report the timeout itself.
-             */
-            /* this call's read has ended, even if the callback has already started the next one. */
+            /* this call's read has ended, even if a callback has already started the next one. */
             critical_block(&tag->api_mutex) {
                 own_read_done = (tag->reads_done != reads_done_before);
                 if(own_read_done) { rc = tag->last_read_rc; }
             }
             if(own_read_done) { break; }
 
+            /* cond_wait() refuses a timeout of zero or less, so the deadline is checked here. */
+            timeout_left = end_time - time_ms();
             if(timeout_left <= 0) {
                 rc = PLCTAG_ERR_TIMEOUT;
                 break;
@@ -2287,55 +2444,48 @@ LIB_EXPORT int plc_tag_read(int32_t id, int timeout) {
 
             if(timeout_left > INT_MAX) { timeout_left = 100; /* MAGIC, only wait 100ms in this weird case. */ }
 
-            /* wait for something to happen */
             rc = cond_wait(tag->tag_cond_wait, (int)timeout_left);
-
-            /* a read started by the callback clears the wake-up, so check before taking a timeout. */
-            critical_block(&tag->api_mutex) {
-                own_read_done = (tag->reads_done != reads_done_before);
-                if(own_read_done) { rc = tag->last_read_rc; }
-            }
-            if(own_read_done) { break; }
-
+            if(rc == PLCTAG_ERR_TIMEOUT) { continue; }
             if(rc != PLCTAG_STATUS_OK) {
                 pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Error %s while waiting for tag read to complete!",
                        plc_tag_decode_error(rc));
-                plc_tag_abort_impl(tag);
-
                 break;
             }
 
-            /* get the tag status. */
+            /* ends the read here if the protocol has finished it, without waiting for the tickler. */
             rc = plc_tag_status_impl(tag);
-
-            /* check to see if there was an error during tag read. */
             if(rc != PLCTAG_STATUS_OK && rc != PLCTAG_STATUS_PENDING) {
+                critical_block(&tag->api_mutex) {
+                    own_read_done = (tag->reads_done != reads_done_before);
+                    if(own_read_done) { rc = tag->last_read_rc; }
+                }
+                if(own_read_done) { break; }
+
                 pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Error %s while trying to read tag!", plc_tag_decode_error(rc));
-                plc_tag_abort_impl(tag);
+                break;
             }
-        } while(rc == PLCTAG_STATUS_PENDING && time_ms() < end_time);
-
-        if(!own_read_done && rc != PLCTAG_STATUS_OK && time_ms() >= end_time) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Timeout expired waiting for tag read to complete!");
-
-            /*
-             * The protocol layer is still working on the request.  Every other exit from this
-             * loop aborts it; without that here the operation stays in flight after the tag
-             * looks idle, and the next read fails with PLCTAG_ERR_BUSY out of nowhere.
-             */
-            plc_tag_abort_impl(tag);
-
-            rc = PLCTAG_ERR_TIMEOUT;
         }
 
-        /* the read is not in flight anymore.  When the tickler ended it, the next read may be. */
-        critical_block(&tag->api_mutex) {
-            if(own_read_done) { break; }
+        /* the wait ended it, on a timeout or an error: abort it, and its READ_COMPLETED carries that result. */
+        if(!own_read_done) {
+            critical_block(&tag->api_mutex) {
+                /* it ended after the last check. */
+                if(tag->reads_done != reads_done_before) {
+                    rc = tag->last_read_rc;
+                    break;
+                }
 
-            tag->read_in_flight = 0;
-            tag->read_complete = 0;
-            /* is_done = 1; */
-            tag_raise_event(tag, PLCTAG_EVENT_READ_COMPLETED, (int8_t)rc);
+                if(rc == PLCTAG_ERR_TIMEOUT) {
+                    pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Timeout expired waiting for tag read to complete!");
+                }
+
+                /* not in flight, so the abort raises no READ_COMPLETED of its own. */
+                tag->read_in_flight = 0;
+                atomic_set_bool(&tag->abort_requested, true);
+                plc_tag_abort_impl_unsafe(tag);
+
+                tag_finish_read_unsafe(tag, rc);
+            }
         }
 
         pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, id, "elapsed time %" PRId64 "ms", (time_ms() - start_time));
@@ -2405,18 +2555,26 @@ LIB_EXPORT int plc_tag_status(int32_t id) {
  *
  * This function calls through the vtable in the passed tag to call
  * the protocol-specific implementation.  That starts the write operation.
- * If there is a timeout passed, then this routine waits for either
- * a timeout or an error.
+ * A negative timeout is an error.  Zero returns once the write is started.
+ * Above zero waits for the write to end, or aborts it when the timeout passes.
  *
  * The status of the operation is returned.
  */
 
 LIB_EXPORT int plc_tag_write(int32_t id, int timeout) {
+    uint32_t writes_done_before = 0;
     int rc = PLCTAG_STATUS_OK;
     plc_tag_p tag = lookup_tag(id);
     int is_done = 0;
 
-    pdebug(DEBUG_MODULE_LIB, id, DEBUG_INFO, "Starting.");
+    pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, id, "Starting.");
+
+    /* a write that waits is not allowed in a callback; one with no timeout is.  Refused for any id. */
+    if(timeout > 0 && in_user_callback()) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Write with a timeout called from a callback. Refused.");
+        if(!tag) { return PLCTAG_ERR_NOT_ALLOWED; }
+        return refuse_operation(tag, PLCTAG_EVENT_WRITE_STARTED, PLCTAG_ERR_NOT_ALLOWED);
+    }
 
     if(!tag) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag not found.");
@@ -2425,77 +2583,80 @@ LIB_EXPORT int plc_tag_write(int32_t id, int timeout) {
 
     if(timeout < 0) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Timeout must not be negative!");
-        pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
-        rc_dec(tag);
-        return PLCTAG_ERR_BAD_PARAM;
+        return refuse_operation(tag, PLCTAG_EVENT_WRITE_STARTED, PLCTAG_ERR_BAD_PARAM);
     }
 
+    /*
+     * Every write that starts raises one WRITE_STARTED with OK and one WRITE_COMPLETED with its result.
+     * A write refused before it starts raises only WRITE_STARTED, with the error.
+     */
     critical_block(&tag->api_mutex) {
+        uint8_t abort_count = 0;
+
         tag->last_activity_ms = time_ms();
 
         if(tag->create_done && tag->create_result != PLCTAG_STATUS_OK) {
             rc = tag->create_result;
-            is_done = 1;
-            break;
-        }
-
-        if(tag->read_in_flight || tag->write_in_flight) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag already has an operation in flight!");
-            is_done = 1;
+        } else if(!tag->create_done) {
+            /* refused, not aborted: an abort would fail the create for good. */
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "The tag's create has not finished!");
             rc = PLCTAG_ERR_BUSY;
+        } else if(tag->read_in_flight || tag->write_in_flight || tag->auto_op_in_flight) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag already has an operation in flight!");
+            rc = PLCTAG_ERR_BUSY;
+        } else if(!tag->vtable || !tag->vtable->write) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attempt to call write on a tag that does not support writes.");
+            rc = PLCTAG_ERR_NOT_IMPLEMENTED;
+        }
+
+        /* refused: tag_event_push(), not tag_raise_event(), so no WRITE_COMPLETED is expected after it. */
+        if(rc != PLCTAG_STATUS_OK) {
+            tag_event_push(tag, PLCTAG_EVENT_WRITE_STARTED, rc);
+            is_done = 1;
             break;
         }
 
-        /* a write is now in flight. */
+        /*
+         * In flight before WRITE_STARTED: a write the callback starts is refused as busy, and an
+         * abort from the callback ends this write with WRITE_COMPLETED and PLCTAG_ERR_ABORT.
+         */
         tag->write_in_flight = 1;
         tag->status = PLCTAG_STATUS_OK;
+        writes_done_before = tag->writes_done;
+        abort_count = tag->abort_count;
 
-        /*
-         * This needs to be done before we raise the event below in case the user code
-         * tries to do something tricky like abort the write.   In that case, the condition
-         * variable will be set by the abort.   So we have to clear it here and then see
-         * if it gets raised afterward.
-         */
+        /* cleared before the callback runs, so an abort from it still wakes a waiting write. */
         cond_clear(tag->tag_cond_wait);
 
-        /*
-         * This must be raised _before_ we start the write to enable
-         * application code to fill in the tag data buffer right before
-         * we start the write process.
-         */
-        uint8_t abort_count = tag->abort_count;
+        tag_raise_event(tag, PLCTAG_EVENT_WRITE_STARTED, PLCTAG_STATUS_OK);
+        plc_tag_generic_handle_event_callbacks_unsafe(tag);
 
-        tag_raise_event(tag, PLCTAG_EVENT_WRITE_STARTED, tag->status);
-        plc_tag_generic_handle_event_callbacks(tag);
-
-        /* the callback aborted or destroyed the tag, so the write must not start. */
+        /* the callback aborted or destroyed the tag; the abort raised WRITE_COMPLETED. */
         if(tag->abort_count != abort_count) {
-            tag->write_in_flight = 0;
             rc = PLCTAG_ERR_ABORT;
             is_done = 1;
             break;
         }
 
         /* the protocol implementation does not do the timeout. */
-        if(tag->vtable && tag->vtable->write) {
-            rc = tag->vtable->write(tag);
-        } else {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attempt to call write on a tag that does not support writes.");
-            rc = PLCTAG_ERR_NOT_IMPLEMENTED;
+        rc = tag->vtable->write(tag);
+
+        /* it sends the data that waited for an automatic write. */
+        if(rc == PLCTAG_STATUS_OK || rc == PLCTAG_STATUS_PENDING) {
+            tag->tag_is_dirty = 0;
+            tag->auto_sync_next_write = 0;
         }
 
-        /* if not pending then check for success or error. */
+        /* ended at once, or failed to start. */
         if(rc != PLCTAG_STATUS_PENDING) {
             if(rc != PLCTAG_STATUS_OK) {
-                /* not pending and not OK, so error. Abort and clean up. */
-
                 pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Response from write command returned error %s!",
                        plc_tag_decode_error(rc));
 
-                if(tag->vtable && tag->vtable->abort) { tag->vtable->abort(tag); }
+                if(tag->vtable->abort) { tag->vtable->abort(tag); }
             }
 
-            tag->write_in_flight = 0;
+            tag_finish_write_unsafe(tag, rc);
             is_done = 1;
             break;
         }
@@ -2508,20 +2669,23 @@ LIB_EXPORT int plc_tag_write(int32_t id, int timeout) {
     if(!is_done && timeout > 0) {
         int64_t start_time = time_ms();
         int64_t end_time = start_time + timeout;
+        bool own_write_done = false;
 
         /* wake up the tickler in case it is needed to write the tag. */
         plc_tag_tickler_wake();
 
-        /* we loop as long as we have time left to wait. */
-        do {
-            int64_t timeout_left = end_time - time_ms();
+        while(true) {
+            int64_t timeout_left = 0;
 
-            /*
-             * The deadline has passed. cond_wait() rejects a zero or negative
-             * timeout with PLCTAG_ERR_BAD_PARAM, which would reach the caller as
-             * a bad-parameter error instead of the timeout that actually
-             * happened, so stop here and report the timeout itself.
-             */
+            /* this call's write has ended, even if a callback has already started the next one. */
+            critical_block(&tag->api_mutex) {
+                own_write_done = (tag->writes_done != writes_done_before);
+                if(own_write_done) { rc = tag->last_write_rc; }
+            }
+            if(own_write_done) { break; }
+
+            /* cond_wait() refuses a timeout of zero or less, so the deadline is checked here. */
+            timeout_left = end_time - time_ms();
             if(timeout_left <= 0) {
                 rc = PLCTAG_ERR_TIMEOUT;
                 break;
@@ -2529,47 +2693,51 @@ LIB_EXPORT int plc_tag_write(int32_t id, int timeout) {
 
             if(timeout_left > INT_MAX) { timeout_left = 100; /* MAGIC, only wait 100ms in this weird case. */ }
 
-            /* wait for something to happen */
             rc = cond_wait(tag->tag_cond_wait, (int)timeout_left);
+            if(rc == PLCTAG_ERR_TIMEOUT) { continue; }
             if(rc != PLCTAG_STATUS_OK) {
                 pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Error %s while waiting for tag write to complete!",
                        plc_tag_decode_error(rc));
-                plc_tag_abort_impl(tag);
-
                 break;
             }
 
-            /* get the tag status. */
+            /* ends the write here if the protocol has finished it, without waiting for the tickler. */
             rc = plc_tag_status_impl(tag);
-
-            /* check to see if there was an error during tag creation. */
             if(rc != PLCTAG_STATUS_OK && rc != PLCTAG_STATUS_PENDING) {
+                critical_block(&tag->api_mutex) {
+                    own_write_done = (tag->writes_done != writes_done_before);
+                    if(own_write_done) { rc = tag->last_write_rc; }
+                }
+                if(own_write_done) { break; }
+
                 pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Error %s while trying to write tag!", plc_tag_decode_error(rc));
-                plc_tag_abort_impl(tag);
+                break;
             }
-        } while(rc == PLCTAG_STATUS_PENDING && time_ms() < end_time);
-
-        if(rc != PLCTAG_STATUS_OK && time_ms() >= end_time) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Timeout expired waiting for tag write to complete!");
-
-            /* see the matching comment in plc_tag_read(). */
-            plc_tag_abort_impl(tag);
-
-            rc = PLCTAG_ERR_TIMEOUT;
         }
 
-        /* the write is not in flight anymore. */
-        critical_block(&tag->api_mutex) {
-            tag->write_in_flight = 0;
-            tag->write_complete = 0;
-            is_done = 1;
+        /* the wait ended it, on a timeout or an error: abort it, and its WRITE_COMPLETED carries that result. */
+        if(!own_write_done) {
+            critical_block(&tag->api_mutex) {
+                /* it ended after the last check. */
+                if(tag->writes_done != writes_done_before) {
+                    rc = tag->last_write_rc;
+                    break;
+                }
+
+                if(rc == PLCTAG_ERR_TIMEOUT) {
+                    pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Timeout expired waiting for tag write to complete!");
+                }
+
+                /* not in flight, so the abort raises no WRITE_COMPLETED of its own. */
+                tag->write_in_flight = 0;
+                atomic_set_bool(&tag->abort_requested, true);
+                plc_tag_abort_impl_unsafe(tag);
+
+                tag_finish_write_unsafe(tag, rc);
+            }
         }
 
         pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, id, "Write finshed with elapsed time %" PRId64 "ms", (time_ms() - start_time));
-    }
-
-    if(is_done) {
-        critical_block(&tag->api_mutex) { tag_raise_event(tag, PLCTAG_EVENT_WRITE_COMPLETED, (int8_t)rc); }
     }
 
     /* fire any events that are pending. */
@@ -3258,22 +3426,20 @@ LIB_EXPORT int64_t plc_tag_get_int64(int32_t id, int offset) {
         }
 
         if(!tag->is_bit) {
-            critical_block(&tag->api_mutex) {
-                if(tag_range_is_valid(tag, offset, (int)sizeof(int64_t))) {
-                    res = (int64_t)(((uint64_t)(tag->data[offset + tag->byte_order->int64_order[0]]) << 0)
-                                    + ((uint64_t)(tag->data[offset + tag->byte_order->int64_order[1]]) << 8)
-                                    + ((uint64_t)(tag->data[offset + tag->byte_order->int64_order[2]]) << 16)
-                                    + ((uint64_t)(tag->data[offset + tag->byte_order->int64_order[3]]) << 24)
-                                    + ((uint64_t)(tag->data[offset + tag->byte_order->int64_order[4]]) << 32)
-                                    + ((uint64_t)(tag->data[offset + tag->byte_order->int64_order[5]]) << 40)
-                                    + ((uint64_t)(tag->data[offset + tag->byte_order->int64_order[6]]) << 48)
-                                    + ((uint64_t)(tag->data[offset + tag->byte_order->int64_order[7]]) << 56));
+            if(tag_range_is_valid(tag, offset, (int)sizeof(int64_t))) {
+                res = (int64_t)(((uint64_t)(tag->data[offset + tag->byte_order->int64_order[0]]) << 0)
+                                + ((uint64_t)(tag->data[offset + tag->byte_order->int64_order[1]]) << 8)
+                                + ((uint64_t)(tag->data[offset + tag->byte_order->int64_order[2]]) << 16)
+                                + ((uint64_t)(tag->data[offset + tag->byte_order->int64_order[3]]) << 24)
+                                + ((uint64_t)(tag->data[offset + tag->byte_order->int64_order[4]]) << 32)
+                                + ((uint64_t)(tag->data[offset + tag->byte_order->int64_order[5]]) << 40)
+                                + ((uint64_t)(tag->data[offset + tag->byte_order->int64_order[6]]) << 48)
+                                + ((uint64_t)(tag->data[offset + tag->byte_order->int64_order[7]]) << 56));
 
-                    tag->status = PLCTAG_STATUS_OK;
-                } else {
-                    pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Data offset out of bounds!");
-                    tag->status = PLCTAG_ERR_OUT_OF_BOUNDS;
-                }
+                tag->status = PLCTAG_STATUS_OK;
+            } else {
+                pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Data offset out of bounds!");
+                tag->status = PLCTAG_ERR_OUT_OF_BOUNDS;
             }
         } else {
             int rc = plc_tag_get_bit_impl(tag, tag->bit);
@@ -4679,6 +4845,22 @@ static int inherit_byte_order(plc_tag_p tag, plc_tag_p src_tag) {
 }
 
 
+extern void tag_drop_unsupported_auto_sync_unsafe(plc_tag_p tag) {
+    const attr_def_t *read_def = attr_find(tag, "auto_sync_read_ms");
+    const attr_def_t *write_def = attr_find(tag, "auto_sync_write_ms");
+
+    if(tag->auto_sync_read_ms > 0 && (!tag->vtable || !tag->vtable->read || !read_def || !read_def->set_int)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Ignoring auto_sync_read_ms: not supported on this kind of tag.");
+        tag->auto_sync_read_ms = 0;
+    }
+
+    if(tag->auto_sync_write_ms > 0 && (!tag->vtable || !tag->vtable->write || !write_def || !write_def->set_int)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Ignoring auto_sync_write_ms: not supported on this kind of tag.");
+        tag->auto_sync_write_ms = 0;
+    }
+}
+
+
 int set_tag_byte_order(plc_tag_p tag, attr attribs)
 
 {
@@ -4716,6 +4898,12 @@ int set_tag_byte_order(plc_tag_p tag, attr attribs)
     if(attr_get_str(attribs, "str_pad_bytes", NULL) != NULL) { use_default = 0; }
 
     if(attr_get_str(attribs, "write_pad_alignment_bytes", NULL) != NULL) { use_default = 0; }
+
+    /* an @connection tag has no data, so no encoding to override. */
+    if(!use_default && !tag->byte_order) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Ignoring byte order and string attributes: the tag has no data.");
+        use_default = 1;
+    }
 
     /* if we need to override something, build a new byte order structure. */
     if(!use_default) {
@@ -4969,8 +5157,8 @@ int set_tag_byte_order(plc_tag_p tag, attr attribs)
                 } /* Padding to 0 bytes doesnt make much sense, so we overwride to 1 byte which means no padding */
                 tag->byte_order->str_pad_to_multiple_bytes = (unsigned int)str_param;
             } else {
-                pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id,
-                       "Tag string attribute %s must be missing, 1, 2 or 4!", pad_attr);
+                pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Tag string attribute %s must be missing, 1, 2 or 4!",
+                       pad_attr);
                 return PLCTAG_ERR_BAD_PARAM;
             }
         }
@@ -5244,8 +5432,8 @@ int get_string_total_length_unsafe(plc_tag_p tag, int string_start_offset) {
         }
     }
 
-    total_length += (int)(tag->byte_order->str_count_word_bytes)
-                    + (tag->byte_order->str_is_zero_terminated ? (int)1 : (int)0) + (int)(tag->byte_order->str_pad_bytes);
+    total_length += (int)(tag->byte_order->str_count_word_bytes) + (tag->byte_order->str_is_zero_terminated ? (int)1 : (int)0)
+                    + (int)(tag->byte_order->str_pad_bytes);
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Done with length %d.", total_length);
 
@@ -5326,8 +5514,7 @@ int get_string_length_unsafe(plc_tag_p tag, int offset) {
         /* the tag buffer is the outer bound in every case, fixed length or not. */
         if(!tag_range_is_valid(tag, offset + (int)(tag->byte_order->str_count_word_bytes), string_length)) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id,
-                   "String count word %d at offset %d is out of bounds for a tag of %d bytes!", string_length, offset,
-                   tag->size);
+                   "String count word %d at offset %d is out of bounds for a tag of %d bytes!", string_length, offset, tag->size);
             return PLCTAG_ERR_OUT_OF_BOUNDS;
         }
     } else {
@@ -5636,8 +5823,13 @@ int32_t create_failed(plc_tag_p tag, int32_t rc) {
         tag->create_done = true;
         tag->create_result = (int8_t)rc;
 
+        /* or the abort leaves the tag waiting for its next automatic read or write. */
+        tag->auto_sync_read_ms = 0;
+        tag->auto_sync_write_ms = 0;
+
         /* the vtable abort() expects the caller to hold api_mutex, and takes plc->mutex itself. */
         if(tag->vtable && tag->vtable->abort) { tag->vtable->abort(tag); }
+
     }
 
     critical_block(&tag->instance->tag_lookup_mutex) { removed = remove_tag_unsafe(tag->instance, (int64_t)tag->tag_id); }
@@ -5661,6 +5853,9 @@ int32_t create_failed(plc_tag_p tag, int32_t rc) {
          */
         tag->callback = NULL;
         tag->userdata = NULL;
+
+        /* the application has only the error: the events held for it are dropped. */
+        tag->event_count = 0;
     }
 
     /* the table's reference, then the creator's. */

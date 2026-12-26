@@ -254,6 +254,19 @@ LIB_EXPORT int plc_tag_check_lib_version(int req_major, int req_minor, int req_p
  * @brief Public API for tag operations.
  *
  * These functions are implemented in a protocol-specific manner.
+ *
+ * Timeouts.  plc_tag_create(), plc_tag_create_ex(), plc_tag_create_from_tag(), plc_tag_read()
+ * and plc_tag_write() take a timeout in milliseconds:
+ *
+ *   < 0  error: PLCTAG_ERR_BAD_PARAM, nothing is started.
+ *   = 0  start the operation and return at once.  The result is usually PLCTAG_STATUS_PENDING;
+ *        the application tracks completion by polling plc_tag_status() or with a callback.
+ *   > 0  start the operation and wait up to timeout ms for it to complete.  Returns its result,
+ *        or PLCTAG_ERR_TIMEOUT if it has not completed by then: a timed-out read or write is
+ *        aborted, and a timed-out create destroys the new tag.
+ *
+ * A timeout greater than zero is refused with PLCTAG_ERR_NOT_ALLOWED inside a tag callback or
+ * the logger callback.
  * @{
  */
 
@@ -264,14 +277,18 @@ LIB_EXPORT int plc_tag_check_lib_version(int req_major, int req_minor, int req_p
  * are protocol-specific. The only required part of the string is the key-value pair
  * "protocol=XXX" where XXX is one of the supported protocol types.
  *
- * The function will wait for the specified timeout (in milliseconds) for the tag
- * to finish the creation process. If timeout is zero, return immediately.
- * The application will need to poll the tag status with plc_tag_status() while
- * the status is PLCTAG_STATUS_PENDING until the status changes to PLCTAG_STATUS_OK
- * (if successful) or another PLCTAG_ERR_xyz error code.
+ * With a timeout greater than zero, the function waits up to that many milliseconds for the
+ * tag to finish being created.  With a timeout of zero it returns the handle at once; the
+ * application polls plc_tag_status() while it is PLCTAG_STATUS_PENDING, until it changes to
+ * PLCTAG_STATUS_OK or a PLCTAG_ERR_xyz error code, or waits for PLCTAG_EVENT_CREATED.
+ * A negative timeout is an error.
+ *
+ * A timed create that fails, PLCTAG_ERR_TIMEOUT included, returns only the error: there is no
+ * handle, and the callback (plc_tag_create_ex()) is never called.  A timed create that succeeds
+ * delivers PLCTAG_EVENT_CREATED before it returns.
  *
  * @param attrib_str Protocol-specific attribute string (must include "protocol=XXX").
- * @param timeout Milliseconds to wait for creation (0 = return immediately).
+ * @param timeout Milliseconds to wait for creation: <0 error, 0 return at once, >0 wait.
  * @return Opaque tag handle (>0 on success, <0 on error with PLCTAG_ERR_xyz code).
  */
 
@@ -290,7 +307,7 @@ LIB_EXPORT int32_t plc_tag_create(const char *attrib_str, int timeout);
  * @param attrib_str Protocol-specific attribute string (must include "protocol=XXX").
  * @param tag_callback_func Callback function for tag events.
  * @param userdata User-supplied data pointer passed to callback.
- * @param timeout Milliseconds to wait for creation (0 = return immediately).
+ * @param timeout Milliseconds to wait for creation: <0 error, 0 return at once, >0 wait.
  * @return Opaque tag handle (>0 on success, <0 on error with PLCTAG_ERR_xyz code).
  */
 
@@ -303,16 +320,17 @@ LIB_EXPORT int32_t plc_tag_create_ex(const char *attrib_str,
  * @brief Create a new tag based on an existing tag.
  *
  * The new tag reuses the source tag's underlying connection.  The source can be a data tag or an
- * "@connection" tag.  Connection attributes (protocol, gateway, path, plc) come from that connection
- * and should not be repeated in attrib_str.  An attribute in attrib_str that conflicts with the
- * existing connection, such as use_connected_msg=1 on an unconnected connection, fails the create
- * with PLCTAG_ERR_BAD_PARAM.
+ * "@connection" tag.  Connection attributes (protocol, gateway, path, plc, connection_group_id) and
+ * the connection's own settings, such as connection_inactivity_timeout_ms, come from that connection.
+ * They are ignored in attrib_str, even if they differ.  Only use_connected_msg is checked: a value
+ * that does not match the connection fails the create with PLCTAG_ERR_BAD_PARAM.  Left out, it has its
+ * default value, so repeat use_connected_msg=0 if the source's connection was created with it.
  *
  * @param src_tag_id Source tag ID to copy attributes from.
  * @param attrib_str additional attributes for a tag based on the protocol and device of the source tag.
  * @param tag_callback_func Callback function for tag events.
  * @param userdata User-supplied data pointer passed to callback.
- * @param timeout Milliseconds to wait for creation (0 = return immediately).
+ * @param timeout Milliseconds to wait for creation: <0 error, 0 return at once, >0 wait.
  * @return Opaque tag handle (>0 on success, <0 on error with PLCTAG_ERR_xyz code).
  */
 LIB_EXPORT int32_t plc_tag_create_from_tag(int32_t src_tag_id, const char *attrib_str,
@@ -327,15 +345,33 @@ LIB_EXPORT int32_t plc_tag_create_from_tag(int32_t src_tag_id, const char *attri
  * call this function before unloading the library or terminating. Most OSes cleanly
  * recover all system resources when a process terminates, so this may not be necessary.
  *
- * @warning THIS IS NOT THREAD SAFE! Do not call this if multiple threads are running
- *          against the library. Close all tags first with plc_tag_destroy() and ensure
- *          that nothing can call any library functions until this function returns.
+ * Tags still open are destroyed; each one's callback gets PLCTAG_EVENT_DESTROYED.
+ *
+ * Refused with PLCTAG_ERR_NOT_ALLOWED from inside a tag callback or the logger callback.
  *
  * @note Normally you do not need to call this function. This is only for certain
  *       wrappers or operating environments that prevent normal exit handlers from working.
+ *
+ * @return PLCTAG_STATUS_OK, or a PLCTAG_ERR_xyz code.
  */
 
-LIB_EXPORT void plc_tag_shutdown(void);
+LIB_EXPORT int32_t plc_tag_shutdown(void);
+
+
+/**
+ * @brief Connection Status Values.
+ *
+ * Values returned by plc_tag_get_int_attribute() when querying
+ * the "connection_status" attribute on a tag.
+ */
+typedef enum {
+    PLCTAG_CONN_STATUS_UP = 0,            /* Connected and ready for operations */
+    PLCTAG_CONN_STATUS_DOWN = 1,          /* Not connected */
+    PLCTAG_CONN_STATUS_DISCONNECTING = 2, /* In process of disconnecting */
+    PLCTAG_CONN_STATUS_CONNECTING = 3,    /* In process of connecting */
+    PLCTAG_CONN_STATUS_IDLE_WAIT = 4,     /* Waiting to reconnect after idle disconnect */
+    PLCTAG_CONN_STATUS_ERR_WAIT = 5       /* Waiting to reconnect after error */
+} plc_tag_conn_status_t;
 
 
 /**
@@ -346,9 +382,22 @@ LIB_EXPORT void plc_tag_shutdown(void);
  * - PLCTAG_EVENT_READ_COMPLETED: Tag read operation has completed.
  * - PLCTAG_EVENT_WRITE_STARTED: Tag write operation has started.
  * - PLCTAG_EVENT_WRITE_COMPLETED: Tag write operation has completed.
- * - PLCTAG_EVENT_ABORTED: Tag operation has been aborted.
- * - PLCTAG_EVENT_DESTROYED: Tag is being destroyed.
- * - PLCTAG_EVENT_CREATED: Tag has been created.
+ * - PLCTAG_EVENT_ABORTED: Deprecated and no longer raised.  An aborted operation raises its COMPLETED event
+ *   with PLCTAG_ERR_ABORT.
+ * - PLCTAG_EVENT_DESTROYED: Tag is being destroyed.  The last event of a tag.
+ * - PLCTAG_EVENT_CREATED: The tag's create has ended, with its result.  Raised once per tag, and not
+ *   to a callback registered after the create ended.
+ *
+ * Reads and writes, from plc_tag_read() and plc_tag_write() or automatic (auto_sync_read_ms,
+ * auto_sync_write_ms):
+ * - An operation that starts raises one READ_STARTED/WRITE_STARTED with PLCTAG_STATUS_OK and later
+ *   one READ_COMPLETED/WRITE_COMPLETED with its result: PLCTAG_STATUS_OK, an error,
+ *   PLCTAG_ERR_TIMEOUT if a timed call ran out of time, PLCTAG_ERR_ABORT if it was aborted by
+ *   plc_tag_abort() or from the STARTED callback, or PLCTAG_ERR_BUSY for a read ended by new data
+ *   for an automatic write.  A read answered from the read cache starts and completes at once.
+ * - A call refused before anything starts (a bad timeout, a timed call from a callback, a tag whose
+ *   create failed, another operation in flight) raises one STARTED carrying the error, and no
+ *   COMPLETED.  The call returns the same error.
  */
 
 typedef enum {
@@ -356,20 +405,22 @@ typedef enum {
     PLCTAG_EVENT_READ_COMPLETED = 2,  /* Read operation completed */
     PLCTAG_EVENT_WRITE_STARTED = 3,   /* Write operation started */
     PLCTAG_EVENT_WRITE_COMPLETED = 4, /* Write operation completed */
-    PLCTAG_EVENT_ABORTED = 5,         /* Operation aborted */
+    PLCTAG_EVENT_ABORTED = 5,         /* Deprecated, no longer raised: see the COMPLETED event's PLCTAG_ERR_ABORT */
     PLCTAG_EVENT_DESTROYED = 6,       /* Tag destroyed */
     PLCTAG_EVENT_CREATED = 7,         /* Tag created */
 
     /* Connection status events */
-    PLCTAG_EVENT_CONN_STATUS_OFFSET = 100,        /* Base offset for connection status change events */
-    PLCTAG_EVENT_CONN_STATUS_UP = 100,            /* Connected and ready for operations */
-    PLCTAG_EVENT_CONN_STATUS_DOWN = 101,          /* Not connected */
-    PLCTAG_EVENT_CONN_STATUS_DISCONNECTING = 102, /* In process of disconnecting */
-    PLCTAG_EVENT_CONN_STATUS_CONNECTING = 103,    /* In process of connecting */
-    PLCTAG_EVENT_CONN_STATUS_IDLE_WAIT = 104,     /* Waiting to reconnect after idle disconnect */
-    PLCTAG_EVENT_CONN_STATUS_ERR_WAIT = 105,      /* Waiting to reconnect after error */
+    /* Connection status events: PLCTAG_EVENT_CONN_STATUS_OFFSET plus the plc_tag_conn_status_t value.
+     * A new connection status needs its event here, and PLCTAG_EVENT_MAX moved to it. */
+    PLCTAG_EVENT_CONN_STATUS_OFFSET = 100, /* Base offset for connection status change events */
+    PLCTAG_EVENT_CONN_STATUS_UP = PLCTAG_EVENT_CONN_STATUS_OFFSET + PLCTAG_CONN_STATUS_UP,
+    PLCTAG_EVENT_CONN_STATUS_DOWN = PLCTAG_EVENT_CONN_STATUS_OFFSET + PLCTAG_CONN_STATUS_DOWN,
+    PLCTAG_EVENT_CONN_STATUS_DISCONNECTING = PLCTAG_EVENT_CONN_STATUS_OFFSET + PLCTAG_CONN_STATUS_DISCONNECTING,
+    PLCTAG_EVENT_CONN_STATUS_CONNECTING = PLCTAG_EVENT_CONN_STATUS_OFFSET + PLCTAG_CONN_STATUS_CONNECTING,
+    PLCTAG_EVENT_CONN_STATUS_IDLE_WAIT = PLCTAG_EVENT_CONN_STATUS_OFFSET + PLCTAG_CONN_STATUS_IDLE_WAIT,
+    PLCTAG_EVENT_CONN_STATUS_ERR_WAIT = PLCTAG_EVENT_CONN_STATUS_OFFSET + PLCTAG_CONN_STATUS_ERR_WAIT,
 
-    PLCTAG_EVENT_MAX = 105 /* Maximum event type value */
+    PLCTAG_EVENT_MAX = PLCTAG_EVENT_CONN_STATUS_ERR_WAIT /* Maximum event type value */
 } plctag_event_t;
 
 /**
@@ -383,18 +434,22 @@ typedef enum {
  * - PLCTAG_EVENT_READ_COMPLETED: When a tag read operation completes.
  * - PLCTAG_EVENT_WRITE_STARTED: When a tag write operation starts.
  * - PLCTAG_EVENT_WRITE_COMPLETED: When a tag write operation completes.
- * - PLCTAG_EVENT_ABORTED: When a tag operation is aborted.
+ * - PLCTAG_EVENT_ABORTED: Deprecated and no longer raised.
  * - PLCTAG_EVENT_DESTROYED: When a tag is being destroyed.
  * - PLCTAG_EVENT_CREATED: When a tag is created.
  *
- * @warning The callback is called outside the internal tag mutex, allowing it to call
- *          tag functions safely. However, it is called in the context of the internal
- *          tag helper thread, not the client library thread(s). YOU are responsible for
+ * @warning The callback is called with the tag's internal mutex held, on a library thread or on
+ *          an application thread that is inside an API call. The mutex keeps another thread from
+ *          removing the callback or its user data while it runs: plc_tag_unregister_callback()
+ *          and plc_tag_destroy() on another thread wait for it to return. YOU are responsible for
  *          ensuring all client application data structures accessed by the callback are
  *          thread-safe.
  *
  * @warning Do not perform blocking operations in the callback. This will degrade
- *          library performance or cause failures.
+ *          library performance or cause failures. The callback may call functions on its own
+ *          tag, but plc_tag_lock(), plc_tag_shutdown(), and creates, reads and writes with a
+ *          timeout greater than zero return PLCTAG_ERR_NOT_ALLOWED. Do not wait for a lock or a
+ *          thread that may be waiting for this tag: that is a deadlock.
  *
  * @warning When the callback is called with PLCTAG_EVENT_DESTROYED, do not call
  *          any tag functions as they are not guaranteed to work and may hang or fail.
@@ -471,6 +526,8 @@ LIB_EXPORT int plc_tag_register_logger(void (*log_callback_func)(int32_t tag_id,
  *
  * The function returns PLCTAG_STATUS_OK if there was a registered callback and removing it went well.
  * An error of PLCTAG_ERR_NOT_FOUND is returned if there was no registered callback.
+ * PLCTAG_ERR_NOT_ALLOWED is returned when called from inside the logger callback, as is
+ * plc_tag_register_logger().
  */
 
 LIB_EXPORT int plc_tag_unregister_logger(void);
@@ -478,6 +535,8 @@ LIB_EXPORT int plc_tag_unregister_logger(void);
 
 /*
  * plc_tag_lock
+ *
+ * Deprecated.  In new code, put a lock of your own, such as a mutex, around the calls that belong together.
  *
  * Lock the tag against use by other threads.  Because operations on a tag are
  * very much asynchronous, actions like getting and extracting the data from
@@ -487,6 +546,13 @@ LIB_EXPORT int plc_tag_unregister_logger(void);
  *
  * This should be used to initially lock a tag when starting operations with it
  * followed by a call to plc_tag_unlock when you have everything you need from the tag.
+ *
+ * Refused with PLCTAG_ERR_NOT_ALLOWED on a tag with destroy_tag_after_idle_sec set: the
+ * library destroys such a tag on its own, and the lock would go with it without the
+ * application knowing.  Also refused inside a tag callback or the logger callback.
+ *
+ * A call waiting for a lock that another thread holds returns PLCTAG_ERR_NOT_FOUND if the
+ * tag is destroyed meanwhile.
  */
 
 
@@ -495,6 +561,8 @@ LIB_EXPORT int plc_tag_lock(int32_t tag);
 
 /*
  * plc_tag_unlock
+ *
+ * Deprecated, see plc_tag_lock().
  *
  * The opposite action of plc_tag_unlock.  This allows other threads to access the
  * tag.
@@ -510,8 +578,8 @@ LIB_EXPORT int plc_tag_unlock(int32_t tag);
  * it is marked invalid.  Note that this does not abort anything that might
  * be still processing in the report PLC.
  *
- * The status will be PLCTAG_STATUS_OK unless there is an error such as
- * a null pointer.
+ * A read or write in flight ends with its COMPLETED event and PLCTAG_ERR_ABORT.  With nothing in
+ * flight, nothing happens: no event, and the status is PLCTAG_STATUS_OK.
  *
  * This is a function provided by the underlying protocol implementation.
  */
@@ -532,10 +600,11 @@ LIB_EXPORT int plc_tag_destroy(int32_t tag);
 /*
  * plc_tag_read
  *
- * Start a read.  If the timeout value is zero, then wait until the read
- * returns or the timeout occurs, whichever is first.  Return the status.
- * If the timeout value is zero, then plc_tag_read will normally return
- * PLCTAG_STATUS_PENDING.
+ * Start a read.  A negative timeout is an error (PLCTAG_ERR_BAD_PARAM).  With a timeout of
+ * zero, return at once, normally with PLCTAG_STATUS_PENDING; the application tracks completion
+ * with plc_tag_status() or PLCTAG_EVENT_READ_COMPLETED.  With a timeout greater than zero, wait
+ * until the read completes or the timeout passes, whichever is first, and return the result or
+ * PLCTAG_ERR_TIMEOUT.  A read that times out is aborted.
  *
  * This is a function provided by the underlying protocol implementation.
  */
@@ -557,11 +626,12 @@ LIB_EXPORT int plc_tag_status(int32_t tag);
 /*
  * plc_tag_write
  *
- * Start a write.  If the timeout value is zero, then wait until the write
- * returns or the timeout occurs, whichever is first.  Return the status.
- * If the timeout value is zero, then plc_tag_write will usually return
- * PLCTAG_STATUS_PENDING.  The write is considered done
- * when it has been written to the socket.
+ * Start a write.  A negative timeout is an error (PLCTAG_ERR_BAD_PARAM).  With a timeout of
+ * zero, return at once, normally with PLCTAG_STATUS_PENDING; the application tracks completion
+ * with plc_tag_status() or PLCTAG_EVENT_WRITE_COMPLETED.  With a timeout greater than zero, wait
+ * until the write completes or the timeout passes, whichever is first, and return the result or
+ * PLCTAG_ERR_TIMEOUT.  A write that times out is aborted.  The write is complete when the device
+ * has acknowledged it.
  *
  * This is a function provided by the underlying protocol implementation.
  */
@@ -571,21 +641,6 @@ LIB_EXPORT int plc_tag_write(int32_t tag, int timeout);
 /*
  * Tag data accessors.
  */
-
-/**
- * @brief Connection Status Values.
- *
- * Values returned by plc_tag_get_int_attribute() when querying
- * the "connection_status" attribute on a tag.
- */
-typedef enum {
-    PLCTAG_CONN_STATUS_UP = 0,            /* Connected and ready for operations */
-    PLCTAG_CONN_STATUS_DOWN = 1,          /* Not connected */
-    PLCTAG_CONN_STATUS_DISCONNECTING = 2, /* In process of disconnecting */
-    PLCTAG_CONN_STATUS_CONNECTING = 3,    /* In process of connecting */
-    PLCTAG_CONN_STATUS_IDLE_WAIT = 4,     /* Waiting to reconnect after idle disconnect */
-    PLCTAG_CONN_STATUS_ERR_WAIT = 5       /* Waiting to reconnect after error */
-} plc_tag_conn_status_t;
 
 /* attributes */
 LIB_EXPORT int plc_tag_get_int_attribute(int32_t tag, const char *attrib_name, int default_value);

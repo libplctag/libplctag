@@ -134,11 +134,12 @@ START_PACK typedef struct {
 
 
 /* listing tag functions. */
-static int listing_tag_read_start(plc_tag_p tag_arg);
-static int listing_tag_tickler(plc_tag_p tag_arg);
+static int listing_tag_read_start_unsafe(plc_tag_p tag_arg);
+static int listing_tag_tickler_unsafe(plc_tag_p tag_arg);
 // static int listing_tag_write_start(ab_tag_p tag);
 static int listing_tag_check_read_status(ab_tag_p tag);
 static int listing_tag_build_read_request(ab_tag_p tag);
+static plctag_error_code_t scan_listing_fragment(ab_tag_p tag, const uint8_t *data, const uint8_t *data_end);
 static int list_next_program(ab_tag_p tag);
 static int32_t find_program_entry(ab_tag_p tag, int32_t offset);
 static bool is_program_name(const uint8_t *name, int32_t name_len);
@@ -146,6 +147,7 @@ static int start_program_listing(ab_tag_p tag, int32_t entry_offset);
 static int prefix_program_entries(ab_tag_p tag);
 static int drop_program_entries(ab_tag_p tag, int error);
 static int32_t entry_size(const uint8_t *entry);
+static int32_t checked_entry_size(const uint8_t *data, int32_t size, int32_t offset);
 static int32_t append_tag_entry(json_buf_t *buf, const char *tag_string_base, const uint8_t *data, int32_t size,
                                 int32_t offset);
 static void append_tag_string(json_buf_t *buf, const char *tag_string_base, const uint8_t *entry, uint16_t num_dims);
@@ -164,10 +166,10 @@ static void append_dims(json_buf_t *buf, const uint8_t *dims, uint16_t num_dims)
 
 /* define the vtable for listing tag type. */
 struct tag_vtable_t listing_tag_vtable = {
-    .abort = ab_tag_vtable_abort,
-    .read = listing_tag_read_start,
-    .status = ab_tag_status,
-    .tickler = listing_tag_tickler,
+    .abort = ab_tag_vtable_abort_unsafe,
+    .read = listing_tag_read_start_unsafe,
+    .status = ab_tag_status_unsafe,
+    .tickler = listing_tag_tickler_unsafe,
     .write = NULL,
     .wake_plc = NULL,
     .tag_data_written = NULL,
@@ -301,7 +303,7 @@ int setup_tag_listing_tag(ab_tag_p tag, const char *name) {
 
 
 /*
- * listing_tag_read_start
+ * listing_tag_read_start_unsafe
  *
  * This function must be called only from within one thread, or while
  * the tag's mutex is locked.
@@ -309,7 +311,7 @@ int setup_tag_listing_tag(ab_tag_p tag, const char *name) {
  * The function starts the process of getting tag data from the PLC.
  */
 
-int listing_tag_read_start(plc_tag_p tag_arg) {
+int listing_tag_read_start_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
@@ -356,20 +358,20 @@ int listing_tag_read_start(plc_tag_p tag_arg) {
 }
 
 
-int listing_tag_tickler(plc_tag_p tag_arg) {
+int listing_tag_tickler_unsafe(plc_tag_p tag_arg) {
     ab_tag_p tag = (ab_tag_p)tag_arg;
     int rc = PLCTAG_STATUS_OK;
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_SPEW, tag->tag_id, "Starting.");
 
-    rc = check_request_status(tag);
+    rc = check_request_status_unsafe(tag);
     if(rc != PLCTAG_STATUS_OK) { return rc; }
 
     if(tag->write_in_progress) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
                "Something started a write on a listing tag.   This is not supported!");
 
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
 
         /* fire the event anyway. */
         tag->write_complete = 1;
@@ -441,7 +443,6 @@ int listing_tag_check_read_status(ab_tag_p tag) {
             /* we got data, so the transfer is moving again. */
             tag->fragment_retry_count = 0;
 
-            uint8_t *current_entry_data = data;
             int new_size = (int)payload_size + tag->offset;
 
             /* a PLC can keep returning fragments forever.  Do not grow without bound. */
@@ -488,47 +489,7 @@ int listing_tag_check_read_status(ab_tag_p tag) {
             pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "current offset %d", tag->offset);
 
             /* scan through the data to get the next ID to use. */
-            pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "Scanning through data for next ID.");
-            while((data_end - current_entry_data) >= (ptrdiff_t)sizeof(tag_list_entry)) {
-                tag_list_entry *current_entry = (tag_list_entry *)current_entry_data;
-                ptrdiff_t entry_size = (ptrdiff_t)sizeof(*current_entry) + (ptrdiff_t)le2h16(current_entry->string_len);
-                uint32_t next_instance_id = 0;
-
-                if(entry_size > (data_end - current_entry_data)) {
-                    pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
-                           "Tag list entry name length runs past the end of the response!");
-                    rc = PLCTAG_ERR_OUT_OF_BOUNDS;
-                    break;
-                }
-
-                /*
-                 * First element is the symbol instance ID.
-                 *
-                 * The listing protocol reports a 32-bit instance ID but the request that asks
-                 * for the next chunk can only carry 16 bits of it, so increment in 32 bits and
-                 * check before narrowing.  Truncating instead would wrap the ID back to a low
-                 * value and restart the listing from the beginning, forever -- and a controller
-                 * with enough tags to reach that point is doing nothing wrong.
-                 */
-                next_instance_id = le2h32(current_entry->instance_id) + 1;
-
-                if(next_instance_id > UINT16_MAX) {
-                    pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
-                           "Symbol instance ID %" PRIu32 " is too large to request the next chunk of the tag listing!",
-                           next_instance_id);
-                    rc = PLCTAG_ERR_OUT_OF_BOUNDS;
-                    break;
-                }
-
-                tag->next_id = next_instance_id;
-
-                pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "Next ID: %d", tag->next_id);
-
-                /* skip past to the next instance. */
-                current_entry_data += entry_size;
-
-                tag->elem_count++;
-            }
+            rc = scan_listing_fragment(tag, data, data_end);
         } else {
             pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "Response returned no data and no error.");
 
@@ -538,7 +499,7 @@ int listing_tag_check_read_status(ab_tag_p tag) {
     } while(0);
 
     /* clean up the request as we are done with it. */
-    ab_tag_abort_request_only(tag);
+    ab_tag_abort_request_only_unsafe(tag);
 
     /* a program that cannot be listed is left out with a warning, and the walk goes on. */
     if(rc_is_error(rc) && tag->program_entry >= 0) {
@@ -592,12 +553,81 @@ int listing_tag_check_read_status(ab_tag_p tag) {
         tag->next_id = 0;
 
         /* clean up everything in case we left something dangling. */
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
     }
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_SPEW, tag->tag_id, "Done.");
 
     return rc;
+}
+
+
+/*
+ * Check every entry in one reply fragment and take the next instance ID from them.  The
+ * fragment must hold whole entries only: a header split across two fragments is never seen
+ * whole here, and everything that walks the listing later trusts the entries' name lengths.
+ */
+static plctag_error_code_t scan_listing_fragment(ab_tag_p tag, const uint8_t *data, const uint8_t *data_end) {
+    pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "Scanning through data for next ID.");
+
+    while((data_end - data) >= (ptrdiff_t)sizeof(tag_list_entry)) {
+        const tag_list_entry *current_entry = (const tag_list_entry *)data;
+        ptrdiff_t size = (ptrdiff_t)sizeof(*current_entry) + (ptrdiff_t)le2h16(current_entry->string_len);
+        uint32_t next_instance_id = 0;
+
+        if(size > (data_end - data)) {
+            pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
+                   "Tag list entry name length runs past the end of the response!");
+            return PLCTAG_ERR_OUT_OF_BOUNDS;
+        }
+
+        /*
+         * First element is the symbol instance ID.
+         *
+         * The listing protocol reports a 32-bit instance ID but the request that asks
+         * for the next chunk can only carry 16 bits of it, so increment in 32 bits and
+         * check before narrowing.  Truncating instead would wrap the ID back to a low
+         * value and restart the listing from the beginning, forever -- and a controller
+         * with enough tags to reach that point is doing nothing wrong.
+         */
+        /*
+         * tag->next_id is the instance this fragment was asked from, then one past each entry.
+         * Instances come in increasing order, so one below it is a duplicate or goes backward,
+         * and a PLC that did that could make the listing go on forever.
+         */
+        if(le2h32(current_entry->instance_id) < tag->next_id) {
+            pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
+                   "Symbol instance ID %" PRIu32 " is not after the previous one, expected at least %" PRIu32 "!",
+                   le2h32(current_entry->instance_id), tag->next_id);
+            return PLCTAG_ERR_BAD_REPLY;
+        }
+
+        next_instance_id = le2h32(current_entry->instance_id) + 1;
+
+        if(next_instance_id > UINT16_MAX) {
+            pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
+                   "Symbol instance ID %" PRIu32 " is too large to request the next chunk of the tag listing!",
+                   next_instance_id);
+            return PLCTAG_ERR_OUT_OF_BOUNDS;
+        }
+
+        tag->next_id = next_instance_id;
+
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "Next ID: %d", tag->next_id);
+
+        /* skip past to the next instance. */
+        data += size;
+
+        tag->elem_count++;
+    }
+
+    if(data != data_end) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
+               "Tag list response ends with %d bytes of a partial entry!", (int32_t)(data_end - data));
+        return PLCTAG_ERR_OUT_OF_BOUNDS;
+    }
+
+    return PLCTAG_STATUS_OK;
 }
 
 
@@ -612,7 +642,7 @@ int listing_tag_build_read_request(ab_tag_p tag) {
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_INFO, tag->tag_id, "Starting.");
 
     /* get a request buffer */
-    rc = session_reuse_request(tag->session, ab_tag_take_spare_request(tag), tag->tag_id, &req);
+    rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_ERROR, tag->tag_id, "Unable to get new request.  rc=%d", rc);
         return rc;
@@ -703,7 +733,7 @@ int listing_tag_build_read_request(ab_tag_p tag) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
                "Request payload (%d bytes) exceeds available space (%d bytes)!", packet_payload_size, available_payload);
         rc_dec(req); /* the new request is still only ours. */
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return PLCTAG_ERR_TOO_LARGE;
     }
 
@@ -720,7 +750,7 @@ int listing_tag_build_read_request(ab_tag_p tag) {
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_ERROR, tag->tag_id, "Unable to add request to session! rc=%d", rc);
         rc_dec(req); /* the new request is still only ours. */
-        ab_tag_abort_request(tag);
+        ab_tag_abort_request_unsafe(tag);
         return rc;
     }
 
@@ -756,21 +786,33 @@ static int list_next_program(ab_tag_p tag) {
 
     found = find_program_entry(tag, search_from);
 
+    if(found < 0) { return PLCTAG_ERR_BAD_DATA; }
+
     if(found >= tag->controller_end) { return PLCTAG_STATUS_OK; }
 
     return start_program_listing(tag, found);
 }
 
 
-/* the offset of the first controller entry at or after offset named Program:..., or controller_end. */
+/*
+ * The offset of the first controller entry at or after offset named Program:..., or
+ * controller_end, or -1 if an entry runs past controller_end.  The entry found is whole, so
+ * the program helpers below can read its name.
+ */
 static int32_t find_program_entry(ab_tag_p tag, int32_t offset) {
-    while(offset + ENTRY_HEADER_SIZE <= tag->controller_end) {
-        const uint8_t *entry = tag->data + offset;
-        int32_t name_len = special_get_u16(entry + ENTRY_NAME_LEN_OFFSET);
+    while(offset < tag->controller_end) {
+        int32_t size = checked_entry_size(tag->data, tag->controller_end, offset);
 
-        if(is_program_name(entry + ENTRY_HEADER_SIZE, name_len)) { return offset; }
+        if(size < 0) {
+            pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
+                   "Tag list entry at offset %d runs past the end of the controller listing of %d bytes!", offset,
+                   tag->controller_end);
+            return -1;
+        }
 
-        offset += entry_size(entry);
+        if(is_program_name(tag->data + offset + ENTRY_HEADER_SIZE, size - ENTRY_HEADER_SIZE)) { return offset; }
+
+        offset += size;
     }
 
     return tag->controller_end;
@@ -836,7 +878,18 @@ static int prefix_program_entries(ab_tag_p tag) {
     int32_t out = tag->program_start;
     uint8_t *new_data = NULL;
 
-    for(int32_t offset = tag->program_start; offset < tag->size; offset += entry_size(tag->data + offset)) { count++; }
+    for(int32_t offset = tag->program_start; offset < tag->size;) {
+        int32_t size = checked_entry_size(tag->data, tag->size, offset);
+
+        if(size < 0) {
+            pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
+                   "Program tag list entry at offset %d runs past the end of the listing of %d bytes!", offset, tag->size);
+            return PLCTAG_ERR_BAD_DATA;
+        }
+
+        offset += size;
+        count++;
+    }
 
     if(count == 0) { return PLCTAG_STATUS_OK; }
 
@@ -894,8 +947,22 @@ static int drop_program_entries(ab_tag_p tag, int error) {
 }
 
 
-/* the header and the name; the listing reply was checked against its bounds when it came in. */
+/* the header and the name, of an entry already checked with checked_entry_size(). */
 static int32_t entry_size(const uint8_t *entry) { return ENTRY_HEADER_SIZE + special_get_u16(entry + ENTRY_NAME_LEN_OFFSET); }
+
+
+/* the header and the name of the entry at offset, or -1 if it does not fit in size bytes. */
+static int32_t checked_entry_size(const uint8_t *data, int32_t size, int32_t offset) {
+    int32_t name_len = 0;
+
+    if(offset < 0 || size - offset < ENTRY_HEADER_SIZE) { return -1; }
+
+    name_len = special_get_u16(data + offset + ENTRY_NAME_LEN_OFFSET);
+
+    if(size - offset - ENTRY_HEADER_SIZE < name_len) { return -1; }
+
+    return ENTRY_HEADER_SIZE + name_len;
+}
 
 
 extern int special_tags_set_tag_string_base(ab_tag_p tag, attr attribs) {

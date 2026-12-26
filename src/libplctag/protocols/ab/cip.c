@@ -39,6 +39,7 @@
 #include <libplctag/protocols/ab/defs.h>
 #include <libplctag/protocols/ab/tag.h>
 #include <platform.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,8 +52,11 @@ static int parse_bit_segment(ab_tag_p tag, const char *name, int *name_index);
 static int parse_symbolic_segment(ab_tag_p tag, const char *name, int *encoded_index, int *name_index);
 static int parse_numeric_segment(ab_tag_p tag, const char *name, int *encoded_index, int *name_index);
 
-static int match_numeric_segment(const char *path, size_t *path_index, uint8_t *conn_path, size_t *conn_path_index);
-static int match_ip_addr_segment(const char *path, size_t *path_index, uint8_t *conn_path, size_t *conn_path_index);
+static bool put_path_byte(uint8_t *conn_path, size_t conn_path_capacity, size_t *conn_path_index, uint8_t val);
+static int match_numeric_segment(const char *path, size_t *path_index, uint8_t *conn_path, size_t conn_path_capacity,
+                                 size_t *conn_path_index);
+static int match_ip_addr_segment(const char *path, size_t *path_index, uint8_t *conn_path, size_t conn_path_capacity,
+                                 size_t *conn_path_index);
 static int match_dhp_addr_segment(const char *path, size_t *path_index, uint8_t *port, uint8_t *src_node, uint8_t *dest_node);
 
 /* 255 less a pad byte and the 6-byte DH+ suffix. */
@@ -67,8 +71,8 @@ int cip_encode_path(const char *path, int *needs_connection, plc_type_t plc_type
     uint8_t dhp_port = 0;
     uint8_t dhp_src_node = 0;
     uint8_t dhp_dest_node = 0;
-    // uint8_t tmp_conn_path[MAX_CONN_PATH + MAX_IP_ADDR_SEG_LEN];
-    size_t max_conn_path_size = (size_t)(*tmp_conn_path_size) - MAX_IP_ADDR_SEG_LEN;
+    size_t conn_path_capacity = (size_t)(*tmp_conn_path_size);
+    int rc = PLCTAG_STATUS_OK;
 
     pdebug(DEBUG_MODULE_AB_CIP, DEBUG_DETAIL, 0, "Starting");
 
@@ -76,7 +80,7 @@ int cip_encode_path(const char *path, int *needs_connection, plc_type_t plc_type
 
     path_len = (size_t)(ssize_t)str_length(path);
 
-    while(path && path[path_index] && path_index < path_len && conn_path_index < max_conn_path_size) {
+    while(path && path[path_index] && path_index < path_len && conn_path_index < conn_path_capacity) {
         /* skip spaces before each segment */
         while(path[path_index] == ' ') { path_index++; }
 
@@ -85,11 +89,8 @@ int cip_encode_path(const char *path, int *needs_connection, plc_type_t plc_type
             pdebug(DEBUG_MODULE_AB_CIP, DEBUG_DETAIL, 0, "Skipping separator character '%c'.", (char)path[path_index]);
 
             path_index++;
-        } else if(match_numeric_segment(path, &path_index, tmp_conn_path, &conn_path_index) == PLCTAG_STATUS_OK) {
-            pdebug(DEBUG_MODULE_AB_CIP, DEBUG_DETAIL, 0, "Found numeric segment.");
-        } else if(match_ip_addr_segment(path, &path_index, tmp_conn_path, &conn_path_index) == PLCTAG_STATUS_OK) {
-            pdebug(DEBUG_MODULE_AB_CIP, DEBUG_DETAIL, 0, "Found IP address segment.");
         } else if(match_dhp_addr_segment(path, &path_index, &dhp_port, &dhp_src_node, &dhp_dest_node) == PLCTAG_STATUS_OK) {
+            /* tried before the numeric segments, because a DH+ port can be a number too, as in 2:1:7. */
             pdebug(DEBUG_MODULE_AB_CIP, DEBUG_DETAIL, 0, "Found DH+ address segment.");
 
             /* check if it is last. */
@@ -100,6 +101,14 @@ int cip_encode_path(const char *path, int *needs_connection, plc_type_t plc_type
             }
 
             *is_dhp = 1;
+        } else if(match_numeric_segment(path, &path_index, tmp_conn_path, conn_path_capacity, &conn_path_index)
+                  == PLCTAG_STATUS_OK) {
+            pdebug(DEBUG_MODULE_AB_CIP, DEBUG_DETAIL, 0, "Found numeric segment.");
+        } else if((rc = match_ip_addr_segment(path, &path_index, tmp_conn_path, conn_path_capacity, &conn_path_index))
+                  == PLCTAG_STATUS_OK) {
+            pdebug(DEBUG_MODULE_AB_CIP, DEBUG_DETAIL, 0, "Found IP address segment.");
+        } else if(rc == PLCTAG_ERR_TOO_LARGE) {
+            return rc;
         } else {
             /* unknown, cannot parse this! */
             pdebug(DEBUG_MODULE_AB_CIP, DEBUG_WARN, 0, "Unable to parse remaining path string from position %d, \"%s\".",
@@ -108,15 +117,17 @@ int cip_encode_path(const char *path, int *needs_connection, plc_type_t plc_type
         }
     }
 
-    if(conn_path_index >= max_conn_path_size) {
-        pdebug(DEBUG_MODULE_AB_CIP, DEBUG_WARN, 0, "Encoded connection path is too long (%d >= %zu).",
-               (int)(ssize_t)conn_path_index, max_conn_path_size);
+    /* the loop stops at a full buffer, with the rest of the path not encoded. */
+    if(conn_path_index >= conn_path_capacity) {
+        pdebug(DEBUG_MODULE_AB_CIP, DEBUG_WARN, 0, "Encoded connection path is too long (%zu >= %zu).", conn_path_index,
+               conn_path_capacity);
         return PLCTAG_ERR_TOO_LARGE;
     }
 
     /*
-     * The encoded size is 8 bits (conn_path_size, route_path_size).  Leave room for a pad byte
-     * and the 6-byte DH+ suffix, which also covers the 4-byte Message Router added here or
+     * conn_path_size and route_path_size hold a count of bytes in 8 bits, so 255 bytes at most.
+     * On the wire the 8-bit size counts 16-bit words, which would allow 510.  Leave room for a pad
+     * byte and the 6-byte DH+ suffix, which also covers the 4-byte Message Router added here or
      * after identify.
      */
     if(conn_path_index > MAX_ROUTE_BYTES) {
@@ -126,21 +137,21 @@ int cip_encode_path(const char *path, int *needs_connection, plc_type_t plc_type
     }
 
     if(*is_dhp && (plc_type == AB_PLC_PLC5 || plc_type == AB_PLC_SLC || plc_type == AB_PLC_MLGX)) {
+        uint8_t dhp_path[] = {0x20, 0xA6, 0x24, dhp_port, 0x2C, 0x01};
+
         /* DH+ bridging always needs a connection. */
         *needs_connection = 1;
 
         /* add the special PCCC/DH+ routing on the end. */
-        tmp_conn_path[conn_path_index + 0] = 0x20;
-        tmp_conn_path[conn_path_index + 1] = 0xA6;
-        tmp_conn_path[conn_path_index + 2] = 0x24;
-        tmp_conn_path[conn_path_index + 3] = dhp_port;
-        tmp_conn_path[conn_path_index + 4] = 0x2C;
-        tmp_conn_path[conn_path_index + 5] = 0x01;
-        conn_path_index += 6;
+        for(size_t i = 0; i < sizeof(dhp_path); i++) {
+            if(!put_path_byte(tmp_conn_path, conn_path_capacity, &conn_path_index, dhp_path[i])) { return PLCTAG_ERR_TOO_LARGE; }
+        }
 
         *dhp_dest = (uint16_t)dhp_dest_node;
     } else if(!*is_dhp) {
         if(*needs_connection) {
+            const uint8_t router_path[] = {0x20, 0x02, 0x24, 0x01};
+
             pdebug(DEBUG_MODULE_AB_CIP, DEBUG_DETAIL, 0, "PLC needs connection, adding path to the router object.");
 
             /*
@@ -149,11 +160,11 @@ int cip_encode_path(const char *path, int *needs_connection, plc_type_t plc_type
              * one that needs a connection.  For instance a
              * Micro850 needs to work in connected mode.
              */
-            tmp_conn_path[conn_path_index + 0] = 0x20;
-            tmp_conn_path[conn_path_index + 1] = 0x02;
-            tmp_conn_path[conn_path_index + 2] = 0x24;
-            tmp_conn_path[conn_path_index + 3] = 0x01;
-            conn_path_index += 4;
+            for(size_t i = 0; i < sizeof(router_path); i++) {
+                if(!put_path_byte(tmp_conn_path, conn_path_capacity, &conn_path_index, router_path[i])) {
+                    return PLCTAG_ERR_TOO_LARGE;
+                }
+            }
         }
 
         *dhp_dest = 0;
@@ -175,8 +186,7 @@ int cip_encode_path(const char *path, int *needs_connection, plc_type_t plc_type
      */
     pdebug(DEBUG_MODULE_AB_CIP, DEBUG_DETAIL, 0, "IOI size before %zu", conn_path_index);
     if(conn_path_index & 0x01) {
-        tmp_conn_path[conn_path_index] = 0;
-        conn_path_index++;
+        if(!put_path_byte(tmp_conn_path, conn_path_capacity, &conn_path_index, 0)) { return PLCTAG_ERR_TOO_LARGE; }
     }
 
     *tmp_conn_path_size = (uint8_t)conn_path_index;
@@ -187,7 +197,22 @@ int cip_encode_path(const char *path, int *needs_connection, plc_type_t plc_type
 }
 
 
-int match_numeric_segment(const char *path, size_t *path_index, uint8_t *conn_path, size_t *conn_path_index) {
+/* every byte of an encoded path is written here, so none can go past the end of the buffer. */
+bool put_path_byte(uint8_t *conn_path, size_t conn_path_capacity, size_t *conn_path_index, uint8_t val) {
+    if(*conn_path_index >= conn_path_capacity) {
+        pdebug(DEBUG_MODULE_AB_CIP, DEBUG_WARN, 0, "Encoded connection path does not fit in %zu bytes.", conn_path_capacity);
+        return false;
+    }
+
+    conn_path[*conn_path_index] = val;
+    (*conn_path_index)++;
+
+    return true;
+}
+
+
+int match_numeric_segment(const char *path, size_t *path_index, uint8_t *conn_path, size_t conn_path_capacity,
+                          size_t *conn_path_index) {
     int val = 0;
     size_t p_index = *path_index;
     size_t c_index = *conn_path_index;
@@ -213,8 +238,7 @@ int match_numeric_segment(const char *path, size_t *path_index, uint8_t *conn_pa
     }
 
     /* store the encoded segment data. */
-    conn_path[c_index] = (uint8_t)(unsigned int)(val);
-    c_index++;
+    if(!put_path_byte(conn_path, conn_path_capacity, &c_index, (uint8_t)(unsigned int)val)) { return PLCTAG_ERR_TOO_LARGE; }
     *conn_path_index = c_index;
 
     /* skip trailing spaces */
@@ -237,7 +261,8 @@ int match_numeric_segment(const char *path, size_t *path_index, uint8_t *conn_pa
  *  19,10.206.10.14 - port 3/B -> 10.206.10.14
  */
 
-int match_ip_addr_segment(const char *path, size_t *path_index, uint8_t *conn_path, size_t *conn_path_index) {
+int match_ip_addr_segment(const char *path, size_t *path_index, uint8_t *conn_path, size_t conn_path_capacity,
+                          size_t *conn_path_index) {
     uint8_t *addr_seg_len = NULL;
     int val = 0;
     size_t p_index = *path_index;
@@ -278,13 +303,11 @@ int match_ip_addr_segment(const char *path, size_t *path_index, uint8_t *conn_pa
     p_index++;
 
     /* start building up the connection path. */
-    conn_path[c_index] = (uint8_t)(unsigned int)val;
-    c_index++;
+    if(!put_path_byte(conn_path, conn_path_capacity, &c_index, (uint8_t)(unsigned int)val)) { return PLCTAG_ERR_TOO_LARGE; }
 
     /* point into the encoded path for the symbolic segment length. */
     addr_seg_len = &conn_path[c_index];
-    *addr_seg_len = 0;
-    c_index++;
+    if(!put_path_byte(conn_path, conn_path_capacity, &c_index, 0)) { return PLCTAG_ERR_TOO_LARGE; }
 
     /* skip spaces */
     while(path[p_index] == ' ') { p_index++; }
@@ -300,8 +323,7 @@ int match_ip_addr_segment(const char *path, size_t *path_index, uint8_t *conn_pa
                 return PLCTAG_ERR_BAD_PARAM;
             }
 
-            conn_path[c_index] = (uint8_t)path[p_index];
-            c_index++;
+            if(!put_path_byte(conn_path, conn_path_capacity, &c_index, (uint8_t)path[p_index])) { return PLCTAG_ERR_TOO_LARGE; }
             p_index++;
             (*addr_seg_len)++;
 
@@ -312,15 +334,15 @@ int match_ip_addr_segment(const char *path, size_t *path_index, uint8_t *conn_pa
         while(isdigit((unsigned char)path[p_index]) && (int)(unsigned int)(*addr_seg_len) < (MAX_IP_ADDR_SEG_LEN - 1)) {
             /* stop counting once it is out of range, so a long run of digits cannot overflow. */
             if(val <= 255) { val = (val * 10) + (path[p_index] - '0'); }
-            conn_path[c_index] = (uint8_t)path[p_index];
-            c_index++;
+            if(!put_path_byte(conn_path, conn_path_capacity, &c_index, (uint8_t)path[p_index])) { return PLCTAG_ERR_TOO_LARGE; }
             p_index++;
             (*addr_seg_len)++;
             digits++;
         }
 
-        if(digits == 0 || val > 255) {
-            pdebug(DEBUG_MODULE_AB_CIP, DEBUG_WARN, 0, "IP address part %d is missing or out of bounds (0 <= %d < 256).",
+        /* a digit left over here is past the longest IP address. */
+        if(digits == 0 || val > 255 || isdigit((unsigned char)path[p_index])) {
+            pdebug(DEBUG_MODULE_AB_CIP, DEBUG_WARN, 0, "IP address part %d is missing, too long or over 255 (%d).",
                    (int)octet + 1, val);
             return PLCTAG_ERR_BAD_PARAM;
         }
@@ -332,8 +354,7 @@ int match_ip_addr_segment(const char *path, size_t *path_index, uint8_t *conn_pa
 
     /* We need to zero pad if the length is not a multiple of two. */
     if((*addr_seg_len) & (uint8_t)0x01) {
-        conn_path[c_index] = (uint8_t)0;
-        c_index++;
+        if(!put_path_byte(conn_path, conn_path_capacity, &c_index, 0)) { return PLCTAG_ERR_TOO_LARGE; }
     }
 
     /* skip spaces */

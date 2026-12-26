@@ -109,6 +109,15 @@ static log_callback_func_t log_callback_func = NULL;
  */
 static atomic_int32_t log_callback_in_flight = ATOMIC_INT_STATIC_INIT;
 
+/*
+ * Set while this thread runs the logger callback.  Nothing done from inside the callback may
+ * take logger_callback_lock: debug_unregister_logger() holds it while it waits for this very
+ * callback to return, so the two would wait on each other for ever.  A log line the callback's
+ * own library calls raise is dropped, which also keeps it from recursing into the callback;
+ * registering, unregistering and flushing are refused or skipped.
+ */
+static THREAD_LOCAL bool in_logger_callback = false;
+
 /* Buffering control for stderr logging performance */
 static atomic_bool stderr_buffering_initialized = ATOMIC_BOOL_STATIC_INIT;
 static atomic_int32_t log_call_count = ATOMIC_INT_STATIC_INIT;
@@ -161,7 +170,7 @@ int debug_module_get_level(debug_module_t module) {
 }
 
 
-static uint32_t get_thread_id(void) {
+extern uint32_t debug_get_thread_id(void) {
     if(!this_thread_num) {
         spin_block(&thread_num_lock) {
             this_thread_num = thread_num;
@@ -234,13 +243,18 @@ static void ensure_stderr_buffering(void) {
 static void emit_log_line(int32_t tag_id, int debug_level, const char *output) {
     log_callback_func_t callback = NULL;
 
+    /* raised by a library call the logger callback made: see in_logger_callback. */
+    if(in_logger_callback) { return; }
+
     spin_block(&logger_callback_lock) {
         callback = log_callback_func;
         if(callback) { atomic_add_int32(&log_callback_in_flight, 1); }
     }
 
     if(callback) {
+        in_logger_callback = true;
         callback(tag_id, debug_level, output);
+        in_logger_callback = false;
         atomic_add_int32(&log_callback_in_flight, -1);
         return;
     }
@@ -282,7 +296,7 @@ extern void pdebug_impl(const char *func, int line_num, int debug_level, debug_m
     // NOLINTNEXTLINE
     snprintf(prefix, sizeof(prefix), "%04d-%02d-%02d %02d:%02d:%02d.%06d thread(%u) tag(%" PRId32 ") [%s] %s %s:%d %s\n",
              t.tm_year + 1900, t.tm_mon + 1, /* month is 0-11? */
-             t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, remainder_us, get_thread_id(), tag_id, module_name,
+             t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, remainder_us, debug_get_thread_id(), tag_id, module_name,
              debug_level_name[debug_level], func, line_num, templ);
 
     /* make sure it is zero terminated */
@@ -354,13 +368,16 @@ void pdebug_dump_bytes_impl(const char *func, int line_num, int debug_level, deb
         row_buf[sizeof(row_buf) - 1] = 0; /* just in case */
 
         /* output it, finally */
-        pdebug_impl(func, line_num, debug_level, module, tag_id, row_buf);
+        pdebug_impl(func, line_num, debug_level, module, tag_id, "%s", row_buf);
     }
 }
 
 
 int debug_register_logger(void (*log_callback_func_arg)(int32_t tag_id, int debug_level, const char *message)) {
     int rc = PLCTAG_STATUS_OK;
+
+    /* the lock may be held by an unregister waiting for this callback. */
+    if(in_logger_callback) { return PLCTAG_ERR_NOT_ALLOWED; }
 
     spin_block(&logger_callback_lock) {
         if(!log_callback_func) {
@@ -376,6 +393,9 @@ int debug_register_logger(void (*log_callback_func_arg)(int32_t tag_id, int debu
 
 int debug_unregister_logger(void) {
     int rc = PLCTAG_STATUS_OK;
+
+    /* it would wait for this callback, which cannot return until it does. */
+    if(in_logger_callback) { return PLCTAG_ERR_NOT_ALLOWED; }
 
     spin_block(&logger_callback_lock) {
         if(!log_callback_func) {
@@ -408,9 +428,16 @@ int debug_unregister_logger(void) {
 }
 
 
+bool debug_in_logger_callback(void) { return in_logger_callback; }
+
+
 void debug_flush(void) {
     /* Flush stderr to ensure all buffered log output is written */
     bool has_logger = false;
+
+    /* a logger is registered: there is nothing to flush, and the lock may be waiting on this callback. */
+    if(in_logger_callback) { return; }
+
     spin_block(&logger_callback_lock) { has_logger = (log_callback_func != NULL); }
 
     if(!has_logger) { fflush(stderr); }
