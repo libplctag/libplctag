@@ -276,9 +276,10 @@ static void hold_logger(int32_t tag_id, int debug_level, const char *message) {
 static void *logging_thread(void *arg) {
     (void)arg;
 
-    /* anything that logs; its first line lands in hold_logger(). */
+    /* an unknown attribute logs a WARN line, which release builds keep (they compile out SPEW);
+       the first line lands in hold_logger(). */
     compat_atomic_store_int32(&logger_armed, 1);
-    (void)plc_tag_get_int_attribute(0, "version_major", 0);
+    (void)plc_tag_get_int_attribute(0, "no_such_attribute", 0);
 
     return NULL;
 }
