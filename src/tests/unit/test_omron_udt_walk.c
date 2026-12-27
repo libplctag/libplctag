@@ -45,6 +45,7 @@
 
 #include "../../libplctag/protocols/ab/omron_listing.c"
 
+#include <stdio.h>
 #include <string.h>
 
 
@@ -240,6 +241,98 @@ static void test_instance_list_refuses_duplicates(void **state) {
 }
 
 
+/* instances have gaps, so the next page starts after the last instance sent, not after the count (issue 466). */
+static void test_next_page_starts_after_the_last_instance(void **state) {
+    struct ab_tag_t tag;
+    uint8_t reply[32];
+    int32_t size = one_variable(reply, 174);
+
+    (void)state;
+
+    memset(&tag, 0, sizeof(tag));
+    tag.udt_get_fields = OMRON_LIST_USER;
+    tag.next_id = 1;
+
+    assert_int_equal(decode_instance_list(&tag, reply, size), PLCTAG_STATUS_PENDING);
+    assert_int_equal(tag.elem_count, 1);
+    assert_int_equal(tag.next_id, 175);
+
+    mem_free(tag.data);
+}
+
+
+/* list one user variable named "v" with these attributes and return the finished tag's data. */
+static void list_one_variable(struct ab_tag_t *tag, ab_data_format_t format, uint8_t *attributes, int32_t size) {
+    uint8_t reply[32];
+    int32_t reply_size = one_variable(reply, 7);
+
+    memset(tag, 0, sizeof(*tag));
+    tag->udt_get_fields = OMRON_LIST_SYSTEM;
+    tag->next_id = 1;
+    tag->data_format = format;
+    tag->plc_type = AB_PLC_OMRON_NJNX;
+    tag->tag_string_base = (char *)"base";
+    reply[2] = 0;
+
+    assert_int_equal(decode_instance_list(tag, reply, reply_size), PLCTAG_STATUS_PENDING);
+    /* the kind only sets the system bit, which these tests do not want. */
+    tag->data[LIST_ENTRY_TYPE_OFFSET + 1] = 0;
+    assert_int_equal(decode_variable_attributes(tag, attributes, size), PLCTAG_STATUS_OK);
+    assert_int_equal(encode_result(tag), PLCTAG_STATUS_OK);
+}
+
+
+static void check_json(uint8_t *attributes, int32_t size, const char *expected) {
+    struct ab_tag_t tag;
+    char json[512] = {0};
+
+    snprintf(json, sizeof(json), "{\"format\":\"libplctag.tags\",\"version\":1,\"tags\":[{\"name\":\"v\",\"instance_id\":7,%s,"
+             "\"tag_string\":\"base&elem_count=1&name=v\"}]}", expected);
+
+    list_one_variable(&tag, AB_DATA_FORMAT_JSON, attributes, size);
+    assert_int_equal(tag.size, (int)strlen(json));
+    assert_int_equal(memcmp(tag.data, json, strlen(json)), 0);
+    mem_free(tag.data);
+}
+
+
+/* replies from an NJ (issue 466), and sizes and type numbers too large for the binary listing. */
+static void test_listing_json(void **state) {
+    /* _EC_EntrySlavTbl, ARRAY[1..192] OF BOOL. */
+    uint8_t bool_array[] = {0x02, 0, 0, 0, 0xA3, 0xC1, 0x01, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                            0x04, 0x02, 0, 0, 0, 0, 0, 0x01, 0, 0, 0};
+    /* Ballast_Control_Sequence, a union. */
+    uint8_t union_var[] = {0x08, 0, 0, 0, 0x0C, 0, 0, 0, 0x62, 0, 0, 0, 0, 0, 0, 0, 0, 0x04, 0, 0, 0x62, 0, 0, 0};
+    /* a structure of 70000 bytes, type 5000. */
+    uint8_t large[] = {0x70, 0x11, 0x01, 0, 0xA2, 0, 0, 0, 0x88, 0x13, 0, 0, 0, 0, 0, 0, 0, 0x04, 0, 0, 0x88, 0x13, 0, 0};
+
+    (void)state;
+
+    check_json(bool_array, (int32_t)sizeof(bool_array),
+               "\"type\":{\"kind\":\"atomic\",\"code\":193,\"name\":\"BOOL\"},\"elem_size\":2,\"dims\":[192],\"dim_starts\":[1]");
+    check_json(union_var, (int32_t)sizeof(union_var),
+               "\"type\":{\"kind\":\"atomic\",\"code\":12,\"name\":\"UNION\"},\"elem_size\":8,\"dims\":[],\"dim_starts\":[]");
+    check_json(large, (int32_t)sizeof(large),
+               "\"type\":{\"kind\":\"udt\",\"udt_id\":5000},\"elem_size\":70000,\"dims\":[],\"dim_starts\":[]");
+}
+
+
+/* the binary listing keeps the 22-byte Logix entry. */
+static void test_listing_binary(void **state) {
+    uint8_t bool_array[] = {0x02, 0, 0, 0, 0xA3, 0xC1, 0x01, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                            0x04, 0x02, 0, 0, 0, 0, 0, 0x01, 0, 0, 0};
+    uint8_t expected[] = {7, 0, 0, 0, 0xC1, 0x20, 2, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 'v'};
+    struct ab_tag_t tag;
+
+    (void)state;
+
+    list_one_variable(&tag, AB_DATA_FORMAT_RAW, bool_array, (int32_t)sizeof(bool_array));
+    assert_int_equal(tag.size, (int)sizeof(expected));
+    assert_int_equal(memcmp(tag.data, expected, sizeof(expected)), 0);
+    mem_free(tag.data);
+}
+
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_next_member_must_be_higher),
@@ -249,6 +342,9 @@ int main(void) {
         cmocka_unit_test(test_walk_of_300_members),
         cmocka_unit_test(test_instance_list_stops_at_the_last_instance),
         cmocka_unit_test(test_instance_list_refuses_duplicates),
+        cmocka_unit_test(test_next_page_starts_after_the_last_instance),
+        cmocka_unit_test(test_listing_json),
+        cmocka_unit_test(test_listing_binary),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

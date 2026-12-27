@@ -99,11 +99,10 @@ static byte_slice_t multiple_service(cip_request_t *req, byte_slice_t out, plc_s
 static byte_slice_t read_tag(cip_request_t *req, byte_slice_t out, plc_s *plc);
 static byte_slice_t read_tag_data(cip_request_t *req, byte_slice_t out, plc_s *plc, tag_def_s *tag, uint32_t num_indexes,
                                   uint32_t *indexes, uint16_t element_count, uint32_t fragment_offset);
-static byte_slice_t read_packed_bit(cip_request_t *req, byte_slice_t out, tag_def_s *tag, uint32_t num_indexes,
-                                   uint32_t *indexes, uint16_t element_count);
 static byte_slice_t write_tag(cip_request_t *req, byte_slice_t out, plc_s *plc);
-static byte_slice_t write_packed_bit(cip_request_t *req, byte_slice_t out, tag_def_s *tag, uint32_t num_indexes,
-                                    uint32_t *indexes, uint16_t element_count, byte_slice_t data);
+static byte_slice_t omron_write_tag_data(cip_request_t *req, byte_slice_t out, tag_def_s *tag, uint32_t num_indexes,
+                                         uint32_t *indexes, uint16_t element_count, byte_slice_t data);
+static uint8_t bad_path_status(plc_s *plc);
 static byte_slice_t read_modify_write(cip_request_t *req, byte_slice_t out, plc_s *plc);
 static void record_latency(tag_def_s *tag, int64_t start_us);
 
@@ -160,6 +159,7 @@ static const cip_service_t rockwell_template_services[] = {
 };
 
 static const cip_service_t omron_tag_name_server_services[] = {
+    {CIP_SRV_GET_ATTRIBUTES_ALL, false, omron_name_server_get_attributes_all},
     {CIP_SRV_OMRON_GET_INSTANCE_LIST, false, omron_get_instance_list},
 };
 
@@ -577,7 +577,8 @@ static byte_slice_t multiple_service(cip_request_t *req, byte_slice_t out, plc_s
 
 #define CIP_CONNECTED_FRAMING_SIZE ((uint32_t)(24 + 20)) /* EIP header, then CPF framing of a connected send */
 
-static byte_slice_t write_size_rejection(byte_slice_t out, uint8_t service, uint16_t supported_size);
+static byte_slice_t refuse_forward_open(cip_request_t *req, byte_slice_t out, uint16_t extended_status,
+                                        uint16_t supported_size);
 
 
 /*
@@ -665,7 +666,7 @@ static byte_slice_t forward_open(cip_request_t *req, byte_slice_t out, plc_s *pl
         if(reject_size_remaining > 0) {
             log_info("Rejecting the connection size for debugging, offering %u bytes. %d to go.", plc->reject_size_supported,
                      reject_size_remaining - 1);
-            return write_size_rejection(out, req->service, plc->reject_size_supported);
+            return refuse_forward_open(req, out, CIP_ERR_EX_INVALID_CONN_SIZE, plc->reject_size_supported);
         }
     }
 
@@ -674,7 +675,7 @@ static byte_slice_t forward_open(cip_request_t *req, byte_slice_t out, plc_s *pl
 
         if(offline_remaining > 0) {
             log_info("Forward open refused, network link offline, for debugging. %d to go.", offline_remaining - 1);
-            return cip_write_reply_header(out, req->service, CIP_ERR_EXT_ERR, true, CIP_ERR_EX_LINK_OFFLINE);
+            return refuse_forward_open(req, out, CIP_ERR_EX_LINK_OFFLINE, 0);
         }
     }
 
@@ -683,7 +684,7 @@ static byte_slice_t forward_open(cip_request_t *req, byte_slice_t out, plc_s *pl
 
         if(no_conn_remaining > 0) {
             log_info("Forward open refused, out of connections, for debugging. %d to go.", no_conn_remaining - 1);
-            return cip_write_reply_header(out, req->service, CIP_ERR_EXT_ERR, true, CIP_ERR_EX_OUT_OF_CONNECTIONS);
+            return refuse_forward_open(req, out, CIP_ERR_EX_OUT_OF_CONNECTIONS, 0);
         }
     }
 
@@ -692,7 +693,7 @@ static byte_slice_t forward_open(cip_request_t *req, byte_slice_t out, plc_s *pl
 
         if(reject_remaining > 0) {
             log_info("Forward open request being bounced for debugging. %d to go.", reject_remaining - 1);
-            return cip_write_reply_header(out, req->service, CIP_ERR_EXT_ERR, true, CIP_ERR_EX_DUPLICATE_CONN);
+            return refuse_forward_open(req, out, CIP_ERR_EX_DUPLICATE_CONN, 0);
         }
     }
 
@@ -727,20 +728,32 @@ static byte_slice_t forward_open(cip_request_t *req, byte_slice_t out, plc_s *pl
 
 
 /*
- * A Forward Open rejection that says "that connection size is not supported, but this one is".
- *
- * The layout matters to the client: general status 0x01 marks an extended error, the size
- * byte counts 16-bit words of extended status, and the client reads the extended status and
- * the supported size from the four bytes that follow it.  Real PLCs use this to negotiate a
- * client down to a size they can actually serve.
+ * A refused Forward Open, status 0x01: the number of words of extended status, that status, and
+ * for a connection size that is not supported one that is, which clients use to negotiate.  Then
+ * the request's connection serial number (2), vendor ID (2), originator serial number (4) and path
+ * size in words (1), and a zero byte.  The request has been checked to have them.
  */
-static byte_slice_t write_size_rejection(byte_slice_t out, uint8_t service, uint16_t supported_size) {
-    out = byte_slice_write_u8(out, (uint8_t)(service | CIP_DONE));
+static byte_slice_t refuse_forward_open(cip_request_t *req, byte_slice_t out, uint16_t extended_status,
+                                        uint16_t supported_size) {
+    int32_t params_size = (req->service == CIP_SRV_FORWARD_OPEN_EX) ? 4 : 2;
+    byte_slice_t connection = {0};
+    uint8_t path_words = 0;
+
+    /* after priority and ticks (2) and two connection IDs (4 each) */
+    byte_slice_t in = byte_slice_take(byte_slice_skip(req->payload, 10), 8, &connection);
+
+    /* timeout multiplier (4), two RPIs (4 each) and their parameters, and the transport class (1) */
+    byte_slice_read_u8(byte_slice_skip(in, 13 + (2 * params_size)), &path_words);
+
+    out = byte_slice_write_u8(out, (uint8_t)(req->service | CIP_DONE));
     out = byte_slice_write_u8(out, 0); /* reserved */
     out = byte_slice_write_u8(out, CIP_ERR_EXT_ERR);
-    out = byte_slice_write_u8(out, 2); /* two words of extended status */
-    out = byte_slice_write_u16_le(out, CIP_ERR_EX_INVALID_CONN_SIZE);
-    return byte_slice_write_u16_le(out, supported_size);
+    out = byte_slice_write_u8(out, supported_size ? 2 : 1); /* words of extended status */
+    out = byte_slice_write_u16_le(out, extended_status);
+    if(supported_size) { out = byte_slice_write_u16_le(out, supported_size); }
+    out = byte_slice_write_bytes(out, byte_slice_get_data(connection), byte_slice_len(connection));
+    out = byte_slice_write_u8(out, path_words);
+    return byte_slice_write_u8(out, 0);
 }
 
 
@@ -835,7 +848,7 @@ static byte_slice_t read_tag(cip_request_t *req, byte_slice_t out, plc_s *plc) {
     if(!parse_tag_path(req->path, plc, &tag, &num_indexes, &(indexes[0]))) {
         log_info("Unable to parse tag path:");
         log_info_byte_slice(req->path);
-        return cip_write_reply_header(out, req->service, CIP_ERR_INVALID_PARAM, false, 0);
+        return cip_write_reply_header(out, req->service, bad_path_status(plc), false, 0);
     }
 
     if(byte_slice_len(in) != 0) {
@@ -867,10 +880,18 @@ static byte_slice_t read_tag_data(cip_request_t *req, byte_slice_t out, plc_s *p
     bool partial = false;
     bool endless_fragmentation = false;
 
-    if(tag->packed_bits && num_indexes > 0) { return read_packed_bit(req, out, tag, num_indexes, indexes, element_count); }
-
     /* get the starting offset of the request, checks against tag size. */
-    if(!calculate_request_start_and_end_offsets(tag, num_indexes, indexes, element_count, &start, &end)) {
+    if(plc->plc_type == PLC_OMRON) {
+        uint16_t extended_status = 0;
+        uint8_t status = omron_find_elements(tag, num_indexes, indexes, element_count, &start, &end, &extended_status);
+
+        if(status != CIP_OK) {
+            log_info("Refusing a read of %u elements of %s, status %02x/%04x.", element_count, tag->name, status, extended_status);
+            return cip_write_reply_header(out, req->service, status, true, extended_status);
+        }
+
+        if(tag->packed_bits && num_indexes > 0) { return omron_read_bools(req, out, tag, start, end); }
+    } else if(!calculate_request_start_and_end_offsets(tag, num_indexes, indexes, element_count, &start, &end)) {
         log_info("Unable to calculate the starting offset of the read request!");
         return cip_write_reply_header(out, req->service, CIP_ERR_INVALID_PARAM, false, 0);
     }
@@ -950,60 +971,46 @@ static byte_slice_t read_tag_data(cip_request_t *req, byte_slice_t out, plc_s *p
 }
 
 
-/*
- * One element of an Omron BOOL array: an Omron replies with type BOOL (0xC1) and one byte.
- * ponytail: one element of a one-dimensional array; the byte is assumed 0 or 1, as for a scalar BOOL.
- */
-static byte_slice_t read_packed_bit(cip_request_t *req, byte_slice_t out, tag_def_s *tag, uint32_t num_indexes,
-                                   uint32_t *indexes, uint16_t element_count) {
-    uint8_t value = 0;
-    byte_slice_t data = {0};
+/* the rest of write_tag for an Omron, whose type info has been checked. */
+static byte_slice_t omron_write_tag_data(cip_request_t *req, byte_slice_t out, tag_def_s *tag, uint32_t num_indexes,
+                                         uint32_t *indexes, uint16_t element_count, byte_slice_t data) {
+    size_t start = 0;
+    size_t end = 0;
+    uint16_t extended_status = 0;
+    uint8_t status = CIP_OK;
 
-    if(num_indexes != 1 || element_count != 1 || indexes[0] >= tag->elem_count) {
-        log_info("Only one element of the packed BOOL array %s can be read by index!", tag->name);
-        return cip_write_reply_header(out, req->service, CIP_ERR_INVALID_PARAM, false, 0);
+    critical_block(tag->data_mutex) {
+        status = omron_find_elements(tag, num_indexes, indexes, element_count, &start, &end, &extended_status);
+        if(status != CIP_OK) {
+            out = cip_write_reply_header(out, req->service, status, true, extended_status);
+            break;
+        }
+
+        if(tag->packed_bits && num_indexes > 0) {
+            out = omron_write_bools(req, out, tag, start, end, data);
+            break;
+        }
+
+        if(tag->tag_type == TAG_CIP_TYPE_STRING) {
+            status = omron_store_string(tag, start, data);
+        } else if((size_t)byte_slice_len(data) > end - start) {
+            status = CIP_ERR_INVALID_PARAM;
+        } else {
+            memcpy(tag->data + start, byte_slice_get_data(data), (size_t)byte_slice_len(data));
+        }
+
+        out = cip_write_reply_header(out, req->service, status, false, 0);
     }
 
-    critical_block(tag->data_mutex) { value = (uint8_t)((tag->data[indexes[0] / 8] >> (indexes[0] % 8)) & 1); }
+    if(status != CIP_OK) { log_info("Refused a write of %u elements of %s, status %02x.", element_count, tag->name, status); }
 
-    data = cip_write_reply_header(out, req->service, CIP_OK, false, 0);
-    data = byte_slice_write_bytes(data, tag->type_info, (int32_t)tag->type_info_size);
-    data = byte_slice_write_u8(data, value);
-
-    if(byte_slice_has_error(data)) { return cip_write_reply_header(out, req->service, CIP_ERR_REPLY_TOO_LARGE, false, 0); }
-
-    return data;
+    return out;
 }
 
 
-/*
- * One element of an Omron BOOL array: type BOOL (0xC1), count 1 and one byte, nonzero for true.
- * ponytail: as read_packed_bit(), one element of a one-dimensional array; not yet seen on hardware.
- */
-static byte_slice_t write_packed_bit(cip_request_t *req, byte_slice_t out, tag_def_s *tag, uint32_t num_indexes,
-                                    uint32_t *indexes, uint16_t element_count, byte_slice_t data) {
-    uint8_t value = 0;
-    uint8_t mask = 0;
-
-    data = byte_slice_read_u8(data, &value);
-    data = byte_slice_end(data);
-
-    if(byte_slice_has_error(data) || num_indexes != 1 || element_count != 1 || indexes[0] >= tag->elem_count) {
-        log_info("Only one byte for one element of the packed BOOL array %s can be written by index!", tag->name);
-        return cip_write_reply_header(out, req->service, CIP_ERR_INVALID_PARAM, false, 0);
-    }
-
-    mask = (uint8_t)(1u << (indexes[0] % 8));
-
-    critical_block(tag->data_mutex) {
-        if(value) {
-            tag->data[indexes[0] / 8] |= mask;
-        } else {
-            tag->data[indexes[0] / 8] &= (uint8_t)~mask;
-        }
-    }
-
-    return cip_write_reply_header(out, req->service, CIP_OK, false, 0);
+/* a tag or element that is not there.  ponytail: Rockwell's status here is the simulator's own; the Omron one is captured. */
+static uint8_t bad_path_status(plc_s *plc) {
+    return plc->plc_type == PLC_OMRON ? CIP_ERR_PATH_SEGMENT : CIP_ERR_INVALID_PARAM;
 }
 
 
@@ -1051,7 +1058,7 @@ static byte_slice_t write_tag(cip_request_t *req, byte_slice_t out, plc_s *plc) 
     if(!parse_tag_path(req->path, plc, &tag, &num_indexes, &(indexes[0]))) {
         log_info("Unable to parse tag path:");
         log_info_byte_slice(req->path);
-        return cip_write_reply_header(out, req->service, CIP_ERR_INVALID_PARAM, false, 0);
+        return cip_write_reply_header(out, req->service, bad_path_status(plc), false, 0);
     }
 
     /*
@@ -1073,8 +1080,10 @@ static byte_slice_t write_tag(cip_request_t *req, byte_slice_t out, plc_s *plc) 
         return cip_write_reply_header(out, req->service, CIP_ERR_INVALID_PARAM, false, 0);
     }
 
-    if(tag->packed_bits && num_indexes > 0) {
-        return write_packed_bit(req, out, tag, num_indexes, indexes, element_count, in);
+    if(plc->plc_type == PLC_OMRON) {
+        out = omron_write_tag_data(req, out, tag, num_indexes, indexes, element_count, in);
+        record_latency(tag, start_us);
+        return out;
     }
 
     if(tag->variable_elements) {
@@ -1084,7 +1093,7 @@ static byte_slice_t write_tag(cip_request_t *req, byte_slice_t out, plc_s *plc) 
          * whole packed array, so its payload simply becomes the tag's new extent.
          *
          * Writing part of such an array would mean shifting everything after it, which no
-         * client here does -- the Omron and Micro800 paths never fragment a write -- so reject
+         * client here does -- the Micro800 path never fragments a write -- so reject
          * that rather than implement it.
          */
         if(fragment_offset != 0 || (num_indexes > 0 && indexes[0] != 0)) {
@@ -1341,7 +1350,6 @@ byte_slice_t cip_find_symbol_tag(byte_slice_t path, plc_s *plc, tag_def_s **tag)
  */
 static bool step_over_string(tag_def_s *tag, size_t *offset) {
     size_t count = 0;
-    size_t terminator = tag->elements_zero_terminated ? 1u : 0u;
 
     if(*offset + tag->count_word_bytes > tag->data_size) { return false; }
 
@@ -1349,9 +1357,9 @@ static bool step_over_string(tag_def_s *tag, size_t *offset) {
     count = (size_t)tag->data[*offset];
     if(tag->count_word_bytes == 2) { count += ((size_t)tag->data[*offset + 1] << 8); }
 
-    if(count + terminator > tag->data_size - *offset - tag->count_word_bytes) { return false; }
+    if(count > tag->data_size - *offset - tag->count_word_bytes) { return false; }
 
-    *offset += tag->count_word_bytes + count + terminator;
+    *offset += tag->count_word_bytes + count;
 
     return true;
 }
@@ -1469,7 +1477,6 @@ bool calculate_request_start_and_end_offsets(tag_def_s *tag, uint32_t num_indexe
      * Not for the fragment if there is one.
      */
     if(tag->packed_bits) {
-        /* whole-array access only; read_packed_bit() and write_packed_bit() take one element. */
         if(num_indexes > 0) {
             log_info("Indexed access to the packed BOOL array %s is not supported here!", tag->name);
             return false;

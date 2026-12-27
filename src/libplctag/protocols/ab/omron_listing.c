@@ -50,6 +50,7 @@
 #include <libplctag/protocols/ab/error_codes.h>
 #include <libplctag/protocols/ab/omron_listing.h>
 #include <libplctag/protocols/ab/session.h>
+#include <libplctag/protocols/ab/special_common.h>
 #include <libplctag/protocols/ab/special_tags.h>
 #include <libplctag/protocols/ab/special_udt.h>
 #include <libplctag/protocols/ab/tag.h>
@@ -94,6 +95,15 @@
 #define LIST_ENTRY_DIMS_OFFSET (8)
 #define LIST_ENTRY_NAME_LEN_OFFSET (20)
 
+/*
+ * With data_format=json the entry also has what the Logix one has no room for: the whole element
+ * size (4), the whole type instance (4) and the first index of each dimension (4 each).
+ */
+#define LIST_ENTRY_FULL_SIZE_OFFSET (22)
+#define LIST_ENTRY_FULL_TYPE_OFFSET (26)
+#define LIST_ENTRY_STARTS_OFFSET (30)
+#define LIST_ENTRY_JSON_SIZE (42)
+
 /* the Logix UDT header and member description. */
 #define UDT_HEADER_SIZE (14)
 #define UDT_MEMBER_SIZE (8)
@@ -130,8 +140,9 @@ static int decode_udt_member(ab_tag_p tag, omron_vto_t *vto);
 static int parse_vto(uint8_t *data, int32_t data_size, omron_vto_t *vto);
 static int append_bytes(ab_tag_p tag, uint8_t *src, int32_t len);
 static void reset_read(ab_tag_p tag);
-static uint32_t get_u32(const uint8_t *data);
+static int32_t list_entry_size(ab_tag_p tag);
 static int encode_result(ab_tag_p tag);
+static int listing_to_json(ab_tag_p tag);
 
 static struct tag_vtable_t omron_special_vtable = {
     .abort = ab_tag_vtable_abort_unsafe,
@@ -344,7 +355,7 @@ static int32_t encode_listing_request(ab_tag_p tag, uint8_t *dest) {
         *data++ = (uint8_t)((2 + name_len + (name_len & 1)) / 2);
         *data++ = CIP_SYMBOLIC_SEGMENT;
         *data++ = (uint8_t)name_len;
-        mem_copy(data, entry + LIST_ENTRY_SIZE, name_len);
+        mem_copy(data, entry + list_entry_size(tag), name_len);
         data += name_len;
         if(name_len & 1) { *data++ = 0; }
     } else {
@@ -416,9 +427,9 @@ static int decode_reply(ab_tag_p tag) {
 
 
 /*
- * Instance list reply: count (2), more-follow flag (1), pad (1), then per variable 4 bytes of
- * unknown meaning, the length of the rest (2), class (2), instance (4) and the name as a short
- * string.
+ * Instance list reply: count (2), more-follow flag (1), pad (1), then per variable its instance
+ * (4), the length of the rest (2), class (2), instance (4) and the name as a short string, padded
+ * to end on an even byte.
  */
 static int decode_instance_list(ab_tag_p tag, uint8_t *data, int32_t data_size) {
     uint8_t *end = data + data_size;
@@ -433,7 +444,8 @@ static int decode_instance_list(ab_tag_p tag, uint8_t *data, int32_t data_size) 
     more = (data[2] != 0);
 
     for(uint16_t i = 0; i < count; i++) {
-        uint8_t entry[LIST_ENTRY_SIZE] = {0};
+        uint8_t entry[LIST_ENTRY_JSON_SIZE] = {0};
+        uint32_t instance = 0;
         int32_t rest_len = 0;
         int32_t name_len = 0;
         int rc = PLCTAG_STATUS_OK;
@@ -444,15 +456,20 @@ static int decode_instance_list(ab_tag_p tag, uint8_t *data, int32_t data_size) 
         name_len = cur[12];
         if(rest_len < 7 + name_len || end - cur < 6 + rest_len) { return PLCTAG_ERR_OUT_OF_BOUNDS; }
 
-        /* instances come in increasing order from the one asked for; anything else is a duplicate or loops. */
-        if(get_u32(cur + 8) < min_instance) {
+        instance = special_get_u32(cur + 8);
+
+        /*
+         * Instances come in increasing order from the one asked for, with gaps, up to the last 16-bit
+         * one.  Anything else is a duplicate or loops.
+         */
+        if(instance < min_instance || instance > OMRON_MAX_INSTANCE) {
             pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
-                   "Variable instance %u is not after the previous one, expected at least %u!", (unsigned int)get_u32(cur + 8),
-                   (unsigned int)min_instance);
+                   "Variable instance %u is not from %u, after the previous one, to %u!", (unsigned int)instance,
+                   (unsigned int)min_instance, (unsigned int)OMRON_MAX_INSTANCE);
             return PLCTAG_ERR_BAD_REPLY;
         }
 
-        min_instance = get_u32(cur + 8) + 1;
+        min_instance = instance + 1;
 
         mem_copy(entry, cur + 8, 4); /* the variable's instance. */
         entry[LIST_ENTRY_NAME_LEN_OFFSET] = (uint8_t)name_len;
@@ -460,7 +477,7 @@ static int decode_instance_list(ab_tag_p tag, uint8_t *data, int32_t data_size) 
         /* a system variable carries the Logix system bit; decode_variable_attributes() keeps it. */
         if(tag->udt_get_fields == OMRON_LIST_SYSTEM) { entry[LIST_ENTRY_TYPE_OFFSET + 1] = (uint8_t)(LOGIX_TYPE_SYSTEM >> 8); }
 
-        rc = append_bytes(tag, entry, LIST_ENTRY_SIZE);
+        rc = append_bytes(tag, entry, list_entry_size(tag));
         if(rc == PLCTAG_STATUS_OK) { rc = append_bytes(tag, cur + 13, name_len); }
         if(rc != PLCTAG_STATUS_OK) { return rc; }
 
@@ -468,15 +485,7 @@ static int decode_instance_list(ab_tag_p tag, uint8_t *data, int32_t data_size) 
         cur += 6 + rest_len;
     }
 
-    /* a listing that runs past the last instance is not real, and would otherwise go on. */
-    if((uint64_t)tag->next_id + count > (uint64_t)OMRON_MAX_INSTANCE + 1) {
-        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
-               "Instance list of %u variables from instance %u runs past instance %u!", (unsigned int)count,
-               (unsigned int)tag->next_id, (unsigned int)OMRON_MAX_INSTANCE);
-        return PLCTAG_ERR_BAD_REPLY;
-    }
-
-    tag->next_id += count;
+    tag->next_id = min_instance;
 
     if(more && count > 0) { return PLCTAG_STATUS_PENDING; }
 
@@ -497,7 +506,8 @@ static int decode_instance_list(ab_tag_p tag, uint8_t *data, int32_t data_size) 
  * Get Attributes All on a variable, with d dimensions (0 for a scalar): size (4), type (1),
  * array element type (1), d (1), pad, then the count of each dimension (4 each), and the
  * Variable Type Object instance at 20 + 4d.  A scalar's type instance is read from bytes
- * 8-11, which is where aphyt finds it on hardware.
+ * 8-11, which is where aphyt finds it on hardware.  The first index of each dimension (4 each)
+ * is at 24 + 4d.
  */
 static int decode_variable_attributes(ab_tag_p tag, uint8_t *data, int32_t data_size) {
     uint8_t *entry = tag->data + tag->offset;
@@ -518,9 +528,9 @@ static int decode_variable_attributes(ab_tag_p tag, uint8_t *data, int32_t data_
 
     if(dims > 3 || data_size < vto_offset + 4) { return PLCTAG_ERR_BAD_DATA; }
 
-    vto_id = get_u32(data + vto_offset);
+    vto_id = special_get_u32(data + vto_offset);
 
-    /* ponytail: Logix type ids are 12 bits, so a type instance above 4095 is truncated here; @udt/N takes all 16. */
+    /* ponytail: Logix type ids are 12 bits, so a type instance above 4095 is truncated here; the JSON listing has all of it. */
     if(elem_type == OMRON_TYPE_STRUCT || elem_type == OMRON_TYPE_ABBREV_STRUCT) {
         symbol_type = (uint16_t)(LOGIX_TYPE_STRUCT | (vto_id & LOGIX_TYPE_ID_MASK));
     } else {
@@ -535,7 +545,15 @@ static int decode_variable_attributes(ab_tag_p tag, uint8_t *data, int32_t data_
     mem_copy(entry + LIST_ENTRY_ELEM_SIZE_OFFSET, data, 2);
     if(dims > 0) { mem_copy(entry + LIST_ENTRY_DIMS_OFFSET, data + 8, 4 * dims); }
 
-    tag->offset += LIST_ENTRY_SIZE + name_len;
+    if(tag->data_format == AB_DATA_FORMAT_JSON) {
+        mem_copy(entry + LIST_ENTRY_FULL_SIZE_OFFSET, data, 4);
+        mem_copy(entry + LIST_ENTRY_FULL_TYPE_OFFSET, data + vto_offset, 4);
+        if(dims > 0 && data_size >= 24 + (8 * dims)) {
+            mem_copy(entry + LIST_ENTRY_STARTS_OFFSET, data + 24 + (4 * dims), 4 * dims);
+        }
+    }
+
+    tag->offset += list_entry_size(tag) + name_len;
 
     if(tag->offset < tag->size) { return PLCTAG_STATUS_PENDING; }
 
@@ -695,11 +713,11 @@ static int parse_vto(uint8_t *data, int32_t data_size, omron_vto_t *vto) {
     base = 4 * dims;
     if(dims > 3 || data_size < 17 + base) { return PLCTAG_ERR_TOO_SMALL; }
 
-    vto->size = get_u32(data);
+    vto->size = special_get_u32(data);
     vto->type = data[5];
     vto->array_type = data[6];
     vto->elem_count = 1;
-    for(int32_t i = 0; i < dims; i++) { vto->elem_count *= get_u32(data + 8 + (4 * i)); }
+    for(int32_t i = 0; i < dims; i++) { vto->elem_count *= special_get_u32(data + 8 + (4 * i)); }
     vto->num_members = (uint16_t)(data[8 + base] | (data[9 + base] << 8));
     vto->crc = (uint16_t)(data[14 + base] | (data[15 + base] << 8));
     vto->name_len = data[16 + base];
@@ -708,8 +726,8 @@ static int parse_vto(uint8_t *data, int32_t data_size, omron_vto_t *vto) {
     name_end = 17 + base + vto->name_len + ((vto->name_len & 1) ? 0 : 1);
     if(data_size < name_end + 8) { return PLCTAG_ERR_TOO_SMALL; }
 
-    vto->next_id = get_u32(data + name_end);
-    vto->nesting_id = get_u32(data + name_end + 4);
+    vto->next_id = special_get_u32(data + name_end);
+    vto->nesting_id = special_get_u32(data + name_end + 4);
 
     return PLCTAG_STATUS_OK;
 }
@@ -748,12 +766,47 @@ static void reset_read(ab_tag_p tag) {
 }
 
 
-static uint32_t get_u32(const uint8_t *data) {
-    return (uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+static int32_t list_entry_size(ab_tag_p tag) {
+    return (tag->data_format == AB_DATA_FORMAT_JSON) ? LIST_ENTRY_JSON_SIZE : LIST_ENTRY_SIZE;
 }
 
 
-/* the listing and UDT data are laid out as the Logix ones, so their JSON encoders serve here too. */
+/* the UDT data is laid out as the Logix one, so its JSON encoder serves here too. */
 static int encode_result(ab_tag_p tag) {
-    return (tag->elem_type == AB_TYPE_TAG_UDT) ? special_udt_to_json(tag) : special_tags_to_json(tag);
+    return (tag->elem_type == AB_TYPE_TAG_UDT) ? special_udt_to_json(tag) : listing_to_json(tag);
+}
+
+
+static int listing_to_json(ab_tag_p tag) {
+    json_buf_t buf = {0};
+
+    if(tag->data_format != AB_DATA_FORMAT_JSON) { return PLCTAG_STATUS_OK; }
+
+    special_tags_json_start(&buf);
+
+    for(int32_t offset = 0; offset < tag->size;) {
+        uint8_t *raw = tag->data + offset;
+        special_tag_entry_t entry = {0};
+
+        entry.name = raw + LIST_ENTRY_JSON_SIZE;
+        entry.name_len = raw[LIST_ENTRY_NAME_LEN_OFFSET];
+        entry.instance_id = special_get_u32(raw);
+        entry.type = special_get_u16(raw + LIST_ENTRY_TYPE_OFFSET);
+        entry.udt_id = special_get_u32(raw + LIST_ENTRY_FULL_TYPE_OFFSET);
+        entry.elem_size = special_get_u32(raw + LIST_ENTRY_FULL_SIZE_OFFSET);
+        entry.num_dims = (uint16_t)((entry.type >> 13) & 3);
+
+        for(uint16_t i = 0; i < entry.num_dims; i++) {
+            entry.dims[i] = special_get_u32(raw + LIST_ENTRY_DIMS_OFFSET + (4 * i));
+            entry.dim_starts[i] = special_get_u32(raw + LIST_ENTRY_STARTS_OFFSET + (4 * i));
+        }
+
+        /* an NJ/NX refuses more than one element of a variable read by name, and sends the whole array for one. */
+        entry.read_count = 1;
+
+        special_tags_json_append(&buf, tag->tag_string_base, &entry, offset == 0);
+        offset += LIST_ENTRY_JSON_SIZE + entry.name_len;
+    }
+
+    return special_tags_json_finish(tag, &buf);
 }

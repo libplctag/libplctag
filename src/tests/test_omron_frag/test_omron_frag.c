@@ -101,25 +101,22 @@
 /* only for running this by hand; the parallel runner allocates the port. */
 #define DEFAULT_SERVER_PORT (44901)
 
-#define TAG_ATTRIBS_FMT                                                     \
-    "protocol=ab-eip&gateway=127.0.0.1:%d&path=18,127.0.0.1&plc=omron-njnx" \
-    "&elem_count=%d&name=%s"
+#define TAG_ATTRIBS_FMT "protocol=ab-eip&gateway=127.0.0.1:%d&path=18,127.0.0.1&plc=omron-njnx&name=%s"
 
 /* small enough to answer in one packet, so the injected faults are the only thing at fault. */
 #define SMALL_TAG "TestDINTArray"
-#define SMALL_TAG_ELEMENTS (10)
 
 /*
- * 1000 DINTs is 4000 bytes, well past what one packet carries, so the server refuses the plain
- * read without being told to.  Same tag and count the AB tests use.
+ * 2000 DINTs, well past what one packet carries, so the server refuses the plain read without
+ * being told to.  An NJ/NX takes an array by name only whole.
  */
 #define BIG_TAG "TestBigArray"
-#define BIG_TAG_ELEMENTS (1000)
+#define BIG_TAG_SIZE (2000 * 4)
+#define BIG_TAG_PART "TestBigArray[0]&elem_count=10"
 
 /* 200 twelve-byte UDTs, also past one packet, whose writes carry the UDT's CRC. */
 #define BIG_UDT_TAG "Pts"
-#define BIG_UDT_ELEMENTS (200)
-#define BIG_UDT_SIZE (12)
+#define BIG_UDT_SIZE (200 * 12)
 
 /*
  * The pidfile is keyed on this test process's own PID so that stopping the server kills exactly
@@ -196,14 +193,14 @@ static bool start_server(const char *ab_server_path, int32_t test_pid, int32_t s
  * destroyed; a negative return is the answer on its own.
  */
 static int32_t read_against_fault(const char *ab_server_path, int32_t test_pid, int32_t server_port, const char *fault_arg,
-                                  const char *tag_name, int32_t elem_count) {
+                                  const char *tag_name) {
     char tag_attribs[256] = {0};
     int32_t tag = 0;
     int32_t rc = PLCTAG_STATUS_OK;
 
     if(!start_server(ab_server_path, test_pid, server_port, fault_arg)) { return PLCTAG_ERR_NO_RESOURCES; }
 
-    snprintf(tag_attribs, sizeof(tag_attribs), TAG_ATTRIBS_FMT, (int)server_port, (int)elem_count, tag_name);
+    snprintf(tag_attribs, sizeof(tag_attribs), TAG_ATTRIBS_FMT, (int)server_port, tag_name);
 
     tag = plc_tag_create(tag_attribs, TAG_TIMEOUT_MS);
 
@@ -225,12 +222,12 @@ static int32_t read_against_fault(const char *ab_server_path, int32_t test_pid, 
  * An NJ/NX refuses the plain read, so this goes Get Attributes All for the size, then Simple
  * Data Segment reads and writes.  Returns OK or the first failure.
  */
-static int32_t round_trip_one(int32_t server_port, const char *tag_name, int32_t elem_count, int32_t expected_size) {
+static int32_t round_trip_one(int32_t server_port, const char *tag_name, int32_t expected_size) {
     char tag_attribs[256] = {0};
     int32_t tag = 0;
     int32_t rc = PLCTAG_STATUS_OK;
 
-    snprintf(tag_attribs, sizeof(tag_attribs), TAG_ATTRIBS_FMT, (int)server_port, (int)elem_count, tag_name);
+    snprintf(tag_attribs, sizeof(tag_attribs), TAG_ATTRIBS_FMT, (int)server_port, tag_name);
 
     tag = plc_tag_create(tag_attribs, TAG_TIMEOUT_MS);
     if(tag < 0) { return tag; }
@@ -268,10 +265,8 @@ static int32_t round_trip(const char *ab_server_path, int32_t test_pid, int32_t 
 
     if(!start_server(ab_server_path, test_pid, server_port, NO_FAULT)) { return PLCTAG_ERR_NO_RESOURCES; }
 
-    rc = round_trip_one(server_port, BIG_TAG, BIG_TAG_ELEMENTS, BIG_TAG_ELEMENTS * 4);
-    if(rc == PLCTAG_STATUS_OK) {
-        rc = round_trip_one(server_port, BIG_UDT_TAG, BIG_UDT_ELEMENTS, BIG_UDT_ELEMENTS * BIG_UDT_SIZE);
-    }
+    rc = round_trip_one(server_port, BIG_TAG, BIG_TAG_SIZE);
+    if(rc == PLCTAG_STATUS_OK) { rc = round_trip_one(server_port, BIG_UDT_TAG, BIG_UDT_SIZE); }
 
     stop_server(test_pid);
 
@@ -327,13 +322,13 @@ int main(int argc, char **argv) {
     /* a partial status carrying data.  This is the one that used to spin until the timeout. */
     snprintf(fault_arg, sizeof(fault_arg), "--corrupt=endless_frag:%d", ENDLESS_FRAGMENTS);
     failures += check("a partial status carrying data is refused",
-                      read_against_fault(ab_server_path, test_pid, server_port, fault_arg, SMALL_TAG, SMALL_TAG_ELEMENTS),
+                      read_against_fault(ab_server_path, test_pid, server_port, fault_arg, SMALL_TAG),
                       EXPECTED_ERROR);
 
     /* a partial status carrying nothing.  This one used to be retried. */
     snprintf(fault_arg, sizeof(fault_arg), "--empty_frag=%d", ENDLESS_FRAGMENTS);
     failures += check("a partial status carrying no data is refused",
-                      read_against_fault(ab_server_path, test_pid, server_port, fault_arg, SMALL_TAG, SMALL_TAG_ELEMENTS),
+                      read_against_fault(ab_server_path, test_pid, server_port, fault_arg, SMALL_TAG),
                       EXPECTED_ERROR);
 
     /*
@@ -343,10 +338,10 @@ int main(int argc, char **argv) {
     failures += check("a tag too large for one packet round-trips in segments", round_trip(ab_server_path, test_pid, server_port),
                       PLCTAG_STATUS_OK);
 
-    /* the same tag, read in a size that fits, takes the plain read. */
+    /* elements of the same tag, as many as fit, take the plain read. */
     failures +=
-        check("the same tag reads cleanly when it fits",
-              read_against_fault(ab_server_path, test_pid, server_port, NO_FAULT, BIG_TAG, SMALL_TAG_ELEMENTS), PLCTAG_STATUS_OK);
+        check("elements of the same tag read cleanly when they fit",
+              read_against_fault(ab_server_path, test_pid, server_port, NO_FAULT, BIG_TAG_PART), PLCTAG_STATUS_OK);
 
     plc_tag_shutdown();
 

@@ -89,13 +89,13 @@ static void test_tags_json(void **state) {
 
     assert_int_equal(special_tags_to_json(&tag), PLCTAG_STATUS_OK);
     assert_data(&tag, "{\"format\":\"libplctag.tags\",\"version\":1,\"tags\":["
-                      "{\"name\":\"a\\\"b\\\\\\u0001\",\"instance_id\":7,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[],"
+                      "{\"name\":\"a\\\"b\\\\\\u0001\",\"instance_id\":7,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[],\"dim_starts\":[],"
                       "\"tag_string\":\"p=1&g=\\\"x&elem_count=1&name=a\\\"b\\\\\\u0001\"},"
-                      "{\"name\":\"Arr\",\"instance_id\":8,\"type\":{\"kind\":\"atomic\",\"code\":195,\"name\":\"INT\"},\"elem_size\":2,\"dims\":[2,3],"
+                      "{\"name\":\"Arr\",\"instance_id\":8,\"type\":{\"kind\":\"atomic\",\"code\":195,\"name\":\"INT\"},\"elem_size\":2,\"dims\":[2,3],\"dim_starts\":[0,0],"
                       "\"tag_string\":\"p=1&g=\\\"x&elem_count=6&name=Arr\"},"
-                      "{\"name\":\"Sys\",\"instance_id\":9,\"type\":{\"kind\":\"system\",\"udt_id\":4046},\"elem_size\":88,\"dims\":[],"
+                      "{\"name\":\"Sys\",\"instance_id\":9,\"type\":{\"kind\":\"system\",\"udt_id\":4046},\"elem_size\":88,\"dims\":[],\"dim_starts\":[],"
                       "\"tag_string\":\"p=1&g=\\\"x&elem_count=1&name=Sys\"},"
-                      "{\"name\":\"Odd\",\"instance_id\":70000,\"type\":{\"kind\":\"atomic\",\"code\":224,\"name\":null},\"elem_size\":1,\"dims\":[],"
+                      "{\"name\":\"Odd\",\"instance_id\":70000,\"type\":{\"kind\":\"atomic\",\"code\":224,\"name\":null},\"elem_size\":1,\"dims\":[],\"dim_starts\":[],"
                       "\"tag_string\":\"p=1&g=\\\"x&elem_count=1&name=Odd\"}"
                       "]}");
 }
@@ -138,15 +138,15 @@ static void test_program_entries_are_prefixed(void **state) {
     assert_int_equal(tag.offset, tag.size);
     assert_int_equal(special_tags_to_json(&tag), PLCTAG_STATUS_OK);
     assert_data(&tag, "{\"format\":\"libplctag.tags\",\"version\":1,\"tags\":["
-                      "{\"name\":\"A\",\"instance_id\":1,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[],"
+                      "{\"name\":\"A\",\"instance_id\":1,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[],\"dim_starts\":[],"
                       "\"tag_string\":\"base&elem_count=1&name=A\"},"
-                      "{\"name\":\"Program:Main\",\"instance_id\":2,\"type\":{\"kind\":\"system\",\"code\":104,\"name\":null},\"elem_size\":0,\"dims\":[],"
+                      "{\"name\":\"Program:Main\",\"instance_id\":2,\"type\":{\"kind\":\"system\",\"code\":104,\"name\":null},\"elem_size\":0,\"dims\":[],\"dim_starts\":[],"
                       "\"tag_string\":\"base&elem_count=1&name=Program:Main\"},"
-                      "{\"name\":\"B\",\"instance_id\":3,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[],"
+                      "{\"name\":\"B\",\"instance_id\":3,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[],\"dim_starts\":[],"
                       "\"tag_string\":\"base&elem_count=1&name=B\"},"
-                      "{\"name\":\"Program:Main.x\",\"instance_id\":1,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[3],"
+                      "{\"name\":\"Program:Main.x\",\"instance_id\":1,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[3],\"dim_starts\":[0],"
                       "\"tag_string\":\"base&elem_count=3&name=Program:Main.x\"},"
-                      "{\"name\":\"Program:Main.yy\",\"instance_id\":2,\"type\":{\"kind\":\"atomic\",\"code\":202,\"name\":\"REAL\"},\"elem_size\":4,\"dims\":[],"
+                      "{\"name\":\"Program:Main.yy\",\"instance_id\":2,\"type\":{\"kind\":\"atomic\",\"code\":202,\"name\":\"REAL\"},\"elem_size\":4,\"dims\":[],\"dim_starts\":[],"
                       "\"tag_string\":\"base&elem_count=1&name=Program:Main.yy\"}"
                       "]}");
 }
@@ -188,9 +188,9 @@ static void test_failed_program_is_dropped(void **state) {
     assert_int_equal(find_program_entry(&tag, program + entry_size(tag.data + program)), controller_end);
     assert_int_equal(special_tags_to_json(&tag), PLCTAG_STATUS_OK);
     assert_data(&tag, "{\"format\":\"libplctag.tags\",\"version\":1,\"tags\":["
-                      "{\"name\":\"A\",\"instance_id\":1,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[],"
+                      "{\"name\":\"A\",\"instance_id\":1,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"elem_size\":4,\"dims\":[],\"dim_starts\":[],"
                       "\"tag_string\":\"base&elem_count=1&name=A\"},"
-                      "{\"name\":\"Program:Bad\",\"instance_id\":2,\"type\":{\"kind\":\"system\",\"code\":104,\"name\":null},\"elem_size\":0,\"dims\":[],"
+                      "{\"name\":\"Program:Bad\",\"instance_id\":2,\"type\":{\"kind\":\"system\",\"code\":104,\"name\":null},\"elem_size\":0,\"dims\":[],\"dim_starts\":[],"
                       "\"tag_string\":\"base&elem_count=1&name=Program:Bad\"}"
                       "]}");
 }

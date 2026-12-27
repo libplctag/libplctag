@@ -50,8 +50,22 @@ typedef uint16_t tag_type_t;
 #define TAG_CIP_TYPE_LINT ((tag_type_t)0x00C5)  /* Signed 64–bit integer value */
 #define TAG_CIP_TYPE_REAL ((tag_type_t)0x00CA)  /* 32–bit floating point value, IEEE format */
 #define TAG_CIP_TYPE_LREAL ((tag_type_t)0x00CB) /* 64–bit floating point value, IEEE format */
+#define TAG_CIP_TYPE_USINT ((tag_type_t)0x00C6) /* unsigned 8, 16, 32 and 64-bit integers */
+#define TAG_CIP_TYPE_UINT ((tag_type_t)0x00C7)
+#define TAG_CIP_TYPE_UDINT ((tag_type_t)0x00C8)
+#define TAG_CIP_TYPE_ULINT ((tag_type_t)0x00C9)
+#define TAG_CIP_TYPE_BYTE ((tag_type_t)0x00D1) /* 8, 16 and 64-bit bit strings */
+#define TAG_CIP_TYPE_WORD ((tag_type_t)0x00D2)
+#define TAG_CIP_TYPE_LWORD ((tag_type_t)0x00D4)
 #define TAG_CIP_TYPE_DWORD ((tag_type_t)0x00D3) /* 32-bit bit string: what Logix makes a BOOL array of. */
-#define TAG_CIP_TYPE_STRING ((tag_type_t)0x00D0) /* CIP STRING: 2-byte count word + 82 chars = 84 bytes. */
+#define TAG_CIP_TYPE_STRING ((tag_type_t)0x00D0) /* CIP STRING: a 2-byte count word and that many characters. */
+
+/* Omron's own. */
+#define TAG_OMRON_TYPE_ENUM ((tag_type_t)0x0007)
+#define TAG_OMRON_TYPE_DATE ((tag_type_t)0x0008)
+#define TAG_OMRON_TYPE_TIME ((tag_type_t)0x0009)
+#define TAG_OMRON_TYPE_DATE_AND_TIME ((tag_type_t)0x000A)
+#define TAG_OMRON_TYPE_TIME_OF_DAY ((tag_type_t)0x000B)
 
 /*
  * SHORT_STRING is a 1-byte count followed by that many characters, and it is *not* fixed
@@ -77,16 +91,12 @@ typedef uint16_t tag_type_t;
 #define TAG_CIP_TYPE_ABBREV_STRUCT ((uint8_t)0xA0)
 #define TAG_CIP_STRUCT_HANDLE_STRING ((uint16_t)0x0FCE)
 
-#define TAG_CIP_SIZE_STRING (84)
 
 /*
- * A CIP STRING whose elements are packed end to end at their actual length -- a two-byte
- * count followed by exactly that many characters, with no padding out to a capacity.  An
- * array of them has no element stride: finding element N means walking the count words of
- * the N before it.  Omron NJ/NX strings behave this way, which is why the Omron byte order
- * in the library sets str_is_fixed_length to zero, and it is the case the fixed-size STRING
- * above cannot express.
+ * An Omron STRING: a two-byte count, then exactly that many characters on the wire, with no NUL
+ * and no padding.  The size is the one a variable gets if its declaration gives none.
  */
+#define TAG_OMRON_STRING_CAPACITY (256)
 #define TAG_CIP_STRING_COUNT_WORD_BYTES (2)
 #define TAG_CIP_SHORT_STRING_COUNT_WORD_BYTES (1)
 #define TAG_CIP_SIZE_LOGIX_STRING (88)
@@ -209,11 +219,10 @@ struct tag_def_s {
     /* width of the count word ahead of each element when variable_elements is set. */
     size_t count_word_bytes;
 
-    /* true when each element carries a zero terminator after its characters. */
-    bool elements_zero_terminated;
     size_t data_file_num;
     size_t num_dimensions;
     size_t dimensions[3];
+    uint32_t first_indexes[3]; /* of each dimension; only an Omron array can start at other than 0. */
     uint8_t *data;
     /* Note we make a big simplifying assumption that the only access to the tag requiring thread
        protection, is to the data. The rest of the fields (the list itself, and the tags' names

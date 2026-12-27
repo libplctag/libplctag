@@ -1004,7 +1004,7 @@ static int32_t append_udt_field(json_buf_t *buf, const uint8_t *data, int32_t si
     json_append_text(buf, ",\"offset\":");
     json_append_uint(buf, special_get_u32(member + UDT_MEMBER_OFFSET_OFFSET));
     json_append_text(buf, ",\"type\":");
-    json_append_type(buf, type);
+    json_append_type(buf, type, type & SPECIAL_TYPE_UDT_ID_MASK);
     append_field_count(buf, type, metadata);
     json_append_text(buf, "}");
 

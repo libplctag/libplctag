@@ -57,7 +57,7 @@ extern void json_append_text(json_buf_t *buf, const char *text);
 extern void json_append_string(json_buf_t *buf, const uint8_t *str, int32_t len);
 extern void json_append_escaped(json_buf_t *buf, const uint8_t *str, int32_t len);
 extern void json_append_uint(json_buf_t *buf, uint64_t value);
-extern void json_append_type(json_buf_t *buf, uint16_t type);
+extern void json_append_type(json_buf_t *buf, uint16_t type, uint32_t udt_id);
 extern int32_t json_replace_tag_data(ab_tag_p tag, json_buf_t *buf);
 
 /* little-endian reads from a listing or UDT buffer; the caller checks the bounds. */

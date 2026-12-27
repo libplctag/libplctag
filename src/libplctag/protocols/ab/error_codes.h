@@ -39,6 +39,7 @@
 
 extern const char *decode_cip_error_short(uint8_t *data, size_t data_size);
 extern int decode_cip_error_code(uint8_t *data, size_t data_size);
+extern uint16_t cip_extended_status(const uint8_t *status, size_t status_size);
 
 /*
  * Check a CIP reply header: the reply service for the request's service, then the general

@@ -50,6 +50,9 @@
 /* the first CIP atomic type with a name here, BOOL. */
 #define CIP_TYPE_FIRST_NAMED ((uint16_t)0xC1)
 
+/* the first of Omron's own types with a name here, ENUM. */
+#define OMRON_TYPE_FIRST_NAMED ((uint16_t)0x07)
+
 static void json_append_bytes(json_buf_t *buf, const uint8_t *src, int32_t len);
 static bool json_reserve(json_buf_t *buf, int32_t len);
 static void json_append_escaped_byte(json_buf_t *buf, uint8_t c);
@@ -92,6 +95,20 @@ static const char *const atomic_type_names[] = {
 };
 
 
+/*
+ * Omron's own types, from 0x07.  UNION is an assumption: it fits the variables of issue 466 that
+ * overlay BOOL and WORD arrays, and Omron does not document the code.
+ */
+static const char *const omron_type_names[] = {
+    "ENUM",          /* 0x07 */
+    "DATE",          /* 0x08 */
+    "TIME",          /* 0x09 */
+    "DATE_AND_TIME", /* 0x0A */
+    "TIME_OF_DAY",   /* 0x0B */
+    "UNION",         /* 0x0C */
+};
+
+
 extern void json_append_text(json_buf_t *buf, const char *text) {
     json_append_bytes(buf, (const uint8_t *)text, str_length(text));
 }
@@ -129,8 +146,9 @@ extern void json_append_uint(json_buf_t *buf, uint64_t value) {
  * A Logix symbol or member type: {"kind":"udt","udt_id":N} for a structure, otherwise
  * {"kind":"atomic","code":N,"name":"DINT"}, with a null name for a code not in the table.  The
  * kind is "system" for either when the system bit is set.  Dimension and array bits are ignored.
+ * udt_id is passed on its own because the type has only 12 bits for it.
  */
-extern void json_append_type(json_buf_t *buf, uint16_t type) {
+extern void json_append_type(json_buf_t *buf, uint16_t type, uint32_t udt_id) {
     const char *name = atomic_type_name(type & SPECIAL_TYPE_ATOMIC_MASK);
 
     json_append_text(buf, "{\"kind\":\"");
@@ -138,7 +156,7 @@ extern void json_append_type(json_buf_t *buf, uint16_t type) {
 
     if(type & SPECIAL_TYPE_STRUCT) {
         json_append_text(buf, "\",\"udt_id\":");
-        json_append_uint(buf, type & SPECIAL_TYPE_UDT_ID_MASK);
+        json_append_uint(buf, udt_id);
         json_append_text(buf, "}");
         return;
     }
@@ -254,6 +272,11 @@ static const char *type_kind(uint16_t type) {
 
 static const char *atomic_type_name(uint16_t code) {
     size_t index = (size_t)(code - CIP_TYPE_FIRST_NAMED);
+    size_t omron_index = (size_t)(code - OMRON_TYPE_FIRST_NAMED);
+
+    if(code >= OMRON_TYPE_FIRST_NAMED && omron_index < sizeof(omron_type_names) / sizeof(omron_type_names[0])) {
+        return omron_type_names[omron_index];
+    }
 
     if(code < CIP_TYPE_FIRST_NAMED || index >= sizeof(atomic_type_names) / sizeof(atomic_type_names[0])) { return NULL; }
 

@@ -72,6 +72,7 @@ static void parse_path(const char *path, plc_s *plc);
 static void parse_pccc_tag(const char *tag, plc_s *plc);
 static void parse_cip_tag(const char *tag, plc_s *plc);
 static bool lookup_atomic_type(const char *type_str, tag_type_t *type, size_t *size);
+static int parse_dimensions(const char *dim_str, plc_s *plc, tag_def_s *tag);
 static void parse_udt(const char *udt_str, plc_s *plc);
 static uint16_t udt_crc(udt_def_s *udt);
 static void fill_random(plc_s *plc, uint32_t seed);
@@ -267,8 +268,8 @@ void usage(void) {
                     "            LREAL  - 8-byte floating point number.  Requires array size(s).\n"
                     "            STRING - the PLC's string.  Requires array size(s).  ControlLogix: the\n"
                     "                     88-byte STRING UDT; Micro800: SHORT_STRINGs packed at their\n"
-                    "                     length; Omron: the 84-byte CIP STRING.\n"
-                    "            BOOL   - 1-byte boolean value.  Requires array size(s).  On ControlLogix\n"
+                    "                     length; Omron: up to 256 characters.\n"
+                    "            BOOL   - boolean value.  Requires array size(s).  On ControlLogix\n"
                     "                     and Micro800 an array is DWORD (0xD3), 4 bytes per element; on\n"
                     "                     Omron the bits are packed into 2-byte words.\n"
                     "\n"
@@ -281,7 +282,11 @@ void usage(void) {
      * in one string literal and the first half is already at that limit.
      */
     /* NOLINTNEXTLINE */
-    fprintf(stderr, "    Test data:\n"
+    fprintf(stderr, "        More types: USINT, UINT, UDINT, ULINT, BYTE, WORD, DWORD, LWORD and, on Omron,\n"
+                    "        ENUM, DATE, TIME, DATE_AND_TIME and TIME_OF_DAY.  A size on Omron can be\n"
+                    "        <first>..<last> index, as in Tag:BOOL[1..192].\n"
+                    "\n"
+                    "    Test data:\n"
                     "        --random-fill=<seed>   start every numeric tag with pseudo-random bytes from <seed>\n"
                     "                               instead of zeros, to find tests that expect zeros.  String\n"
                     "                               and structure tags stay zero.  0, the default, is off.\n"
@@ -1050,7 +1055,7 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
     }
 
     /* get the dimension field */
-    len = strspn(tag_str + start, "0123456789,");
+    len = strspn(tag_str + start, "0123456789,.");
     if(!len) {
         /* NOLINTNEXTLINE */
         fprintf(stderr, "Unable to parse tag definition string, cannot match dimension in \"%s\"!\n", tag_str);
@@ -1091,26 +1096,14 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
                 tag->elem_size = 0;
                 tag->variable_elements = true;
                 tag->count_word_bytes = TAG_CIP_SHORT_STRING_COUNT_WORD_BYTES;
-                tag->elements_zero_terminated = false;
                 break;
 
             default:
                 /* Omron and anything else: the original CIP STRING. */
                 tag->tag_type = TAG_CIP_TYPE_STRING;
-                tag->elem_size = TAG_CIP_SIZE_STRING;
+                tag->elem_size = TAG_CIP_STRING_COUNT_WORD_BYTES + TAG_OMRON_STRING_CAPACITY;
                 break;
         }
-    } else if(str_cmp_i(type_str, "VSTRING") == 0) {
-        /*
-         * A CIP STRING packed at its actual length, which is the shape an Omron NJ/NX sends.
-         * The wire type is the ordinary CIP STRING because that is what the PLC reports; what
-         * differs is that the elements have no stride, so elem_size means nothing here.
-         */
-        tag->tag_type = TAG_CIP_TYPE_STRING;
-        tag->elem_size = 0;
-        tag->variable_elements = true;
-        tag->count_word_bytes = TAG_CIP_STRING_COUNT_WORD_BYTES;
-        tag->elements_zero_terminated = true;
     } else if(str_cmp_i(type_str, "VSHORTSTRING") == 0) {
         /*
          * A CIP SHORT_STRING packed at its actual length: a one-byte count and exactly that
@@ -1121,7 +1114,6 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
         tag->elem_size = 0;
         tag->variable_elements = true;
         tag->count_word_bytes = TAG_CIP_SHORT_STRING_COUNT_WORD_BYTES;
-        tag->elements_zero_terminated = false;
     } else {
         for(tag->udt = plc->udts; tag->udt; tag->udt = tag->udt->next_udt) {
             if(str_cmp_i(type_str, tag->udt->name) == 0) { break; }
@@ -1163,7 +1155,7 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
     tag->dimensions[2] = 0;
 
     /* NOLINTNEXTLINE */
-    num_dims = str_scanf(dim_str, "%zu,%zu,%zu,%*u", &tag->dimensions[0], &tag->dimensions[1], &tag->dimensions[2]);
+    num_dims = parse_dimensions(dim_str, plc, tag);
     if(num_dims < 1 || num_dims > 3) {
         /* NOLINTNEXTLINE */
         fprintf(stderr, "Tag dimensions must have at least one dimension non-zero and no more than three dimensions.");
@@ -1197,8 +1189,11 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
     /*
      * On the wire a Rockwell BOOL[N] is type 0xD3 with a full 32-bit word for each BOOL, and it
      * is listed that way (seen on a ControlLogix; Micro800 assumed the same).  An
-     * Omron BOOL[N] is type 0xC1 with the bits packed.  NAME:BOOL[1] stays a scalar BOOL.
+     * Omron BOOL[N] is type 0xC1 with the bits packed.  NAME:BOOL[1] stays a scalar BOOL, which
+     * takes two bytes on an Omron.
      */
+    if(tag->tag_type == TAG_CIP_TYPE_BOOL && plc->plc_type == PLC_OMRON) { tag->elem_size = 2; }
+
     if(tag->tag_type == TAG_CIP_TYPE_BOOL && (tag->num_dimensions > 1 || tag->dimensions[0] > 1)) {
         if(plc->plc_type == PLC_CONTROL_LOGIX || plc->plc_type == PLC_MICRO800) {
             tag->tag_type = TAG_CIP_TYPE_DWORD;
@@ -1225,12 +1220,9 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
          * copies of 'a'+i: short, deterministic and easy to assert against.
          */
         size_t offset = 0;
-        size_t terminator = tag->elements_zero_terminated ? 1u : 0u;
 
         tag->data_size = 0;
-        for(size_t i = 0; i < tag->elem_count; i++) {
-            tag->data_size += tag->count_word_bytes + i + 1 + terminator;
-        }
+        for(size_t i = 0; i < tag->elem_count; i++) { tag->data_size += tag->count_word_bytes + i + 1; }
 
         tag->data = calloc(tag->data_size, 1);
         if(!tag->data) {
@@ -1250,11 +1242,6 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
             for(size_t j = 0; j < len; j++) { tag->data[offset + j] = (uint8_t)('a' + (i % 26)); }
 
             offset += len;
-
-            if(terminator) {
-                tag->data[offset] = 0;
-                offset++;
-            }
         }
 
         log_info("allocated %zu bytes for %zu variable-length string elements.", tag->data_size, tag->elem_count);
@@ -1269,7 +1256,7 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
             exit(1);
         }
 
-        /* ponytail: the buffer keeps a byte per BOOL; only the packed size is ever used. */
+        /* ponytail: the buffer keeps two bytes per BOOL; only the packed size is ever used. */
         if(tag->packed_bits) { tag->data_size = ((tag->elem_count + 15) / 16) * 2; }
     }
 
@@ -1279,6 +1266,43 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
     /* add the tag to the list. */
     tag->next_tag = plc->tags;
     plc->tags = tag;
+}
+
+
+/*
+ * Up to three dimensions, each a number of elements or, for an Omron, FIRST..LAST index.  Returns
+ * how many there are, or 0 if the text is not that.
+ */
+int parse_dimensions(const char *dim_str, plc_s *plc, tag_def_s *tag) {
+    int num_dims = 0;
+
+    for(;;) {
+        char *end = NULL;
+        unsigned long value = strtoul(dim_str, &end, 10);
+
+        if(end == dim_str || num_dims == 3) { return 0; }
+
+        tag->dimensions[num_dims] = (size_t)value;
+
+        if(strncmp(end, "..", 2) == 0) {
+            unsigned long last = 0;
+
+            dim_str = end + 2;
+            last = strtoul(dim_str, &end, 10);
+
+            if(end == dim_str || last < value || plc->plc_type != PLC_OMRON) { return 0; }
+
+            tag->first_indexes[num_dims] = (uint32_t)value;
+            tag->dimensions[num_dims] = (size_t)(last - value) + 1;
+        }
+
+        num_dims++;
+
+        if(*end == 0) { return num_dims; }
+        if(*end != ',') { return 0; }
+
+        dim_str = end + 1;
+    }
 }
 
 
@@ -1296,6 +1320,20 @@ bool lookup_atomic_type(const char *type_str, tag_type_t *type, size_t *size) {
         {"REAL", TAG_CIP_TYPE_REAL, 4},
         {"LREAL", TAG_CIP_TYPE_LREAL, 8},
         {"BOOL", TAG_CIP_TYPE_BOOL, 1},
+        {"USINT", TAG_CIP_TYPE_USINT, 1},
+        {"UINT", TAG_CIP_TYPE_UINT, 2},
+        {"UDINT", TAG_CIP_TYPE_UDINT, 4},
+        {"ULINT", TAG_CIP_TYPE_ULINT, 8},
+        {"BYTE", TAG_CIP_TYPE_BYTE, 1},
+        {"WORD", TAG_CIP_TYPE_WORD, 2},
+        {"DWORD", TAG_CIP_TYPE_DWORD, 4},
+        {"LWORD", TAG_CIP_TYPE_LWORD, 8},
+        /* Omron's own */
+        {"ENUM", TAG_OMRON_TYPE_ENUM, 4},
+        {"DATE", TAG_OMRON_TYPE_DATE, 8},
+        {"TIME", TAG_OMRON_TYPE_TIME, 8},
+        {"DATE_AND_TIME", TAG_OMRON_TYPE_DATE_AND_TIME, 8},
+        {"TIME_OF_DAY", TAG_OMRON_TYPE_TIME_OF_DAY, 8},
     };
 
     for(size_t i = 0; i < sizeof(atomic_types) / sizeof(atomic_types[0]); i++) {

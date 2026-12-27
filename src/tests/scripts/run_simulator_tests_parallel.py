@@ -666,8 +666,8 @@ def build_manifest() -> Manifest:
     # data_format: @tags and @udt/N as JSON or raw, and ignored on every other tag.
     lgx_base = "protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0"
     data_format_json_tests(sec, "AB ControlLogix", f"{lgx_base}&plc=ControlLogix",
-                           r'^JSON: (?=.*\{"name":"Grid","instance_id":\d+,"type":\{"kind":"atomic","code":195,"name":"INT"\},"elem_size":2,"dims":\[2,3\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=1,0&plc=ControlLogix&elem_count=6&name=Grid"\})'
-                           r'(?=.*\{"name":"P","instance_id":\d+,"type":\{"kind":"udt","udt_id":1\},"elem_size":12,"dims":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=1,0&plc=ControlLogix&elem_count=1&name=P"\})',
+                           r'^JSON: (?=.*\{"name":"Grid","instance_id":\d+,"type":\{"kind":"atomic","code":195,"name":"INT"\},"elem_size":2,"dims":\[2,3\],"dim_starts":\[0,0\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=1,0&plc=ControlLogix&elem_count=6&name=Grid"\})'
+                           r'(?=.*\{"name":"P","instance_id":\d+,"type":\{"kind":"udt","udt_id":1\},"elem_size":12,"dims":\[\],"dim_starts":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=1,0&plc=ControlLogix&elem_count=1&name=P"\})',
                            POINT_UDT_JSON, server=listing_server)
     sec.test("@tags as JSON, PLC type from Identity, data_format in capitals (AB ControlLogix)",
               [exe("test_data_format"), f"--tag={lgx_base}&name=@tags&data_format=JSON"], F, server=listing_server)
@@ -1520,8 +1520,8 @@ def build_manifest() -> Manifest:
     sec.test("tag listing read twice (Micro800)",
               [exe("test_tag_listing_reread"), "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&plc=micro800&name=@tags"], F)
     data_format_json_tests(sec, "Micro800", "protocol=ab-eip&gateway=127.0.0.1:{PORT}&plc=micro800",
-                           r'^JSON: (?=.*\{"name":"Flag","instance_id":\d+,"type":\{"kind":"atomic","code":193,"name":"BOOL"\},"elem_size":1,"dims":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&plc=micro800&elem_count=1&name=Flag"\})'
-                           r'(?=.*\{"name":"TestDINTArray","instance_id":\d+,"type":\{"kind":"atomic","code":196,"name":"DINT"\},"elem_size":4,"dims":\[10\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&plc=micro800&elem_count=10&name=TestDINTArray"\})',
+                           r'^JSON: (?=.*\{"name":"Flag","instance_id":\d+,"type":\{"kind":"atomic","code":193,"name":"BOOL"\},"elem_size":1,"dims":\[\],"dim_starts":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&plc=micro800&elem_count=1&name=Flag"\})'
+                           r'(?=.*\{"name":"TestDINTArray","instance_id":\d+,"type":\{"kind":"atomic","code":196,"name":"DINT"\},"elem_size":4,"dims":\[10\],"dim_starts":\[0\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&plc=micro800&elem_count=10&name=TestDINTArray"\})',
                            r'^JSON: (?=\{"format":"libplctag\.udt","version":1,"udt_id":1,"name":"Point","instance_size":8,"fields":\['
                            r'\{"name":"x","offset":0,"type":\{"kind":"atomic","code":196,"name":"DINT"\}\},'
                            r'\{"name":"y","offset":4,"type":\{"kind":"atomic","code":202,"name":"REAL"\}\}\]\}$)')
@@ -1567,7 +1567,7 @@ def build_manifest() -> Manifest:
     omron_server = ServerSpec(
         exe_path=exe("ab_server"),
         args_template=["--debug", "--plc=Omron", "--port={PORT}", "--tag=TestDINTArray:DINT[10]",
-                        "--tag=TestString:STRING[4]", "--tag=VarStrings:VSTRING[4]",
+                        "--tag=TestString:STRING[4]",
                         "--udt=Point:x:DINT,y:REAL,z:INT", "--tag=P1:Point[1]", "--tag=_SysFlag:DINT[1]"],
         startup_wait_s=1,
     )
@@ -1580,7 +1580,7 @@ def build_manifest() -> Manifest:
         for pack_name, pack_attr, packed in (("packed", "", True), ("bare", "&allow_packing=0", False)):
             t = sec.test(f"{conn_name} Omron requests go {pack_name}",
                          [exe("tag_rw2"), "--type=sint32",
-                          f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=10"
+                          f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx"
                           f"&name=TestDINTArray{conn_attr}{pack_attr}",
                           "--write=1,2,3,4,5,6,7,8,9,10"], F,
                          server=ServerSpec(exe_path=exe("ab_server"),
@@ -1597,26 +1597,20 @@ def build_manifest() -> Manifest:
     sec.test("basic Omron read/write",
               [exe("tag_rw2"), "--type=sint32", f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray",
                "--write=42", "--debug=4"], F)
+    # An NJ/NX takes one string at a time, and sends its count and characters with no zero after them.
     sec.test("Omron CIP STRING read/write",
               [exe("tag_rw2"), "--type=string",
-               f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=4&name=TestString",
-               "--debug=4", "--write=str_zero,str_one,CipStr,str_three"], F)
-    # A real NJ/NX packs its strings at their actual length -- two-byte count, that many
-    # characters, a zero terminator, no padding to a capacity -- so an array of them has no
-    # element stride.  VSTRING is the simulator's version of that; the STRING above is
-    # fixed-stride and cannot express it.  Element i holds i+1 copies of 'a'+i, so a client
-    # that assumes a stride reads the wrong bytes and the check below fails.
-    var_str_test = sec.test("Omron variable-length CIP STRING array",
-              [exe("tag_rw2"), "--type=string",
-               f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=4&name=VarStrings",
-               "--debug=4"], F)
-    sec.test("check: Omron variable-length CIP STRING array", None, F, depends_on=var_str_test.id, ports_needed=0,
-              check=CheckSpec(log_file=var_str_test.log_file,
-                              pattern=r'^data\[0\]="a"$|^data\[1\]="bb"$|^data\[2\]="ccc"$|^data\[3\]="dddd"$',
-                              expected=4))
-    sec.test("Omron variable-length CIP STRING size change seen by a second tag",
+               f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestString[2]&allow_field_resize=1",
+               "--debug=4", "--write=CipStr", "--check"], F)
+    sec.test("Omron CIP STRING size change seen by a second tag",
               [exe("test_string_size_change"),
-               f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=4&name=VarStrings"], F)
+               f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=1&name=TestString[1]"],
+             F)
+
+    # ab_server against what NJ and NX PLCs sent, and the library against that.  It starts its own servers.
+    sec.test("Omron simulator sends what real PLCs sent",
+             [sys.executable, str(Path(__file__).resolve().parent / "test_omron_captures.py"), exe("ab_server"),
+              exe("list_tags_cip"), "{PORT}"], F, server=None, ports_needed=1)
 
     # discovery: ab_server answers ListIdentity with the interface that faces the scanner.
     list_identity(sec, "Omron", 47, 14, 142, "NX102-9000")
@@ -1628,14 +1622,14 @@ def build_manifest() -> Manifest:
     list_tags_cip_tests(sec, "Omron", f"protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1",
                         r'(?=.*"name":"P1","instance_id":\d+,"type":\{"kind":"udt","udt_id":1\})'
                         r'(?=.*"name":"_SysFlag","instance_id":\d+,"type":\{"kind":"system","code":196,"name":"DINT"\})'
-                        r'(?=.*"name":"TestDINTArray","instance_id":\d+,"type":\{[^}]*\},"elem_size":4,"dims":\[10\],'
-                        r'"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=18,127\.0\.0\.1&plc=omron-njnx&elem_count=10&name=TestDINTArray")'
+                        r'(?=.*"name":"TestDINTArray","instance_id":\d+,"type":\{[^}]*\},"elem_size":4,"dims":\[10\],"dim_starts":\[0\],'
+                        r'"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=18,127\.0\.0\.1&plc=omron-njnx&elem_count=1&name=TestDINTArray")'
                         r'(?=.*"name":"Point","instance_size":12,"fields":\[\{"name":"x","offset":0,.*"name":"z","offset":8,)')
 
     # An Omron packs a BOOL array and replies in whole 2-byte words: 17 BOOLs are 4 bytes.
     obool = sec.test("Omron BOOL[17] reads as 4 packed bytes",
                      [exe("tag_rw2"), "--type=uint8",
-                      f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=17&name=B17"], F,
+                      f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=B17"], F,
                      server=ServerSpec(exe_path=exe("ab_server"),
                                        args_template=["--debug", "--plc=Omron", "--port={PORT}", "--tag=B17:BOOL[17]"],
                                        startup_wait_s=1))
@@ -1645,39 +1639,39 @@ def build_manifest() -> Manifest:
     # The whole array is written as the packed bytes it reads as.
     sec.test("Omron BOOL[17] writes as 4 packed bytes",
              [exe("tag_rw2"), "--type=uint8",
-              f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=17&name=B17",
+              f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=B17",
               "--write=165,3,1,0", "--check"], F,
              server=ServerSpec(exe_path=exe("ab_server"),
                                args_template=["--debug", "--plc=Omron", "--port={PORT}", "--tag=B17:BOOL[17]"],
                                startup_wait_s=1))
-    # One element is written as one byte, type BOOL; --check reads that element back.
-    sec.test("Omron BOOL[17] element 5 writes as one byte",
+    # One element is two bytes, type BOOL, and only the first counts; --check reads that element back.
+    sec.test("Omron BOOL[17] element 5 write",
              [exe("tag_rw2"), "--type=uint8",
               f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=B17[5]",
               "--write=1", "--check"], F,
              server=ServerSpec(exe_path=exe("ab_server"),
                                args_template=["--debug", "--plc=Omron", "--port={PORT}", "--tag=B17:BOOL[17]"],
                                startup_wait_s=1))
-    # One element of it is one byte holding that bit, still type BOOL.  --random-fill=7 makes byte 0
+    # One element of it is a byte holding that bit and a zero byte, still type BOOL.  --random-fill=7 makes byte 0
     # 0xE7, so B17[2] is 1 and B17[3] is 0.
     for idx, val in ((2, 1), (3, 0)):
-        one = sec.test(f"Omron BOOL[17] element {idx} reads as one byte",
+        one = sec.test(f"Omron BOOL[17] element {idx} reads as two bytes",
                        [exe("tag_rw2"), "--type=uint8",
                         f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=B17[{idx}]"], F,
                        server=ServerSpec(exe_path=exe("ab_server"),
                                          args_template=["--debug", "--plc=Omron", "--port={PORT}", "--tag=B17:BOOL[17]",
                                                         "--random-fill=7"],
                                          startup_wait_s=1))
-        sec.test(f"check: Omron BOOL[17] element {idx} is the one byte {val}", None, F, depends_on=one.id, ports_needed=0,
-                 check=CheckSpec(log_file=one.log_file, pattern=rf"^data\[0\]={val} |^data\[1\]=", expected=1))
+        sec.test(f"check: Omron BOOL[17] element {idx} is {val}", None, F, depends_on=one.id, ports_needed=0,
+                 check=CheckSpec(log_file=one.log_file, pattern=rf"^data\[0\]={val} |^data\[1\]=0 |^data\[2\]=", expected=2))
 
     # R1 and R2: two reads of one @tags handle agree, and elem_count is the number of entries.
     # ab_server has no Logix listing, so the Rockwell side of this runs on hardware.
     sec.test("Omron @tags reread, elem_count is the entry count",
               [exe("test_tag_listing_reread"), f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=@tags"], F)
     data_format_json_tests(sec, "Omron", f"protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx",
-                           r'^JSON: (?=.*\{"name":"P1","instance_id":\d+,"type":\{"kind":"udt","udt_id":1\},"elem_size":12,"dims":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=18,127\.0\.0\.1&plc=omron-njnx&elem_count=1&name=P1"\})'
-                           r'(?=.*\{"name":"_SysFlag","instance_id":\d+,"type":\{"kind":"system","code":196,"name":"DINT"\},"elem_size":4,"dims":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=18,127\.0\.0\.1&plc=omron-njnx&elem_count=1&name=_SysFlag"\})',
+                           r'^JSON: (?=.*\{"name":"P1","instance_id":\d+,"type":\{"kind":"udt","udt_id":1\},"elem_size":12,"dims":\[\],"dim_starts":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=18,127\.0\.0\.1&plc=omron-njnx&elem_count=1&name=P1"\})'
+                           r'(?=.*\{"name":"_SysFlag","instance_id":\d+,"type":\{"kind":"system","code":196,"name":"DINT"\},"elem_size":4,"dims":\[\],"dim_starts":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=18,127\.0\.0\.1&plc=omron-njnx&elem_count=1&name=_SysFlag"\})',
                            POINT_UDT_JSON)
     data_format_ignored(sec, "json on a data tag (Omron)",
                         f"protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray&data_format=json")
@@ -1773,7 +1767,7 @@ def build_manifest() -> Manifest:
               [exe("test_connection_stress"), "--num-threads=200",
                f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray"], S)
     sec.test("emulator test extended callbacks async (Omron)",
-              [exe("test_callback_ex_async"), f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=10&name=TestDINTArray"], F)
+              [exe("test_callback_ex_async"), f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=10&name=TestDINTArray[0]"], F)
     sec.test("create-from-tag API (20 permutation tests with Omron)",
               [exe("test_create_from_tag"),
                f"--src-tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=1&name=TestDINTArray[0]",
@@ -2442,12 +2436,11 @@ def build_manifest() -> Manifest:
         tag = f"protocol=ab-eip&gateway={egw}{path}&plc={plc}"
         sec = m.section(f"examples_{label.lower()}",
                         server=example_server(f"--plc={label}", "--tag=TestBigArray:DINT[10]", "--tag=TestSTRINGArray:STRING[4]"))
-        sec.test(f"example simple, {label}", [exe("simple"), f"--tag={tag}&elem_count=10&name=TestBigArray"], F)
+        sec.test(f"example simple, {label}", [exe("simple"), f"--tag={tag}&elem_count=10&name=TestBigArray[0]"], F)
         sec.test(f"example bits, {label}", [exe("bits"), f"--tag={tag}&name=TestBigArray[3].17"], F)
-        # Omron strings wait on a hardware check of their layout; see docs/TODO.md.
-        if label == "Micro800":
-            sec.test(f"example strings, {label}",
-                     [exe("strings"), f"--tag={tag}&elem_count=4&allow_field_resize=1&name=TestSTRINGArray", "--write"], F)
+        strings = "elem_count=4&name=TestSTRINGArray" if label == "Micro800" else "name=TestSTRINGArray[1]"
+        sec.test(f"example strings, {label}",
+                 [exe("strings"), f"--tag={tag}&allow_field_resize=1&{strings}", "--write"], F)
         sec.test(f"example async, {label}", [exe("async"), f"--tag={tag}&name=TestBigArray[%d]"], F)
 
     for label, plc in [("PLC/5", "plc5"), ("SLC500", "slc500"), ("Micrologix", "micrologix")]:

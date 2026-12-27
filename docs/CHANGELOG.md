@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.7.5 (changes since 2.7.4)
+
+### Changed
+
+- `@tags` with `data_format=json` has a new field, `dim_starts`: the first index of each dimension.  It is always 0 on Rockwell PLCs; an Omron array can start at another index.
+- On Omron NJ/NX, the `tag_string` of an array in the `@tags` JSON has `elem_count=1`.  The PLC refuses any other count for a variable read by name, and sends the whole array for a count of one.
+- Strings on Omron NJ/NX are no longer taken to end in a zero byte: the default is now `str_is_zero_terminated=0`, because the PLC sends none.  `plc_tag_get_string_total_length()` is one less than before, and a string write no longer has an extra byte.  Tags that already set `str_is_zero_terminated=0` do not change.
+- `ab_server --plc=Omron` answers as the NJ and NX PLCs in the logs and packet captures of issues #381, #430, #434 and #466 do.  Among other things, it refuses an element count above one for a variable read by name, takes one string at a time and sends it without a zero at the end.  Its `VSTRING` type is gone: use `STRING`.
+
+### Fixed
+
+- 2.7.4 failed Omron NJ/NX reads that 2.7.3 did with `PLCTAG_ERR_BAD_REPLY`: a whole array read by name with `elem_count=1`, one element of a BOOL array, and strings of more than 82 characters.
+- `@tags` on Omron NJ/NX listed some variables more than once on PLCs with more variables than fit in one reply.
+- An Omron NJ/NX array too large for one packet, read by name with `elem_count=1`, came back as its first element only.
+- In the `@tags` JSON of an Omron NJ/NX, element sizes above 65535 bytes and UDT numbers above 4095 were wrong, and the types ENUM, DATE, TIME, DATE_AND_TIME, TIME_OF_DAY and UNION had no name.
+- Errors that Omron NJ/NX PLCs return, such as a variable that cannot be accessed or an element count they do not allow, now have their own error codes and log messages.  The log also shows the extended status of a failed CIP request.
+
 ## 2.7.4 (changes since 2.7.3)
 
 ### Security

@@ -35,7 +35,7 @@
  * A read reply's type byte gives the most data the tag's elements can take: a fixed size for an
  * atomic type, the most the count can say for a counted string.  A reply with more is refused.
  * Without that, a PLC can answer every read with status 0x06 and a byte or two more, for millions
- * of requests, until the 8 MB cap.
+ * of requests, until the 8 MB cap.  An Omron NJ/NX sends no such fragments and has no limit here.
  *
  * check_read_status() is static, so eip_cip.c is compiled in here, with no session.
  */
@@ -149,7 +149,7 @@ static void test_cip_string_is_at_most_85_bytes(void **state) {
     set_reply(tag, AB_CIP_DATA_STRING, 84);
     assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
 
-    /* Omron: the count, all 82 characters and the NUL. */
+    /* the count, all 82 characters and a NUL. */
     set_reply(tag, AB_CIP_DATA_STRING, 85);
     assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
     assert_int_equal(tag->size, 85);
@@ -167,6 +167,155 @@ static void test_cip_string_is_at_most_85_bytes(void **state) {
     assert_int_equal(check_read_status(tag), PLCTAG_ERR_BAD_REPLY);
 
     free_tag(tag);
+}
+
+
+/* an Omron tag on a connected session; nothing is sent, but the read path asks how much fits. */
+static ab_tag_p make_omron_tag(const char *name, bool indexed) {
+    ab_tag_p tag = make_tag();
+    size_t name_len = strlen(name);
+    uint8_t *encoded = tag->encoded_name;
+
+    tag->plc_type = AB_PLC_OMRON_NJNX;
+    tag->size = 0;
+    tag->session = (cip_conn_p)calloc(1, sizeof(struct cip_conn_t));
+    assert_non_null(tag->session);
+    mutex_init(&tag->session->session_mutex);
+    tag->session->plc_type = AB_PLC_OMRON_NJNX;
+    tag->session->use_connected_msg = true;
+    tag->session->max_payload_size = 1994;
+
+    *encoded++ = (uint8_t)((2 + name_len + (name_len & 1) + (indexed ? 2 : 0)) / 2);
+    *encoded++ = CIP_SYMBOLIC_SEGMENT;
+    *encoded++ = (uint8_t)name_len;
+    memcpy(encoded, name, name_len);
+    encoded += name_len + (name_len & 1);
+    if(indexed) {
+        *encoded++ = 0x28;
+        *encoded++ = 0;
+    }
+    tag->encoded_name_size = (int)(encoded - tag->encoded_name);
+
+    return tag;
+}
+
+
+static void free_omron_tag(ab_tag_p tag) {
+    free(tag->session);
+    tag->session = NULL;
+    free_tag(tag);
+}
+
+
+/*
+ * An NJ/NX sends the whole array when a variable is read by name, so the reply has nothing to do
+ * with the element count, 1.  It sends no fragments, so a reply cannot grow without end either.
+ */
+static void test_omron_whole_array_is_not_limited(void **state) {
+    ab_tag_p tag = make_omron_tag("AlarmList", false);
+
+    (void)state;
+
+    /* 64 BOOLs, packed (issue 466). */
+    set_reply(tag, AB_CIP_DATA_BIT, 8);
+    assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+    assert_int_equal(tag->size, 8);
+    assert_int_equal(tag->elem_type, AB_TYPE_BOOL_ARRAY);
+    free_omron_tag(tag);
+
+    /* 10 DINTs. */
+    tag = make_omron_tag("TestDINTArray", false);
+    set_reply(tag, AB_CIP_DATA_DINT, 40);
+    assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+    assert_int_equal(tag->size, 40);
+    free_omron_tag(tag);
+}
+
+
+/* one BOOL is two bytes on an NJ/NX, and several from an index are one byte each (issue 466). */
+static void test_omron_bool_elements(void **state) {
+    ab_tag_p tag = make_omron_tag("AlarmList", true);
+
+    (void)state;
+
+    set_reply(tag, AB_CIP_DATA_BIT, 2);
+    assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+    assert_int_equal(tag->size, 2);
+    assert_int_equal(tag->elem_type, AB_TYPE_BOOL);
+    free_omron_tag(tag);
+
+    tag = make_omron_tag("AlarmList", true);
+    tag->elem_count = 64;
+    set_reply(tag, AB_CIP_DATA_BIT, 64);
+    assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+    assert_int_equal(tag->size, 64);
+    assert_int_equal(tag->elem_size, 1);
+    assert_int_equal(tag->elem_type, AB_TYPE_BOOL);
+    free_omron_tag(tag);
+}
+
+
+/* a STRING can be declared up to 1986 bytes long. */
+static void test_omron_long_string(void **state) {
+    ab_tag_p tag = make_omron_tag("Text", false);
+
+    (void)state;
+
+    set_reply(tag, AB_CIP_DATA_STRING, 2 + 255);
+    assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+    assert_int_equal(tag->size, 2 + 255);
+    assert_true(max_read_data_size(tag) >= 2 + 1986);
+    free_omron_tag(tag);
+}
+
+
+/* attributes as an NJ/NX sends them: size, type, element type, dimension count, pad, dimensions. */
+static void check_variable_size(uint8_t type, uint8_t elem_type, uint32_t elem_size, uint32_t d0, uint32_t d1,
+                                plctag_error_code_t expected_rc, int64_t expected_size) {
+    uint8_t reply[16] = {0};
+    uint32_t dims[2] = {d0, d1};
+    int64_t size = 0;
+    uint8_t num_dims = (uint8_t)((d0 > 0 ? 1 : 0) + (d1 > 0 ? 1 : 0));
+
+    for(int32_t i = 0; i < 4; i++) { reply[i] = (uint8_t)(elem_size >> (8 * i)); }
+    reply[4] = type;
+    reply[5] = elem_type;
+    reply[6] = num_dims;
+    for(int32_t d = 0; d < 2; d++) {
+        for(int32_t i = 0; i < 4; i++) { reply[8 + (4 * d) + i] = (uint8_t)(dims[d] >> (8 * i)); }
+    }
+
+    assert_int_equal(omron_variable_size(reply, reply + 8 + (4 * num_dims), &size), expected_rc);
+    if(expected_rc == PLCTAG_STATUS_OK) { assert_int_equal(size, expected_size); }
+}
+
+
+/* a variable read by name is all of it, whatever elem_count says, and a BOOL array is packed in 2-byte words. */
+static void test_omron_variable_size(void **state) {
+    uint8_t short_reply[11] = {4, 0, 0, 0, 0xA3, 0xC4, 1, 0, 10, 0, 0};
+    int64_t size = 0;
+
+    (void)state;
+
+    check_variable_size(0xA2, 0, 400, 0, 0, PLCTAG_STATUS_OK, 400);
+    check_variable_size(0xA3, 0xC4, 4, 2000, 0, PLCTAG_STATUS_OK, 8000);
+    check_variable_size(0xA3, 0xD2, 2, 4, 10, PLCTAG_STATUS_OK, 80);
+    check_variable_size(0xA3, 0xC1, 2, 14, 0, PLCTAG_STATUS_OK, 2);
+    check_variable_size(0xA3, 0xC1, 2, 21, 0, PLCTAG_STATUS_OK, 4);
+    check_variable_size(0xA3, 0xC1, 2, 33, 0, PLCTAG_STATUS_OK, 6);
+    check_variable_size(0xA3, 0xC1, 2, 192, 0, PLCTAG_STATUS_OK, 24);
+
+    /* sizes from the PLC that no tag can have. */
+    check_variable_size(0xA3, 0xC4, 4, 0xFFFFFFFF, 0xFFFFFFFF, PLCTAG_ERR_TOO_LARGE, 0);
+    check_variable_size(0xA2, 0, 0xFFFFFFFF, 0, 0, PLCTAG_ERR_TOO_LARGE, 0);
+    check_variable_size(0xA2, 0, 0, 0, 0, PLCTAG_ERR_TOO_LARGE, 0);
+
+    /* strings cannot be read in segments. */
+    check_variable_size(0xD0, 0, 256, 0, 0, PLCTAG_ERR_TOO_LARGE, 0);
+    check_variable_size(0xA3, 0xD0, 256, 5, 0, PLCTAG_ERR_TOO_LARGE, 0);
+
+    /* the dimension is cut off. */
+    assert_int_equal(omron_variable_size(short_reply, short_reply + sizeof(short_reply), &size), PLCTAG_ERR_TOO_SMALL);
 }
 
 
@@ -256,15 +405,50 @@ static void test_size_follows_each_reply(void **state) {
 }
 
 
+/* what an NJ/NX says when it refuses a request (issues 381, 434, 466, 539); each has its own text. */
+static void test_omron_statuses(void **state) {
+    struct {
+        uint8_t status[6];
+        int expected_rc;
+        const char *expected_text;
+    } cases[] = {
+        {{0x1F, 0x01, 0x07, 0x80, 0, 0}, PLCTAG_ERR_NOT_ALLOWED, "Variable cannot be accessed."},
+        {{0x1F, 0x02, 0x02, 0x01, 0x03, 0x10}, PLCTAG_ERR_NOT_ALLOWED, "I/O variable cannot be accessed."},
+        {{0x1F, 0x00, 0, 0, 0, 0}, PLCTAG_ERR_REMOTE_ERR, "Vendor specific error."},
+        {{0x20, 0x01, 0x17, 0x80, 0, 0}, PLCTAG_ERR_BAD_PARAM, "More than one element of a variable read or written by name."},
+        {{0x20, 0x01, 0x18, 0x80, 0, 0}, PLCTAG_ERR_BAD_PARAM, "No elements, or elements past the end of the array."},
+        {{0x20, 0x00, 0, 0, 0, 0}, PLCTAG_ERR_BAD_PARAM, "Invalid parameter."},
+    };
+
+    (void)state;
+
+    for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t size = 2 + (2 * (size_t)cases[i].status[1]);
+
+        assert_int_equal(decode_cip_error_code(cases[i].status, size), cases[i].expected_rc);
+        assert_int_equal(strcmp(decode_cip_error_short(cases[i].status, size), cases[i].expected_text), 0);
+    }
+
+    assert_int_equal(cip_extended_status(cases[0].status, 4), 0x8007);
+    assert_int_equal(cip_extended_status(cases[0].status, 3), 0);
+    assert_int_equal(cip_extended_status(cases[2].status, 2), 0);
+}
+
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_atomic_reply_cannot_be_larger_than_its_type),
         cmocka_unit_test(test_short_string_may_grow_up_to_256_bytes),
         cmocka_unit_test(test_cip_string_is_at_most_85_bytes),
+        cmocka_unit_test(test_omron_whole_array_is_not_limited),
+        cmocka_unit_test(test_omron_bool_elements),
+        cmocka_unit_test(test_omron_long_string),
+        cmocka_unit_test(test_omron_variable_size),
         cmocka_unit_test(test_logix_string_is_at_most_88_bytes),
         cmocka_unit_test(test_logix_string_handle_only_on_logix),
         cmocka_unit_test(test_structure_has_no_type_limit),
         cmocka_unit_test(test_size_follows_each_reply),
+        cmocka_unit_test(test_omron_statuses),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

@@ -33,7 +33,10 @@
  *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
  ***************************************************************************/
 
+#include <libplctag/protocols/ab/special_common.h>
 #include <libplctag/protocols/ab/tag.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <utils/attr.h>
 
 extern tag_byte_order_t listing_tag_logix_byte_order;
@@ -45,3 +48,22 @@ extern int special_tags_set_tag_string_base(ab_tag_p tag, attr attribs);
 
 /* with data_format=json, rewrite a finished @tags read as JSON; nothing to do otherwise. */
 extern int special_tags_to_json(ab_tag_p tag);
+
+/* what the JSON says about one listed tag. */
+typedef struct {
+    const uint8_t *name;
+    int32_t name_len;
+    uint32_t instance_id;
+    uint32_t udt_id;
+    uint32_t elem_size;
+    uint32_t dims[3];
+    uint32_t dim_starts[3];
+    uint64_t read_count; /* the elem_count that reads the whole tag by name. */
+    uint16_t type;       /* as in the Logix listing, less its UDT id. */
+    uint16_t num_dims;
+} special_tag_entry_t;
+
+/* the JSON around the entries, and one entry; first is true for the first of the list. */
+extern void special_tags_json_start(json_buf_t *buf);
+extern void special_tags_json_append(json_buf_t *buf, const char *tag_string_base, const special_tag_entry_t *entry, bool first);
+extern int special_tags_json_finish(ab_tag_p tag, json_buf_t *buf);
