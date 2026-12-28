@@ -1651,10 +1651,21 @@ def build_manifest() -> Manifest:
               [exe("tag_rw2"), "--type=sint32", f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray",
                "--write=42", "--debug=4"], F)
     # An NJ/NX takes one string at a time, and sends its count and characters with no zero after them.
-    sec.test("Omron CIP STRING read/write",
+    # The string starts empty, so its capacity is 0 without str_max_capacity.
+    cip_str = sec.test("Omron CIP STRING read/write",
               [exe("tag_rw2"), "--type=string",
-               f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestString[2]&allow_field_resize=1",
+               f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestString[2]&allow_field_resize=1"
+               "&str_max_capacity=256",
                "--debug=4", "--write=CipStr", "--check"], F)
+    sec.test("check: the Omron CIP STRING reads back", None, F, depends_on=cip_str.id, ports_needed=0,
+              check=CheckSpec(log_file=cip_str.log_file, pattern=r'^data\[0\]="CipStr"$', expected=1))
+    cut_str = sec.test("tag_rw2 --check refuses a string too long for the tag",
+              [exe("tag_rw2"), "--type=string",
+               f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestString[0]&allow_field_resize=1",
+               "--write=CipStr", "--check"], F, expect_failure=True)
+    sec.test("check: tag_rw2 --check wrote nothing of a string too long", None, F, depends_on=cut_str.id, ports_needed=0,
+              check=CheckSpec(log_file=cut_str.log_file, expected=1,
+                              pattern=r'^ERROR: string 0, "CipStr", is longer than the tag.s capacity of 0, nothing written!$'))
     sec.test("Omron CIP STRING size change seen by a second tag",
               [exe("test_string_size_change"),
                f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=1&name=TestString[1]"],
