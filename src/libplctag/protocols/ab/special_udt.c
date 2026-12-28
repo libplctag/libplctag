@@ -38,12 +38,16 @@
 #include <libplctag/protocols/ab/ab_common.h>
 #include <libplctag/protocols/ab/cip.h>
 #include <libplctag/protocols/ab/defs.h>
+#include <libplctag/protocols/ab/eip_cip.h>
 #include <libplctag/protocols/ab/error_codes.h>
 #include <libplctag/protocols/ab/session.h>
 #include <libplctag/protocols/ab/special_common.h>
+#include <libplctag/protocols/ab/special_tags.h>
 #include <libplctag/protocols/ab/special_udt.h>
 #include <libplctag/protocols/ab/tag.h>
 #include <platform.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <utils/debug.h>
 
 
@@ -70,22 +74,37 @@ static int udt_tag_build_read_fields_request(ab_tag_p tag);
 static uint32_t udt_fields_size(uint32_t words);
 static plctag_error_code_t check_udt_metadata(int32_t tag_id, const uint8_t *payload, int32_t size);
 static plctag_error_code_t check_udt_definition(int32_t tag_id, const uint8_t *def, int32_t size, uint16_t num_members);
+static int next_udt(ab_tag_p tag);
+static bool can_skip_udt(ab_tag_p tag, int rc);
+static int finish_udt(ab_tag_p tag);
+static int logix_udt_to_record(ab_tag_p tag);
+static int check_udt_ids_reply(ab_tag_p tag);
+static plctag_error_code_t store_udt_ids(ab_tag_p tag, const uint8_t *entries, int32_t size, bool more);
+static bool is_udt_scan(ab_tag_p tag);
+static uint32_t next_udt_id(ab_tag_p tag);
+static int end_udt_read(ab_tag_p tag);
+static bool string_record_layout(const uint8_t *record, tag_byte_order_t *layout);
+static void append_udt(json_buf_t *buf, ab_tag_p tag, const uint8_t *record, int32_t size);
 static int32_t append_udt_name(json_buf_t *buf, const uint8_t *data, int32_t size, int32_t offset);
-static int32_t append_udt_field(json_buf_t *buf, const uint8_t *data, int32_t size, const uint8_t *member, int32_t names);
-static void append_field_count(json_buf_t *buf, uint16_t type, uint16_t metadata);
-static void append_name(json_buf_t *buf, const uint8_t *name, int32_t len);
+static void append_field_count(json_buf_t *buf, const uint8_t *member);
 static int32_t next_string(const uint8_t *data, int32_t size, int32_t offset, int32_t *len);
 
 
-/* the UDT tag's data: the header, a description per member, then zero-terminated names. */
-#define UDT_HEADER_SIZE ((int32_t)14)
-#define UDT_HEADER_SIZE_OFFSET (6)
-#define UDT_HEADER_MEMBERS_OFFSET (10)
-#define UDT_MEMBER_SIZE ((int32_t)8)
-#define UDT_MEMBER_TYPE_OFFSET (2)
-#define UDT_MEMBER_OFFSET_OFFSET (4)
-#define UDT_MEMBER_ARRAY ((uint16_t)0x2000)
-#define CIP_TYPE_BOOL ((uint16_t)0xC1)
+/* a Logix template ID has 12 bits. */
+#define MAX_TEMPLATE_ID (4095)
+
+/* udt_get_fields while the PLC lists its UDTs; otherwise it is 0 for the metadata and 1 for the fields of one UDT. */
+#define UDT_GET_IDS (2)
+
+/* an entry of that list: the ID (4), the handle or the member count (2 each, in the order asked). */
+#define UDT_LIST_ENTRY_SIZE (8)
+
+/* the list as it is kept. */
+#define UDT_ID_SIZE (2)
+
+/* a Logix string has two members: the length, a DINT, and the characters, a SINT array. */
+#define STRING_MEMBERS (2)
+#define STRING_LEN_BYTES (4)
 
 
 /* define the vtable for udt tag type. */
@@ -129,6 +148,9 @@ tag_byte_order_t udt_tag_logix_byte_order = {.is_allocated = 0,
  * Handle UDT tag set up.
  */
 
+extern bool is_udt_tag_name(const char *name) { return str_cmp_i(name, "@udts") == 0 || str_str_cmp_i(name, "@udt/"); }
+
+
 int setup_udt_tag(ab_tag_p tag, const char *name) {
     int rc = PLCTAG_STATUS_OK;
     const char *tag_id_str = name + str_length("@udt/");
@@ -136,21 +158,26 @@ int setup_udt_tag(ab_tag_p tag, const char *name) {
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "Starting.");
 
+    tag->all_udts = (str_cmp_i(name, "@udts") == 0);
+    if(tag->all_udts) { tag->data_format = AB_DATA_FORMAT_JSON; }
+
     /* decode the UDT ID */
-    rc = str_to_int(tag_id_str, &tag_id);
+    if(!tag->all_udts) { rc = str_to_int(tag_id_str, &tag_id); }
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Badly formatted or missing UDT id in UDT string %s!",
                name);
         return PLCTAG_ERR_BAD_PARAM;
     }
 
-    if(tag_id < 0 || tag_id > 4095) {
-        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "UDT ID must be between 0 and 4095 but was %d!", tag_id);
+    if(tag_id < 0 || tag_id > MAX_TEMPLATE_ID) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "UDT ID must be between 0 and %d but was %d!",
+               MAX_TEMPLATE_ID, tag_id);
         return PLCTAG_ERR_OUT_OF_BOUNDS;
     }
 
     /*fill in the blanks. */
     tag->udt_id = (uint16_t)(unsigned int)tag_id;
+    tag->asked_udt_id = tag->udt_id;
     tag->special_tag = 1;
     tag->elem_type = AB_TYPE_TAG_UDT;
     tag->elem_count = 1;
@@ -197,6 +224,18 @@ int udt_tag_read_start_unsafe(plc_tag_p tag_arg) {
     /* set up the state for the requests (there are two!) */
     tag->udt_get_fields = 0;
     tag->offset = 0;
+    tag->udt_start = 0;
+    tag->udt_ids_size = 0;
+    tag->string_udts = 0;
+    tag->udt_id = tag->asked_udt_id;
+
+    if(tag->all_udts) {
+        tag->udt_get_fields = UDT_GET_IDS;
+        tag->udt_id = 0;
+        tag->last_udt_id = MAX_TEMPLATE_ID;
+        tag->size = 0;
+        tag->elem_count = 0;
+    }
 
     /* build the new request */
     rc = udt_tag_build_read_metadata_request(tag);
@@ -236,11 +275,7 @@ int udt_tag_tickler_unsafe(plc_tag_p tag_arg) {
     }
 
     if(tag->read_in_progress) {
-        if(tag->udt_get_fields) {
-            rc = udt_tag_check_read_fields_status(tag);
-        } else {
-            rc = udt_tag_check_read_metadata_status(tag);
-        }
+        rc = check_udt_reply(tag);
 
         tag->status = (int8_t)rc;
 
@@ -295,6 +330,12 @@ int udt_tag_check_read_metadata_status(ab_tag_p tag) {
     do {
         ptrdiff_t payload_size = (data_end - data);
 
+        /* most of the IDs that @udts tries are not in use. */
+        if(is_udt_scan(tag) && special_is_missing_instance(tag)) {
+            rc = PLCTAG_ERR_NOT_FOUND;
+            break;
+        }
+
         rc = cip_check_reply(tag->tag_id, tag->req->data, data_end, AB_EIP_CMD_CIP_GET_ATTR_LIST, &partial_data);
         if(rc != PLCTAG_STATUS_OK) { break; }
 
@@ -309,7 +350,8 @@ int udt_tag_check_read_metadata_status(ab_tag_p tag) {
         if(payload_size > 0 && !partial_data) {
             /* we got the metadata, so the transfer made progress. */
             uint8_t *new_buffer = NULL;
-            int new_size = 14; /* MAGIC, size of the header below */
+            uint8_t *header = NULL;
+            int new_size = (int)(tag->udt_start + UDT_HEADER_SIZE);
             uint32_le tmp_u32;
             uint16_le tmp_u16;
             uint8_t *payload = (uint8_t *)(cip_resp + 1);
@@ -328,6 +370,12 @@ int udt_tag_check_read_metadata_status(ab_tag_p tag) {
             rc = check_udt_metadata(tag->tag_id, payload, (int32_t)payload_size);
             if(rc != PLCTAG_STATUS_OK) { break; }
 
+            /* only a string is of interest. */
+            if(tag->string_udts > 0 && special_get_u16(payload + UDT_METADATA_MEMBERS_OFFSET) != STRING_MEMBERS) {
+                rc = PLCTAG_ERR_NOT_FOUND;
+                break;
+            }
+
             pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "Increasing tag buffer size to %d bytes.",
                    new_size); /* MAGIC */
 
@@ -340,26 +388,31 @@ int udt_tag_check_read_metadata_status(ab_tag_p tag) {
 
             tag->data = new_buffer;
             tag->size = new_size;
-            tag->elem_count = 1;
-            tag->elem_size = new_size;
+            header = tag->data + tag->udt_start;
+
+            if(!is_udt_scan(tag)) {
+                tag->elem_count = 1;
+                tag->elem_size = new_size;
+            }
 
             /* fill in the data. */
 
             /* put in the UDT ID */
             tmp_u16 = h2le16(tag->udt_id);
-            mem_copy(tag->data + 0, &tmp_u16, (int)(unsigned int)(sizeof(tmp_u16)));
+            mem_copy(header + 0, &tmp_u16, (int)(unsigned int)(sizeof(tmp_u16)));
 
             /* copy in the UDT member description size in 32-bit words */
-            mem_copy(tag->data + 2, payload + 6, (int)(unsigned int)(sizeof(tmp_u32)));
+            mem_copy(header + UDT_HEADER_WORDS_OFFSET, payload + 6, (int)(unsigned int)(sizeof(tmp_u32)));
 
             /* copy in the UDT instance size in bytes */
-            mem_copy(tag->data + 6, payload + 14, (int)(unsigned int)(sizeof(tmp_u32)));
+            mem_copy(header + UDT_HEADER_SIZE_OFFSET, payload + 14, (int)(unsigned int)(sizeof(tmp_u32)));
 
             /* copy in the UDT number of members */
-            mem_copy(tag->data + 10, payload + 22, (int)(unsigned int)(sizeof(tmp_u16)));
+            mem_copy(header + UDT_HEADER_MEMBERS_OFFSET, payload + 22, (int)(unsigned int)(sizeof(tmp_u16)));
 
             /* copy in the UDT number of members */
-            mem_copy(tag->data + 12, payload + UDT_METADATA_HANDLE_OFFSET, (int)(unsigned int)(sizeof(tmp_u16)));
+            mem_copy(header + UDT_HEADER_HANDLE_OFFSET, payload + UDT_METADATA_HANDLE_OFFSET,
+                     (int)(unsigned int)(sizeof(tmp_u16)));
 
             pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "current size %d", tag->size);
             pdebug_dump_bytes(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, tag->data, tag->size);
@@ -382,7 +435,9 @@ int udt_tag_check_read_metadata_status(ab_tag_p tag) {
     ab_tag_abort_request_unsafe(tag);
 
     /* are we actually done? */
-    if(rc == PLCTAG_STATUS_OK) {
+    if(can_skip_udt(tag, rc)) {
+        rc = next_udt(tag);
+    } else if(rc == PLCTAG_STATUS_OK) {
         /* keep going if we are not done yet, unless we are getting nowhere. */
         if(partial_data && tag->fragment_retry_count > MAX_FRAGMENT_RETRIES) {
             pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
@@ -400,7 +455,6 @@ int udt_tag_check_read_metadata_status(ab_tag_p tag) {
 
             pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "Done reading udt metadata!");
 
-            tag->elem_count = 1;
             tag->offset = 0;
             tag->udt_get_fields = 1;
 
@@ -421,6 +475,11 @@ int udt_tag_check_read_metadata_status(ab_tag_p tag) {
         tag->offset = 0;
         tag->udt_get_fields = 0;
 
+        if(tag->all_udts) {
+            tag->size = 0;
+            tag->elem_count = 0;
+        }
+
         /* clean up everything in case we managed to create a request before failing. */
         ab_tag_abort_request_unsafe(tag);
     }
@@ -438,6 +497,7 @@ int udt_tag_build_read_metadata_request(ab_tag_p tag) {
     uint8_t *data_start = NULL;
     uint8_t *data = NULL;
     uint16_le tmp_u16 = UINT16_LE_INIT(0);
+    bool get_ids = (tag->udt_get_fields == UDT_GET_IDS);
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_INFO, tag->tag_id, "Starting.");
 
@@ -454,6 +514,9 @@ int udt_tag_build_read_metadata_request(ab_tag_p tag) {
     data_start = data = req->data;
 
     /*
+     * With UDT_GET_IDS this is the same request as @tags uses, service 0x55, from the instance after the last one
+     * listed, for the last two attributes only.
+     *
      * set up the embedded CIP UDT metadata request packet
         uint8_t request_service;    AB_EIP_CMD_CIP_GET_ATTR_LIST=0x03
         uint8_t request_path_size;  3 word = 6 bytes
@@ -471,7 +534,7 @@ int udt_tag_build_read_metadata_request(ab_tag_p tag) {
                                                 0x01    attribute #1 - Handle/type of structure.
     */
 
-    *data = AB_EIP_CMD_CIP_GET_ATTR_LIST;
+    *data = get_ids ? AB_EIP_CMD_CIP_LIST_TAGS : AB_EIP_CMD_CIP_GET_ATTR_LIST;
     data++;
 
     /* request path size, in 16-bit words */
@@ -488,26 +551,28 @@ int udt_tag_build_read_metadata_request(ab_tag_p tag) {
     data += 4;
 
     /* now the instance ID */
-    tmp_u16 = h2le16((uint16_t)tag->udt_id);
+    tmp_u16 = h2le16((uint16_t)((get_ids && tag->udt_id > 0) ? tag->udt_id + 1 : tag->udt_id));
     mem_copy(data, &tmp_u16, (int)sizeof(tmp_u16));
     data += (int)sizeof(tmp_u16);
 
     /* set up the request itself.  We are asking for a number of attributes. */
 
     /* set up the request attributes, first the number of attributes. */
-    tmp_u16 = h2le16((uint16_t)4); /* MAGIC, we have four attributes we want. */
+    tmp_u16 = h2le16((uint16_t)(get_ids ? 2 : 4));
     mem_copy(data, &tmp_u16, (int)sizeof(tmp_u16));
     data += (int)sizeof(tmp_u16);
 
-    /* first attribute: symbol type */
-    tmp_u16 = h2le16((uint16_t)0x04); /* MAGIC, Total field definition size in 32-bit words. */
-    mem_copy(data, &tmp_u16, (int)sizeof(tmp_u16));
-    data += (int)sizeof(tmp_u16);
+    if(!get_ids) {
+        /* first attribute: symbol type */
+        tmp_u16 = h2le16((uint16_t)0x04); /* MAGIC, Total field definition size in 32-bit words. */
+        mem_copy(data, &tmp_u16, (int)sizeof(tmp_u16));
+        data += (int)sizeof(tmp_u16);
 
-    /* second attribute: base type size in bytes */
-    tmp_u16 = h2le16((uint16_t)0x05); /* MAGIC, struct size in bytes. */
-    mem_copy(data, &tmp_u16, (int)sizeof(tmp_u16));
-    data += (int)sizeof(tmp_u16);
+        /* second attribute: base type size in bytes */
+        tmp_u16 = h2le16((uint16_t)0x05); /* MAGIC, struct size in bytes. */
+        mem_copy(data, &tmp_u16, (int)sizeof(tmp_u16));
+        data += (int)sizeof(tmp_u16);
+    }
 
     /* third attribute: tag array dimensions */
     tmp_u16 = h2le16((uint16_t)0x02); /* MAGIC, number of structure members. */
@@ -600,7 +665,7 @@ int udt_tag_check_read_fields_status(ab_tag_p tag) {
 
             uint8_t *new_buffer = NULL;
             int new_size = (int)(tag->size) + (int)payload_size;
-            uint32_t def_size = udt_fields_size(special_get_u32(tag->data + 2));
+            uint32_t def_size = udt_fields_size(special_get_u32(tag->data + tag->udt_start + UDT_HEADER_WORDS_OFFSET));
 
             /* the PLC sends no more than the definition size that was asked for. */
             if((ptrdiff_t)tag->offset + payload_size > (ptrdiff_t)def_size) {
@@ -631,11 +696,11 @@ int udt_tag_check_read_fields_status(ab_tag_p tag) {
             }
 
             /* copy the data into the tag's data buffer. */
-            mem_copy(new_buffer + tag->offset + 14, data, (int)payload_size); /* MAGIC, offset plus the header. */
+            mem_copy(new_buffer + tag->udt_start + UDT_HEADER_SIZE + tag->offset, data, (int)payload_size);
 
             tag->data = new_buffer;
             tag->size = new_size;
-            tag->elem_size = new_size;
+            if(!is_udt_scan(tag)) { tag->elem_size = new_size; }
 
             tag->offset += (int)payload_size;
 
@@ -653,7 +718,9 @@ int udt_tag_check_read_fields_status(ab_tag_p tag) {
     ab_tag_abort_request_only_unsafe(tag);
 
     /* are we actually done? */
-    if(rc == PLCTAG_STATUS_OK) {
+    if(can_skip_udt(tag, rc)) {
+        rc = next_udt(tag);
+    } else if(rc == PLCTAG_STATUS_OK) {
         /* keep going if we are not done yet, unless we are getting nowhere. */
         if(partial_data && tag->fragment_retry_count > MAX_FRAGMENT_RETRIES) {
             pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
@@ -676,17 +743,7 @@ int udt_tag_check_read_fields_status(ab_tag_p tag) {
                    "Done reading UDT field data.  Tag buffer contains:");
             pdebug_dump_bytes(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, tag->data, tag->size);
 
-            tag->elem_count = 1;
-
-            /* this read is done. */
-            tag->udt_get_fields = 0;
-            tag->read_in_progress = 0;
-            tag->offset = 0;
-
-            /* the definition bytes after the header are exactly as the PLC sent them. */
-            rc = check_udt_definition(tag->tag_id, tag->data + UDT_HEADER_SIZE, tag->size - UDT_HEADER_SIZE,
-                                      special_get_u16(tag->data + UDT_HEADER_MEMBERS_OFFSET));
-            if(rc == PLCTAG_STATUS_OK) { rc = special_udt_to_json(tag); }
+            rc = finish_udt(tag);
         }
     }
 
@@ -698,6 +755,11 @@ int udt_tag_check_read_fields_status(ab_tag_p tag) {
         tag->offset = 0;
         tag->udt_get_fields = 0;
 
+        if(tag->all_udts) {
+            tag->size = 0;
+            tag->elem_count = 0;
+        }
+
         /* clean up everything. */
         ab_tag_abort_request_unsafe(tag);
     }
@@ -705,6 +767,384 @@ int udt_tag_check_read_fields_status(ab_tag_p tag) {
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_SPEW, tag->tag_id, "Done.");
 
     return rc;
+}
+
+
+/*
+ * One UDT is in, laid out as @udt/N returns it, and the definition bytes after its header are exactly
+ * as the PLC sent them.  The JSON is made from a record.  OK ends the read; PENDING means
+ * that it went on to the next UDT.
+ */
+static int finish_udt(ab_tag_p tag) {
+    const uint8_t *header = tag->data + tag->udt_start;
+    int rc = check_udt_definition(tag->tag_id, header + UDT_HEADER_SIZE, tag->size - tag->udt_start - UDT_HEADER_SIZE,
+                                  special_get_u16(header + UDT_HEADER_MEMBERS_OFFSET));
+
+    if(rc == PLCTAG_STATUS_OK && tag->data_format == AB_DATA_FORMAT_JSON) { rc = logix_udt_to_record(tag); }
+
+    if(is_udt_scan(tag) && (rc == PLCTAG_STATUS_OK || can_skip_udt(tag, rc))) {
+        if(rc == PLCTAG_STATUS_OK) {
+            tag->udt_start = (int32_t)tag->size;
+            if(tag->all_udts) { tag->elem_count++; }
+        }
+
+        return next_udt(tag);
+    }
+
+    tag->udt_get_fields = 0;
+    tag->offset = 0;
+
+    if(rc != PLCTAG_STATUS_OK) {
+        tag->read_in_progress = 0;
+        return rc;
+    }
+
+    tag->elem_count = 1;
+
+    return find_string_udts(tag);
+}
+
+
+extern int find_string_udts(ab_tag_p tag) {
+    if(tag->data_format != AB_DATA_FORMAT_JSON || tag->plc_type != AB_PLC_LGX) { return end_udt_read(tag); }
+
+    tag->string_udts = (int32_t)tag->size;
+    tag->udt_start = (int32_t)tag->size;
+    tag->udt_id = 0;
+
+    return next_udt(tag);
+}
+
+
+extern int check_udt_reply(ab_tag_p tag) {
+    if(tag->udt_get_fields == UDT_GET_IDS) { return check_udt_ids_reply(tag); }
+
+    return tag->udt_get_fields ? udt_tag_check_read_fields_status(tag) : udt_tag_check_read_metadata_status(tag);
+}
+
+
+/*
+ * Rockwell documents listing instances (service 0x55) only for tags, but a ControlLogix L61 lists its UDTs too.
+ * When a PLC does not, or its list cannot be used, every ID is tried.
+ */
+static int check_udt_ids_reply(ab_tag_p tag) {
+    const uint8_t *data = tag->req->data + sizeof(cip_header);
+    uint8_t *data_end = tag->req->data + tag->req->request_size;
+    bool partial_data = false;
+    int rc = cip_check_reply(tag->tag_id, tag->req->data, data_end, AB_EIP_CMD_CIP_LIST_TAGS, &partial_data);
+
+    if(rc == PLCTAG_STATUS_OK) { rc = store_udt_ids(tag, data, (int32_t)(data_end - data), partial_data); }
+
+    /* the old request is done */
+    ab_tag_abort_request_unsafe(tag);
+
+    if(rc == PLCTAG_STATUS_OK && partial_data) {
+        rc = udt_tag_build_read_metadata_request(tag);
+        if(rc == PLCTAG_STATUS_OK) { return PLCTAG_STATUS_PENDING; }
+    } else if(rc != PLCTAG_ERR_NO_MEM) {
+        if(rc == PLCTAG_STATUS_OK && tag->size > 0) {
+            tag->udt_ids_size = (int32_t)tag->size;
+            pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "The PLC lists %d UDTs.",
+                   tag->udt_ids_size / UDT_ID_SIZE);
+        } else {
+            pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
+                   "The PLC does not list its UDTs, %s.  Trying every ID, which is slow.", plc_tag_decode_error(rc));
+        }
+
+        tag->udt_start = tag->udt_ids_size;
+        tag->udt_id = 0;
+
+        rc = next_udt(tag);
+    }
+
+    if(rc_is_error(rc)) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Error received: %s!", plc_tag_decode_error(rc));
+
+        tag->udt_get_fields = 0;
+        tag->size = 0;
+
+        ab_tag_abort_request_unsafe(tag);
+    }
+
+    return rc;
+}
+
+
+/* The IDs must go up, which also ends the listing: there are at most MAX_TEMPLATE_ID.  tag->udt_id is the last one. */
+static plctag_error_code_t store_udt_ids(ab_tag_p tag, const uint8_t *entries, int32_t size, bool more) {
+    uint8_t *data = NULL;
+    int32_t count = size / UDT_LIST_ENTRY_SIZE;
+
+    if(size < 0 || size % UDT_LIST_ENTRY_SIZE != 0 || (more && count == 0)) { return PLCTAG_ERR_BAD_REPLY; }
+
+    if(count == 0) { return PLCTAG_STATUS_OK; }
+
+    data = (uint8_t *)mem_realloc(tag->data, (int)tag->size + (count * UDT_ID_SIZE));
+    if(!data) { return PLCTAG_ERR_NO_MEM; }
+
+    tag->data = data;
+
+    for(int32_t i = 0; i < count; i++) {
+        uint32_t udt_id = special_get_u32(entries + (i * UDT_LIST_ENTRY_SIZE));
+
+        if(udt_id <= tag->udt_id || udt_id > MAX_TEMPLATE_ID) { return PLCTAG_ERR_BAD_REPLY; }
+
+        tag->udt_id = (uint16_t)udt_id;
+        special_put_u16(tag->data + tag->size, tag->udt_id);
+        tag->size += UDT_ID_SIZE;
+    }
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+/* more than one UDT is read, and one that cannot be is passed over. */
+static bool is_udt_scan(ab_tag_p tag) { return tag->all_udts || tag->string_udts > 0; }
+
+
+/* all the replies are in. */
+static int end_udt_read(ab_tag_p tag) {
+    int rc = PLCTAG_STATUS_OK;
+
+    tag->read_in_progress = 0;
+
+    if(tag->elem_type == AB_TYPE_TAG_ENTRY) { return special_tags_to_json(tag); }
+
+    rc = udt_records_to_json(tag);
+    if(!tag->all_udts) { tag->elem_size = tag->size; }
+
+    return rc;
+}
+
+
+/* ask for the next template, dropping what is left of one that was skipped.  OK when there are no more. */
+static int next_udt(ab_tag_p tag) {
+    int rc = PLCTAG_STATUS_OK;
+    uint32_t next_id = next_udt_id(tag);
+
+    tag->size = (int)tag->udt_start;
+    tag->udt_get_fields = 0;
+    tag->offset = 0;
+    tag->fragment_retry_count = 0;
+
+    if(next_id == 0) { return end_udt_read(tag); }
+
+    tag->udt_id = (uint16_t)next_id;
+
+    rc = udt_tag_build_read_metadata_request(tag);
+
+    return (rc == PLCTAG_STATUS_OK) ? PLCTAG_STATUS_PENDING : rc;
+}
+
+
+/* the UDT to read after tag->udt_id, 0 when there are no more. */
+static uint32_t next_udt_id(ab_tag_p tag) {
+    uint32_t next_id = 0;
+
+    if(tag->all_udts && tag->udt_ids_size > 0) {
+        for(int32_t i = 0; i < tag->udt_ids_size && next_id == 0; i += UDT_ID_SIZE) {
+            uint16_t udt_id = special_get_u16(tag->data + i);
+
+            if(udt_id > tag->udt_id) { next_id = udt_id; }
+        }
+
+        return next_id;
+    }
+
+    if(tag->all_udts) { return (tag->udt_id < tag->last_udt_id) ? (uint32_t)tag->udt_id + 1 : 0; }
+
+    if(tag->elem_type == AB_TYPE_TAG_ENTRY) { return special_tags_next_string_udt(tag); }
+
+    for(int32_t i = 0; i < special_get_u16(tag->data + UDT_RECORD_NUM_MEMBERS_OFFSET); i++) {
+        const uint8_t *member = tag->data + UDT_RECORD_HEADER_SIZE + (i * UDT_RECORD_MEMBER_SIZE);
+
+        next_id = lower_string_udt(tag, special_get_u16(member), next_id);
+    }
+
+    return next_id;
+}
+
+
+extern uint32_t lower_string_udt(ab_tag_p tag, uint16_t type, uint32_t best) {
+    uint32_t udt_id = type & SPECIAL_TYPE_UDT_ID_MASK;
+
+    /* the layout of the built-in STRING is known, and a user's string is not a system type. */
+    if(!(type & SPECIAL_TYPE_STRUCT) || (type & SPECIAL_TYPE_SYSTEM) || udt_id == LOGIX_STRING_STRUCT_HANDLE) { return best; }
+
+    return (udt_id > tag->udt_id && (best == 0 || udt_id < best)) ? udt_id : best;
+}
+
+
+extern bool find_string_layout(ab_tag_p tag, uint16_t type, uint32_t udt_id, uint32_t elem_size, bool is_member,
+                               tag_byte_order_t *layout) {
+    uint16_t code = type & SPECIAL_TYPE_ATOMIC_MASK;
+    bool is_struct = (type & SPECIAL_TYPE_STRUCT) != 0;
+
+    if(tag->plc_type == AB_PLC_OMRON_NJNX && !is_struct && code == AB_CIP_DATA_STRING && !is_member && elem_size > 0) {
+        /* the declared size has room for a zero, which the PLC does not send. */
+        *layout = omron_tag_byte_order;
+        layout->str_max_capacity = elem_size - 1;
+        return true;
+    }
+
+    if(tag->plc_type == AB_PLC_MICRO800 && !is_struct && code == AB_CIP_DATA_SHORT_STRING && !is_member) {
+        *layout = cip_short_string_byte_order;
+        return true;
+    }
+
+    if(tag->plc_type != AB_PLC_LGX || !is_struct) { return false; }
+
+    if(udt_id == LOGIX_STRING_STRUCT_HANDLE) {
+        *layout = logix_tag_byte_order;
+        return true;
+    }
+
+    /* the records of a @tags read come after the listing, those of @udts after the IDs. */
+    for(int32_t offset = (tag->elem_type == AB_TYPE_TAG_ENTRY) ? tag->string_udts : tag->udt_ids_size; offset < tag->size;) {
+        const uint8_t *record = tag->data + offset;
+
+        if(special_get_u32(record + UDT_RECORD_ID_OFFSET) == udt_id) { return string_record_layout(record, layout); }
+
+        offset += (int32_t)special_get_u32(record);
+    }
+
+    return false;
+}
+
+
+/* RSLogix 5000 takes a UDT with the two members LEN and DATA as a string. */
+static bool string_record_layout(const uint8_t *record, tag_byte_order_t *layout) {
+    const uint8_t *len = record + UDT_RECORD_HEADER_SIZE;
+    const uint8_t *data = len + UDT_RECORD_MEMBER_SIZE;
+    uint32_t instance_size = special_get_u32(record + UDT_RECORD_INSTANCE_SIZE_OFFSET);
+    uint32_t capacity = 0;
+    const char *name = NULL;
+
+    if(special_get_u16(record + UDT_RECORD_NUM_MEMBERS_OFFSET) != STRING_MEMBERS) { return false; }
+
+    if(special_get_u16(len) != SPECIAL_TYPE_DINT || special_get_u32(len + UDT_RECORD_MEMBER_OFFSET_OFFSET) != 0) { return false; }
+
+    if(special_get_u16(data) != (SPECIAL_TYPE_SINT | (1 << SPECIAL_TYPE_DIMS_SHIFT))
+       || special_get_u32(data + UDT_RECORD_MEMBER_OFFSET_OFFSET) != STRING_LEN_BYTES) {
+        return false;
+    }
+
+    capacity = special_get_u32(data + UDT_RECORD_MEMBER_COUNT_OFFSET);
+    if(capacity == 0 || instance_size < STRING_LEN_BYTES + capacity) { return false; }
+
+    /* the UDT's name, then its members'. */
+    name = (const char *)(data + UDT_RECORD_MEMBER_SIZE);
+    name += str_length(name) + 1;
+    if(str_cmp_i(name, "LEN") != 0) { return false; }
+
+    name += str_length(name) + 1;
+    if(str_cmp_i(name, "DATA") != 0) { return false; }
+
+    *layout = logix_tag_byte_order;
+    layout->str_max_capacity = capacity;
+    layout->str_total_length = instance_size;
+    layout->str_pad_bytes = instance_size - STRING_LEN_BYTES - capacity;
+
+    return true;
+}
+
+
+/*
+ * A UDT that the PLC does not have, refuses to give or sends in a form that cannot be used is left out of
+ * @udts, so that one bad UDT does not hide the rest.  Without the service there are no UDTs to read at all.
+ * One read only to see if it is a string is then not one.
+ */
+static bool can_skip_udt(ab_tag_p tag, int rc) {
+    if(!is_udt_scan(tag) || !rc_is_error(rc) || rc == PLCTAG_ERR_NO_MEM) { return false; }
+
+    if(tag->all_udts && (rc == PLCTAG_ERR_UNSUPPORTED || rc == PLCTAG_ERR_TOO_LARGE)) { return false; }
+
+    if(rc != PLCTAG_ERR_NOT_FOUND) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Skipping UDT %u, error %s!",
+               (unsigned int)tag->udt_id, plc_tag_decode_error(rc));
+    }
+
+    return true;
+}
+
+
+/* rewrite the UDT at udt_start as a record.  A name past the end of the data is empty. */
+static int logix_udt_to_record(ab_tag_p tag) {
+    const uint8_t *src = tag->data + tag->udt_start;
+    int32_t src_size = (int32_t)tag->size - tag->udt_start;
+    uint16_t num_members = (src_size >= UDT_HEADER_SIZE) ? special_get_u16(src + UDT_HEADER_MEMBERS_OFFSET) : 0;
+    int32_t src_names = UDT_HEADER_SIZE + ((int32_t)num_members * UDT_MEMBER_SIZE);
+    int32_t names = UDT_RECORD_HEADER_SIZE + ((int32_t)num_members * UDT_RECORD_MEMBER_SIZE);
+    int32_t capacity = 0;
+    int32_t len = 0;
+    uint8_t *data = NULL;
+    uint8_t *record = NULL;
+
+    if(src_size < src_names) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "UDT data of %d bytes is too short for its members!",
+               src_size);
+        return PLCTAG_ERR_BAD_DATA;
+    }
+
+    /* the names, a terminator for each in case they are missing, and the padding. */
+    capacity = tag->udt_start + names + (src_size - src_names) + num_members + 1 + 3;
+
+    if(capacity > AB_MAX_TAG_DATA_SIZE) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "UDT data is larger than the maximum of %d bytes!",
+               AB_MAX_TAG_DATA_SIZE);
+        return PLCTAG_ERR_TOO_LARGE;
+    }
+
+    data = (uint8_t *)mem_alloc(capacity);
+    if(!data) { return PLCTAG_ERR_NO_MEM; }
+
+    mem_copy(data, tag->data, (int)tag->udt_start);
+    record = data + tag->udt_start;
+
+    special_put_u32(record + UDT_RECORD_ID_OFFSET, special_get_u16(src));
+    special_put_u32(record + UDT_RECORD_INSTANCE_SIZE_OFFSET, special_get_u32(src + UDT_HEADER_SIZE_OFFSET));
+    special_put_u16(record + UDT_RECORD_NUM_MEMBERS_OFFSET, num_members);
+    special_put_u16(record + UDT_RECORD_HANDLE_OFFSET, special_get_u16(src + UDT_HEADER_HANDLE_OFFSET));
+
+    for(int32_t i = 0; i < num_members; i++) {
+        const uint8_t *member = src + UDT_HEADER_SIZE + (i * UDT_MEMBER_SIZE);
+        uint8_t *dest = record + UDT_RECORD_HEADER_SIZE + (i * UDT_RECORD_MEMBER_SIZE);
+        uint16_t type = special_get_u16(member + UDT_MEMBER_TYPE_OFFSET);
+
+        special_put_u16(dest, type);
+        special_put_u32(dest + UDT_RECORD_MEMBER_OFFSET_OFFSET, special_get_u32(member + UDT_MEMBER_OFFSET_OFFSET));
+
+        if(type & SPECIAL_TYPE_STRUCT) {
+            special_put_u32(dest + UDT_RECORD_MEMBER_UDT_ID_OFFSET, type & SPECIAL_TYPE_UDT_ID_MASK);
+        }
+
+        /* the first two bytes are an array's element count or a BOOL's bit number, and nothing otherwise. */
+        if((type >> SPECIAL_TYPE_DIMS_SHIFT) & SPECIAL_TYPE_DIMS_MASK) {
+            special_put_u32(dest + UDT_RECORD_MEMBER_COUNT_OFFSET, special_get_u16(member));
+        } else if(!(type & SPECIAL_TYPE_STRUCT) && (type & SPECIAL_TYPE_ATOMIC_MASK) == SPECIAL_TYPE_BOOL) {
+            special_put_u16(dest + UDT_RECORD_MEMBER_BIT_OFFSET, special_get_u16(member));
+        }
+    }
+
+    /* mem_alloc() zeroes, so every name is terminated and the padding is zero. */
+    for(int32_t i = 0; i <= num_members; i++) {
+        int32_t next = next_string(src, src_size, src_names, &len);
+
+        /* the UDT's own name ends at the first ';'; a Logix adds more after it. */
+        for(int32_t j = 0; j < len && (i > 0 || src[src_names + j] != ';'); j++) { record[names++] = src[src_names + j]; }
+
+        names++;
+        src_names = next;
+    }
+
+    names = (names + 3) & ~3;
+    special_put_u32(record, (uint32_t)names);
+
+    mem_free(tag->data);
+    tag->data = data;
+    tag->size = (int)(tag->udt_start + names);
+
+    return PLCTAG_STATUS_OK;
 }
 
 
@@ -820,12 +1260,13 @@ int udt_tag_build_read_fields_request(ab_tag_p tag) {
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_INFO, tag->tag_id, "Starting.");
 
     /* the size comes from the PLC's metadata reply. */
-    if(tag->size < 6) {
-        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "UDT metadata of %d bytes is too short!", tag->size);
+    if(tag->size - tag->udt_start < UDT_HEADER_SIZE) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "UDT metadata of %d bytes is too short!",
+               tag->size - (int)tag->udt_start);
         return PLCTAG_ERR_BAD_REPLY;
     }
 
-    mem_copy(&tmp_u32, tag->data + 2, (int)(unsigned int)(sizeof(tmp_u32)));
+    mem_copy(&tmp_u32, tag->data + tag->udt_start + UDT_HEADER_WORDS_OFFSET, (int)(unsigned int)(sizeof(tmp_u32)));
     total_size = udt_fields_size(le2h32(tmp_u32));
     if(!total_size) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "UDT definition size of %u words is not valid!",
@@ -928,113 +1369,101 @@ int udt_tag_build_read_fields_request(ab_tag_p tag) {
 
 
 /*
- * With data_format=json, rewrite a finished UDT read as
+ * With data_format=json, rewrite the records as JSON.  A UDT is
  * {"format":"libplctag.udt","version":1,"udt_id":...,"name":...,"instance_size":...,
- * "fields":[{"name":...,"offset":...,"type":{...}},...]}.  An array member adds "array" with
+ * "fields":[{"name":...,"offset":...,"type":{...},"data_type":...},...]}.  An array member adds "array" with
  * its element count and a BOOL member "bit" with its bit number.  A name the PLC did not send
- * is null.  The Omron UDT is laid out the same way and comes here too.
+ * is null.  @udt/N gives one of these and @udts
+ * {"format":"libplctag.udts","version":1,"udts":[...]} with all of them.
  */
-extern int special_udt_to_json(ab_tag_p tag) {
+extern int udt_records_to_json(ab_tag_p tag) {
     json_buf_t buf = {0};
-    uint16_t num_members = 0;
-    int32_t names = 0;
-    int rc = PLCTAG_STATUS_OK;
+    int32_t end = (tag->string_udts > 0) ? tag->string_udts : (int32_t)tag->size;
 
     if(tag->data_format != AB_DATA_FORMAT_JSON) { return PLCTAG_STATUS_OK; }
 
-    num_members = (tag->size >= UDT_HEADER_SIZE) ? special_get_u16(tag->data + UDT_HEADER_MEMBERS_OFFSET) : 0;
-    names = UDT_HEADER_SIZE + ((int32_t)num_members * UDT_MEMBER_SIZE);
+    json_append_text(&buf, tag->all_udts ? "{\"format\":\"libplctag.udts\",\"version\":1,\"udts\":[" : "");
 
-    if(tag->size < names) {
-        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "UDT data of %d bytes is too short for its members!",
-               tag->size);
-        return PLCTAG_ERR_BAD_DATA;
+    for(int32_t offset = tag->udt_ids_size; offset < end;) {
+        int32_t size = (int32_t)special_get_u32(tag->data + offset);
+
+        json_append_text(&buf, (offset > tag->udt_ids_size) ? "," : "");
+        append_udt(&buf, tag, tag->data + offset, size);
+        offset += size;
     }
 
-    json_append_text(&buf, "{\"format\":\"libplctag.udt\",\"version\":1,\"udt_id\":");
-    json_append_uint(&buf, special_get_u16(tag->data));
-    json_append_text(&buf, ",\"name\":");
-    names = append_udt_name(&buf, tag->data, tag->size, names);
-    json_append_text(&buf, ",\"instance_size\":");
-    json_append_uint(&buf, special_get_u32(tag->data + UDT_HEADER_SIZE_OFFSET));
-    json_append_text(&buf, ",\"fields\":[");
-
-    for(uint16_t i = 0; i < num_members; i++) {
-        json_append_text(&buf, (i > 0) ? "," : "");
-        names = append_udt_field(&buf, tag->data, tag->size, tag->data + UDT_HEADER_SIZE + ((int32_t)i * UDT_MEMBER_SIZE), names);
-    }
-
-    json_append_text(&buf, "]}");
+    json_append_text(&buf, tag->all_udts ? "]}" : "");
 
     if(buf.rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Unable to encode the UDT as JSON, error %s!",
                plc_tag_decode_error(buf.rc));
     }
 
-    rc = json_replace_tag_data(tag, &buf);
-
-    tag->elem_size = tag->size;
-
-    return rc;
+    return json_replace_tag_data(tag, &buf);
 }
 
 
-/* the UDT's name ends at the first ';' (Logix adds more after it).  Returns the offset after it. */
+static void append_udt(json_buf_t *buf, ab_tag_p tag, const uint8_t *record, int32_t size) {
+    uint16_t num_members = special_get_u16(record + UDT_RECORD_NUM_MEMBERS_OFFSET);
+    int32_t names = UDT_RECORD_HEADER_SIZE + ((int32_t)num_members * UDT_RECORD_MEMBER_SIZE);
+
+    json_append_text(buf, "{\"format\":\"libplctag.udt\",\"version\":1,\"udt_id\":");
+    json_append_uint(buf, special_get_u32(record + UDT_RECORD_ID_OFFSET));
+    json_append_text(buf, ",\"name\":");
+    names = append_udt_name(buf, record, size, names);
+    json_append_text(buf, ",\"instance_size\":");
+    json_append_uint(buf, special_get_u32(record + UDT_RECORD_INSTANCE_SIZE_OFFSET));
+    json_append_text(buf, ",\"fields\":[");
+
+    for(int32_t i = 0; i < num_members; i++) {
+        const uint8_t *member = record + UDT_RECORD_HEADER_SIZE + (i * UDT_RECORD_MEMBER_SIZE);
+        uint16_t type = special_get_u16(member);
+        uint32_t udt_id = special_get_u32(member + UDT_RECORD_MEMBER_UDT_ID_OFFSET);
+        tag_byte_order_t layout = {0};
+        bool is_string = find_string_layout(tag, type, udt_id, 0, true, &layout);
+
+        json_append_text(buf, (i > 0) ? ",{\"name\":" : "{\"name\":");
+        names = append_udt_name(buf, record, size, names);
+        json_append_text(buf, ",\"offset\":");
+        json_append_uint(buf, special_get_u32(member + UDT_RECORD_MEMBER_OFFSET_OFFSET));
+        json_append_text(buf, ",");
+        json_append_type(buf, tag->plc_type, type, udt_id, is_string ? &layout : NULL);
+        append_field_count(buf, member);
+        json_append_text(buf, "}");
+    }
+
+    json_append_text(buf, "]}");
+}
+
+
+/* the zero-terminated name at offset, null when it is empty.  Returns the offset after it. */
 static int32_t append_udt_name(json_buf_t *buf, const uint8_t *data, int32_t size, int32_t offset) {
     int32_t len = 0;
     int32_t next = next_string(data, size, offset, &len);
-    int32_t name_len = 0;
 
-    while(name_len < len && data[offset + name_len] != ';') { name_len++; }
-
-    append_name(buf, data + offset, name_len);
-
-    return next;
-}
-
-
-static int32_t append_udt_field(json_buf_t *buf, const uint8_t *data, int32_t size, const uint8_t *member, int32_t names) {
-    uint16_t metadata = special_get_u16(member);
-    uint16_t type = special_get_u16(member + UDT_MEMBER_TYPE_OFFSET);
-    int32_t name_len = 0;
-    int32_t next = next_string(data, size, names, &name_len);
-
-    json_append_text(buf, "{\"name\":");
-    append_name(buf, data + names, name_len);
-    json_append_text(buf, ",\"offset\":");
-    json_append_uint(buf, special_get_u32(member + UDT_MEMBER_OFFSET_OFFSET));
-    json_append_text(buf, ",\"type\":");
-    json_append_type(buf, type, type & SPECIAL_TYPE_UDT_ID_MASK);
-    append_field_count(buf, type, metadata);
-    json_append_text(buf, "}");
-
-    return next;
-}
-
-
-/* the member's metadata is an array's element count or a BOOL's bit number, and nothing otherwise. */
-static void append_field_count(json_buf_t *buf, uint16_t type, uint16_t metadata) {
-    if(type & UDT_MEMBER_ARRAY) {
-        json_append_text(buf, ",\"array\":");
-        json_append_uint(buf, metadata);
-        return;
-    }
-
-    if(!(type & SPECIAL_TYPE_STRUCT) && (type & SPECIAL_TYPE_ATOMIC_MASK) == CIP_TYPE_BOOL) {
-        json_append_text(buf, ",\"bit\":");
-        json_append_uint(buf, metadata);
-    }
-}
-
-
-/* null for a name that is empty or missing. */
-static void append_name(json_buf_t *buf, const uint8_t *name, int32_t len) {
     if(len > 0) {
-        json_append_string(buf, name, len);
+        json_append_string(buf, data + offset, len);
+    } else {
+        json_append_text(buf, "null");
+    }
+
+    return next;
+}
+
+
+static void append_field_count(json_buf_t *buf, const uint8_t *member) {
+    uint16_t type = special_get_u16(member);
+
+    if((type >> SPECIAL_TYPE_DIMS_SHIFT) & SPECIAL_TYPE_DIMS_MASK) {
+        json_append_text(buf, ",\"array\":");
+        json_append_uint(buf, special_get_u32(member + UDT_RECORD_MEMBER_COUNT_OFFSET));
         return;
     }
 
-    json_append_text(buf, "null");
+    if(!(type & SPECIAL_TYPE_STRUCT) && (type & SPECIAL_TYPE_ATOMIC_MASK) == SPECIAL_TYPE_BOOL) {
+        json_append_text(buf, ",\"bit\":");
+        json_append_uint(buf, special_get_u16(member + UDT_RECORD_MEMBER_BIT_OFFSET));
+    }
 }
 
 

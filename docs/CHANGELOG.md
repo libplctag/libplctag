@@ -2,12 +2,25 @@
 
 ## 2.7.5 (changes since 2.7.4)
 
+### Added
+
+- `@udts` reads every UDT definition in a ControlLogix, CompactLogix, Micro800 or Omron NJ/NX PLC, whether a tag uses it or not.  The data is always JSON: an array of what `@udt/N` gives with `data_format=json`.  A Rockwell PLC that does not list its UDTs is asked for each of the 4095 possible UDT IDs, which can take a minute.
+- Each tag and UDT field in the `@tags`, `@udts` and `@udt/N` JSON has a `data_type` that is the same for every PLC type, such as `INT32`, `FLOAT32`, `BOOL_ARRAY`, `STRING` or `UDT`.  The new `plctag_type_t` enum in `libplctag.h` lists them.  `udt_id`, `is_system` and, for a Rockwell BOOL tag, `bit` go with it.
+- Strings in that JSON have a `string` object with the layout, under the names of the `str_*` tag attributes.  On ControlLogix and CompactLogix a UDT with the two members `LEN` and `DATA` is a string too, and its `tag_string` has the `str_*` attributes it needs.  To find those, a JSON read of `@tags` or `@udt/N` also reads the definitions of the UDTs that the tags or fields use, so it takes longer than before.
+
+### Deprecated
+
+- The raw data of `@tags` and `@udt/N`.  Use `data_format=json`: it is the same for every PLC type, and it has values that the raw layouts have no room for on Omron NJ/NX.  `data_format=raw` still works and is still the default.  `@raw` tags are not affected.
+- The `type` object in the `@tags` and `@udt/N` JSON, which has the PLC's own type codes.  Use `data_type`.  Its fields are unchanged.
+
 ### Changed
 
 - `@tags` with `data_format=json` has a new field, `dim_starts`: the first index of each dimension.  It is always 0 on Rockwell PLCs; an Omron array can start at another index.
 - On Omron NJ/NX, the `tag_string` of an array in the `@tags` JSON has `elem_count=1`.  The PLC refuses any other count for a variable read by name, and sends the whole array for a count of one.
+- `list_tags_cip` prints every UDT in the PLC, the predefined ones included, not only those that tags use.
 - Strings on Omron NJ/NX are no longer taken to end in a zero byte: the default is now `str_is_zero_terminated=0`, because the PLC sends none.  `plc_tag_get_string_total_length()` is one less than before, and a string write no longer has an extra byte.  Tags that already set `str_is_zero_terminated=0` do not change.
 - `ab_server --plc=Omron` answers as the NJ and NX PLCs in the logs and packet captures of issues #381, #430, #434 and #466 do.  Among other things, it refuses an element count above one for a variable read by name, takes one string at a time and sends it without a zero at the end.  Its `VSTRING` type is gone: use `STRING`.
+- `ab_server` packs a ControlLogix or Micro800 BOOL array as the PLCs do, 32 BOOLs in each 32-bit word, and `BOOL[64]` is two words.  It had one word for each BOOL, and the 2.7.3 notes, the wiki and the `bits` example said the same.  The library has not changed: element counts and indexes of a BOOL array are in words, so BOOL 37 is `MyBOOLArray[1].5`.
 
 ### Fixed
 
@@ -15,6 +28,7 @@
 - `@tags` on Omron NJ/NX listed some variables more than once on PLCs with more variables than fit in one reply.
 - An Omron NJ/NX array too large for one packet, read by name with `elem_count=1`, came back as its first element only.
 - In the `@tags` JSON of an Omron NJ/NX, element sizes above 65535 bytes and UDT numbers above 4095 were wrong, and the types ENUM, DATE, TIME, DATE_AND_TIME, TIME_OF_DAY and UNION had no name.
+- In the `@udt/N` JSON of an Omron NJ/NX, the numbers of nested UDTs above 4095 and the sizes of array members above 65535 elements were wrong.  The raw data has no room for them: use the JSON.
 - Errors that Omron NJ/NX PLCs return, such as a variable that cannot be accessed or an element count they do not allow, now have their own error codes and log messages.  The log also shows the extended status of a failed CIP request.
 
 ## 2.7.4 (changes since 2.7.3)

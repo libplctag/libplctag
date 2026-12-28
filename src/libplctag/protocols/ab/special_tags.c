@@ -40,10 +40,12 @@
 #include <libplctag/protocols/ab/ab_common.h>
 #include <libplctag/protocols/ab/cip.h>
 #include <libplctag/protocols/ab/defs.h>
+#include <libplctag/protocols/ab/eip_cip.h>
 #include <libplctag/protocols/ab/error_codes.h>
 #include <libplctag/protocols/ab/session.h>
 #include <libplctag/protocols/ab/special_common.h>
 #include <libplctag/protocols/ab/special_tags.h>
+#include <libplctag/protocols/ab/special_udt.h>
 #include <libplctag/protocols/ab/tag.h>
 #include <platform.h>
 #include <stdbool.h>
@@ -158,8 +160,8 @@ static void append_dims(json_buf_t *buf, const uint32_t *dims, uint16_t num_dims
 #define ENTRY_ELEM_SIZE_OFFSET (6)
 #define ENTRY_DIMS_OFFSET (8)
 #define ENTRY_NAME_LEN_OFFSET (20)
-#define TYPE_DIMS_SHIFT (13)
-#define TYPE_DIMS_MASK ((uint16_t)0x3)
+#define TYPE_BIT_SHIFT (8)
+#define TYPE_BIT_MASK ((uint16_t)0x7)
 
 
 /* define the vtable for listing tag type. */
@@ -333,6 +335,7 @@ int listing_tag_read_start_unsafe(plc_tag_p tag_arg) {
     tag->size = 0;
     tag->offset = 0;
     tag->next_id = 0;
+    tag->string_udts = 0;
 
     /* a program walk starts back at the controller, whose request has no name. */
     tag->controller_end = -1;
@@ -379,7 +382,7 @@ int listing_tag_tickler_unsafe(plc_tag_p tag_arg) {
 
     if(tag->read_in_progress) {
 
-        rc = listing_tag_check_read_status(tag);
+        rc = (tag->string_udts > 0) ? check_udt_reply(tag) : listing_tag_check_read_status(tag);
 
         tag->status = (int8_t)rc;
 
@@ -535,10 +538,7 @@ int listing_tag_check_read_status(ab_tag_p tag) {
             tag->offset = 0;
             tag->next_id = 0;
 
-            /* this read is done. */
-            tag->read_in_progress = 0;
-
-            rc = special_tags_to_json(tag);
+            rc = find_string_udts(tag);
         }
     }
 
@@ -993,31 +993,51 @@ extern int special_tags_set_tag_string_base(ab_tag_p tag, attr attribs) {
 /*
  * With data_format=json, rewrite a finished listing as
  * {"format":"libplctag.tags","version":1,"tags":[{"name":...,"instance_id":...,"type":{...},
- * "elem_size":...,"dims":[...],"dim_starts":[...],"tag_string":...},...]}.  elem_count stays the
+ * "data_type":...,"elem_size":...,"dims":[...],"dim_starts":[...],"tag_string":...},...]}.  elem_count stays the
  * number of entries.  dim_starts is the first index of each dimension, always 0 on Logix.
  */
 extern int special_tags_to_json(ab_tag_p tag) {
     json_buf_t buf = {0};
+    int32_t end = (tag->string_udts > 0) ? tag->string_udts : (int32_t)tag->size;
     int32_t offset = 0;
 
     if(tag->data_format != AB_DATA_FORMAT_JSON) { return PLCTAG_STATUS_OK; }
 
     special_tags_json_start(&buf);
 
-    while(offset < tag->size && buf.rc == PLCTAG_STATUS_OK) {
+    while(offset < end && buf.rc == PLCTAG_STATUS_OK) {
         special_tag_entry_t entry = {0};
-        int32_t next = parse_entry(tag->data, tag->size, offset, &entry);
+        tag_byte_order_t layout = {0};
+        int32_t next = parse_entry(tag->data, end, offset, &entry);
 
         if(next < 0) {
             buf.rc = PLCTAG_ERR_BAD_DATA;
             break;
         }
 
-        special_tags_json_append(&buf, tag->tag_string_base, &entry, offset == 0);
+        if(find_string_layout(tag, entry.type, entry.udt_id, entry.elem_size, false, &layout)) { entry.string = &layout; }
+
+        special_tags_json_append(&buf, tag, &entry, offset == 0);
         offset = next;
     }
 
     return special_tags_json_finish(tag, &buf);
+}
+
+
+extern uint32_t special_tags_next_string_udt(ab_tag_p tag) {
+    uint32_t next_id = 0;
+
+    for(int32_t offset = 0; offset < tag->string_udts;) {
+        special_tag_entry_t entry = {0};
+
+        offset = parse_entry(tag->data, tag->string_udts, offset, &entry);
+        if(offset < 0) { break; }
+
+        next_id = lower_string_udt(tag, entry.type, next_id);
+    }
+
+    return next_id;
 }
 
 
@@ -1026,13 +1046,21 @@ extern void special_tags_json_start(json_buf_t *buf) {
 }
 
 
-extern void special_tags_json_append(json_buf_t *buf, const char *tag_string_base, const special_tag_entry_t *entry, bool first) {
+extern void special_tags_json_append(json_buf_t *buf, ab_tag_p tag, const special_tag_entry_t *entry, bool first) {
     json_append_text(buf, first ? "{\"name\":" : ",{\"name\":");
     json_append_string(buf, entry->name, entry->name_len);
     json_append_text(buf, ",\"instance_id\":");
     json_append_uint(buf, entry->instance_id);
-    json_append_text(buf, ",\"type\":");
-    json_append_type(buf, entry->type, entry->udt_id);
+    json_append_text(buf, ",");
+    json_append_type(buf, tag->plc_type, entry->type, entry->udt_id, entry->string);
+
+    /* a Logix BOOL tag's type word is 0x0nC1, n the bit of its byte. */
+    if(tag->plc_type != AB_PLC_OMRON_NJNX && !(entry->type & SPECIAL_TYPE_STRUCT)
+       && (entry->type & SPECIAL_TYPE_ATOMIC_MASK) == SPECIAL_TYPE_BOOL) {
+        json_append_text(buf, ",\"bit\":");
+        json_append_uint(buf, (entry->type >> TYPE_BIT_SHIFT) & TYPE_BIT_MASK);
+    }
+
     json_append_text(buf, ",\"elem_size\":");
     json_append_uint(buf, entry->elem_size);
     json_append_text(buf, ",\"dims\":");
@@ -1040,7 +1068,18 @@ extern void special_tags_json_append(json_buf_t *buf, const char *tag_string_bas
     json_append_text(buf, ",\"dim_starts\":");
     append_dims(buf, entry->dim_starts, entry->num_dims);
     json_append_text(buf, ",\"tag_string\":\"");
-    json_append_escaped(buf, (const uint8_t *)tag_string_base, str_length(tag_string_base));
+    json_append_escaped(buf, (const uint8_t *)tag->tag_string_base, str_length(tag->tag_string_base));
+
+    /* a user's string on a Logix differs from the default, the built-in STRING, only in these. */
+    if(entry->string && (entry->type & SPECIAL_TYPE_STRUCT) && entry->udt_id != LOGIX_STRING_STRUCT_HANDLE) {
+        json_append_text(buf, "&str_max_capacity=");
+        json_append_uint(buf, entry->string->str_max_capacity);
+        json_append_text(buf, "&str_pad_bytes=");
+        json_append_uint(buf, entry->string->str_pad_bytes);
+        json_append_text(buf, "&str_total_length=");
+        json_append_uint(buf, entry->string->str_total_length);
+    }
+
     json_append_text(buf, "&elem_count=");
     json_append_uint(buf, entry->read_count);
     json_append_text(buf, "&name=");
@@ -1080,7 +1119,7 @@ static int32_t parse_entry(const uint8_t *data, int32_t size, int32_t offset, sp
     entry->type = special_get_u16(raw + ENTRY_TYPE_OFFSET);
     entry->udt_id = entry->type & SPECIAL_TYPE_UDT_ID_MASK;
     entry->elem_size = special_get_u16(raw + ENTRY_ELEM_SIZE_OFFSET);
-    entry->num_dims = (uint16_t)((entry->type >> TYPE_DIMS_SHIFT) & TYPE_DIMS_MASK);
+    entry->num_dims = (uint16_t)((entry->type >> SPECIAL_TYPE_DIMS_SHIFT) & SPECIAL_TYPE_DIMS_MASK);
     entry->read_count = 1;
 
     for(uint16_t i = 0; i < entry->num_dims; i++) {

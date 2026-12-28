@@ -33,11 +33,13 @@
 
 /*
  * Shared by the special tags: the JSON writer for data_format=json and the names of the CIP
- * atomic types.  The Logix and Omron @tags and @udt/N tags all lay out their data the Logix way,
- * so one encoder per tag type serves both.
+ * atomic types.  The Logix and Omron tags of one kind lay out their data the same way, so one
+ * encoder per kind serves both.
  */
 
 #include <libplctag/lib/libplctag.h>
+#include <libplctag/protocols/ab/defs.h>
+#include <libplctag/protocols/ab/session.h>
 #include <libplctag/protocols/ab/special_common.h>
 #include <libplctag/protocols/ab/tag.h>
 #include <platform.h>
@@ -47,51 +49,62 @@
 
 #define JSON_FIRST_CAPACITY ((int32_t)256)
 
+#define CIP_STATUS_NO_PATH_DESTINATION ((uint8_t)0x05)
+#define CIP_STATUS_NO_OBJECT ((uint8_t)0x16)
+
 /* the first CIP atomic type with a name here, BOOL. */
 #define CIP_TYPE_FIRST_NAMED ((uint16_t)0xC1)
 
 /* the first of Omron's own types with a name here, ENUM. */
 #define OMRON_TYPE_FIRST_NAMED ((uint16_t)0x07)
 
+/* what an atomic type is called by the PLC and what it is in libplctag.h. */
+typedef struct {
+    const char *name;
+    plctag_type_t data_type;
+} type_names_t;
+
 static void json_append_bytes(json_buf_t *buf, const uint8_t *src, int32_t len);
 static bool json_reserve(json_buf_t *buf, int32_t len);
 static void json_append_escaped_byte(json_buf_t *buf, uint8_t c);
 static const char *type_kind(uint16_t type);
-static const char *atomic_type_name(uint16_t code);
+static const type_names_t *atomic_type(plc_type_t plc_type, uint16_t code);
+static plctag_type_t special_data_type(plc_type_t plc_type, uint16_t type, const tag_byte_order_t *string);
+static void json_append_string_layout(json_buf_t *buf, const tag_byte_order_t *string);
 
 
 /* the CIP elementary data types, CIP Vol. 1 C-6.1, from 0xC1. */
-static const char *const atomic_type_names[] = {
-    "BOOL",          /* 0xC1 */
-    "SINT",          /* 0xC2 */
-    "INT",           /* 0xC3 */
-    "DINT",          /* 0xC4 */
-    "LINT",          /* 0xC5 */
-    "USINT",         /* 0xC6 */
-    "UINT",          /* 0xC7 */
-    "UDINT",         /* 0xC8 */
-    "ULINT",         /* 0xC9 */
-    "REAL",          /* 0xCA */
-    "LREAL",         /* 0xCB */
-    "STIME",         /* 0xCC */
-    "DATE",          /* 0xCD */
-    "TIME_OF_DAY",   /* 0xCE */
-    "DATE_AND_TIME", /* 0xCF */
-    "STRING",        /* 0xD0 */
-    "BYTE",          /* 0xD1 */
-    "WORD",          /* 0xD2 */
-    "DWORD",         /* 0xD3 */
-    "LWORD",         /* 0xD4 */
-    "STRING2",       /* 0xD5 */
-    "FTIME",         /* 0xD6 */
-    "LTIME",         /* 0xD7 */
-    "ITIME",         /* 0xD8 */
-    "STRINGN",       /* 0xD9 */
-    "SHORT_STRING",  /* 0xDA */
-    "TIME",          /* 0xDB */
-    "EPATH",         /* 0xDC */
-    "ENGUNIT",       /* 0xDD */
-    "STRINGI",       /* 0xDE */
+static const type_names_t cip_types[] = {
+    {"BOOL", PLCTAG_TYPE_BOOL},               /* 0xC1 */
+    {"SINT", PLCTAG_TYPE_INT8},               /* 0xC2 */
+    {"INT", PLCTAG_TYPE_INT16},               /* 0xC3 */
+    {"DINT", PLCTAG_TYPE_INT32},              /* 0xC4 */
+    {"LINT", PLCTAG_TYPE_INT64},              /* 0xC5 */
+    {"USINT", PLCTAG_TYPE_UINT8},             /* 0xC6 */
+    {"UINT", PLCTAG_TYPE_UINT16},             /* 0xC7 */
+    {"UDINT", PLCTAG_TYPE_UINT32},            /* 0xC8 */
+    {"ULINT", PLCTAG_TYPE_UINT64},            /* 0xC9 */
+    {"REAL", PLCTAG_TYPE_FLOAT32},            /* 0xCA */
+    {"LREAL", PLCTAG_TYPE_FLOAT64},           /* 0xCB */
+    {"STIME", PLCTAG_TYPE_TIME},              /* 0xCC */
+    {"DATE", PLCTAG_TYPE_DATE},               /* 0xCD */
+    {"TIME_OF_DAY", PLCTAG_TYPE_TIME_OF_DAY}, /* 0xCE */
+    {"DATE_AND_TIME", PLCTAG_TYPE_DATE_TIME}, /* 0xCF */
+    {"STRING", PLCTAG_TYPE_STRING},           /* 0xD0 */
+    {"BYTE", PLCTAG_TYPE_UINT8},              /* 0xD1 */
+    {"WORD", PLCTAG_TYPE_UINT16},             /* 0xD2 */
+    {"DWORD", PLCTAG_TYPE_UINT32},            /* 0xD3 */
+    {"LWORD", PLCTAG_TYPE_UINT64},            /* 0xD4 */
+    {"STRING2", PLCTAG_TYPE_STRING},          /* 0xD5 */
+    {"FTIME", PLCTAG_TYPE_TIME},              /* 0xD6 */
+    {"LTIME", PLCTAG_TYPE_TIME},              /* 0xD7 */
+    {"ITIME", PLCTAG_TYPE_TIME},              /* 0xD8 */
+    {"STRINGN", PLCTAG_TYPE_STRING},          /* 0xD9 */
+    {"SHORT_STRING", PLCTAG_TYPE_STRING},     /* 0xDA */
+    {"TIME", PLCTAG_TYPE_TIME},               /* 0xDB */
+    {"EPATH", PLCTAG_TYPE_UNKNOWN},           /* 0xDC */
+    {"ENGUNIT", PLCTAG_TYPE_UNKNOWN},         /* 0xDD */
+    {"STRINGI", PLCTAG_TYPE_STRING},          /* 0xDE */
 };
 
 
@@ -99,13 +112,38 @@ static const char *const atomic_type_names[] = {
  * Omron's own types, from 0x07.  UNION is an assumption: it fits the variables of issue 466 that
  * overlay BOOL and WORD arrays, and Omron does not document the code.
  */
-static const char *const omron_type_names[] = {
-    "ENUM",          /* 0x07 */
-    "DATE",          /* 0x08 */
-    "TIME",          /* 0x09 */
-    "DATE_AND_TIME", /* 0x0A */
-    "TIME_OF_DAY",   /* 0x0B */
-    "UNION",         /* 0x0C */
+static const type_names_t omron_types[] = {
+    {"ENUM", PLCTAG_TYPE_INT32},              /* 0x07 */
+    {"DATE", PLCTAG_TYPE_DATE},               /* 0x08 */
+    {"TIME", PLCTAG_TYPE_TIME},               /* 0x09 */
+    {"DATE_AND_TIME", PLCTAG_TYPE_DATE_TIME}, /* 0x0A */
+    {"TIME_OF_DAY", PLCTAG_TYPE_TIME_OF_DAY}, /* 0x0B */
+    {"UNION", PLCTAG_TYPE_UNION},             /* 0x0C */
+};
+
+
+/* plctag_type_t without the prefix. */
+static const char *const data_type_names[] = {
+    [PLCTAG_TYPE_UNKNOWN] = "UNKNOWN",
+    [PLCTAG_TYPE_BOOL] = "BOOL",
+    [PLCTAG_TYPE_BOOL_ARRAY] = "BOOL_ARRAY",
+    [PLCTAG_TYPE_INT8] = "INT8",
+    [PLCTAG_TYPE_INT16] = "INT16",
+    [PLCTAG_TYPE_INT32] = "INT32",
+    [PLCTAG_TYPE_INT64] = "INT64",
+    [PLCTAG_TYPE_UINT8] = "UINT8",
+    [PLCTAG_TYPE_UINT16] = "UINT16",
+    [PLCTAG_TYPE_UINT32] = "UINT32",
+    [PLCTAG_TYPE_UINT64] = "UINT64",
+    [PLCTAG_TYPE_FLOAT32] = "FLOAT32",
+    [PLCTAG_TYPE_FLOAT64] = "FLOAT64",
+    [PLCTAG_TYPE_STRING] = "STRING",
+    [PLCTAG_TYPE_DATE] = "DATE",
+    [PLCTAG_TYPE_TIME] = "TIME",
+    [PLCTAG_TYPE_TIME_OF_DAY] = "TIME_OF_DAY",
+    [PLCTAG_TYPE_DATE_TIME] = "DATE_TIME",
+    [PLCTAG_TYPE_UDT] = "UDT",
+    [PLCTAG_TYPE_UNION] = "UNION",
 };
 
 
@@ -143,35 +181,88 @@ extern void json_append_uint(json_buf_t *buf, uint64_t value) {
 
 
 /*
- * A Logix symbol or member type: {"kind":"udt","udt_id":N} for a structure, otherwise
- * {"kind":"atomic","code":N,"name":"DINT"}, with a null name for a code not in the table.  The
- * kind is "system" for either when the system bit is set.  Dimension and array bits are ignored.
- * udt_id is passed on its own because the type has only 12 bits for it.
+ * {"kind":"udt","udt_id":N} for a structure, otherwise {"kind":"atomic","code":N,"name":"DINT"}, with a null name for a
+ * code not in the tables.  The kind is "system" for either when the system bit is set.
  */
-extern void json_append_type(json_buf_t *buf, uint16_t type, uint32_t udt_id) {
-    const char *name = atomic_type_name(type & SPECIAL_TYPE_ATOMIC_MASK);
+extern void json_append_type(json_buf_t *buf, plc_type_t plc_type, uint16_t type, uint32_t udt_id,
+                             const tag_byte_order_t *string) {
+    const type_names_t *atomic = atomic_type(plc_type, type & SPECIAL_TYPE_ATOMIC_MASK);
+    bool is_struct = (type & SPECIAL_TYPE_STRUCT) != 0;
+    plctag_type_t data_type = special_data_type(plc_type, type, string);
 
-    json_append_text(buf, "{\"kind\":\"");
+    json_append_text(buf, "\"type\":{\"kind\":\"");
     json_append_text(buf, type_kind(type));
 
-    if(type & SPECIAL_TYPE_STRUCT) {
+    if(is_struct) {
         json_append_text(buf, "\",\"udt_id\":");
         json_append_uint(buf, udt_id);
-        json_append_text(buf, "}");
+    } else {
+        json_append_text(buf, "\",\"code\":");
+        json_append_uint(buf, type & SPECIAL_TYPE_ATOMIC_MASK);
+        json_append_text(buf, ",\"name\":");
+
+        if(atomic) {
+            json_append_string(buf, (const uint8_t *)atomic->name, str_length(atomic->name));
+        } else {
+            json_append_text(buf, "null");
+        }
+    }
+
+    json_append_text(buf, "},\"data_type\":\"");
+    json_append_text(buf, data_type_names[data_type]);
+    json_append_text(buf, "\"");
+
+    if(is_struct) {
+        json_append_text(buf, ",\"udt_id\":");
+        json_append_uint(buf, udt_id);
+    }
+
+    json_append_text(buf, (type & SPECIAL_TYPE_SYSTEM) ? ",\"is_system\":true" : ",\"is_system\":false");
+
+    if(data_type == PLCTAG_TYPE_STRING) { json_append_string_layout(buf, string); }
+}
+
+
+/* the names are those of the tag attributes, so that an application can put them in a tag string. */
+static void json_append_string_layout(json_buf_t *buf, const tag_byte_order_t *string) {
+    if(!string) {
+        json_append_text(buf, ",\"string\":null");
         return;
     }
 
-    json_append_text(buf, "\",\"code\":");
-    json_append_uint(buf, type & SPECIAL_TYPE_ATOMIC_MASK);
-    json_append_text(buf, ",\"name\":");
+    json_append_text(buf, ",\"string\":{\"str_is_counted\":");
+    json_append_uint(buf, string->str_is_counted);
+    json_append_text(buf, ",\"str_count_word_bytes\":");
+    json_append_uint(buf, string->str_count_word_bytes);
+    json_append_text(buf, ",\"str_is_fixed_length\":");
+    json_append_uint(buf, string->str_is_fixed_length);
+    json_append_text(buf, ",\"str_is_zero_terminated\":");
+    json_append_uint(buf, string->str_is_zero_terminated);
+    json_append_text(buf, ",\"str_is_byte_swapped\":");
+    json_append_uint(buf, string->str_is_byte_swapped);
+    json_append_text(buf, ",\"str_max_capacity\":");
+    json_append_uint(buf, string->str_max_capacity);
+    json_append_text(buf, ",\"str_pad_bytes\":");
+    json_append_uint(buf, string->str_pad_bytes);
+    json_append_text(buf, ",\"str_total_length\":");
+    json_append_uint(buf, string->str_total_length);
+    json_append_text(buf, "}");
+}
 
-    if(name) {
-        json_append_string(buf, (const uint8_t *)name, str_length(name));
-    } else {
-        json_append_text(buf, "null");
+
+/* A structure is a string when its layout is known to be one.  A Logix has DWORD only for a BOOL array. */
+static plctag_type_t special_data_type(plc_type_t plc_type, uint16_t type, const tag_byte_order_t *string) {
+    const type_names_t *atomic = atomic_type(plc_type, type & SPECIAL_TYPE_ATOMIC_MASK);
+    uint16_t code = type & SPECIAL_TYPE_ATOMIC_MASK;
+    bool is_array = ((type >> SPECIAL_TYPE_DIMS_SHIFT) & SPECIAL_TYPE_DIMS_MASK) != 0;
+
+    if(type & SPECIAL_TYPE_STRUCT) { return string ? PLCTAG_TYPE_STRING : PLCTAG_TYPE_UDT; }
+
+    if(is_array && (code == SPECIAL_TYPE_BOOL || (code == AB_CIP_DATA_DWORD && plc_type == AB_PLC_LGX))) {
+        return PLCTAG_TYPE_BOOL_ARRAY;
     }
 
-    json_append_text(buf, "}");
+    return atomic ? atomic->data_type : PLCTAG_TYPE_UNKNOWN;
 }
 
 
@@ -195,6 +286,27 @@ extern uint16_t special_get_u16(const uint8_t *data) { return (uint16_t)(data[0]
 
 extern uint32_t special_get_u32(const uint8_t *data) {
     return (uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+}
+
+
+extern void special_put_u16(uint8_t *data, uint16_t value) {
+    data[0] = (uint8_t)(value & 0xFF);
+    data[1] = (uint8_t)(value >> 8);
+}
+
+
+extern void special_put_u32(uint8_t *data, uint32_t value) {
+    special_put_u16(data, (uint16_t)(value & 0xFFFF));
+    special_put_u16(data + 2, (uint16_t)(value >> 16));
+}
+
+
+extern bool special_is_missing_instance(ab_tag_p tag) {
+    cip_header *reply = (cip_header *)tag->req->data;
+
+    if(tag->req->request_size < (int)sizeof(*reply)) { return false; }
+
+    return reply->status == CIP_STATUS_NO_PATH_DESTINATION || reply->status == CIP_STATUS_NO_OBJECT;
 }
 
 
@@ -270,15 +382,17 @@ static const char *type_kind(uint16_t type) {
 }
 
 
-static const char *atomic_type_name(uint16_t code) {
-    size_t index = (size_t)(code - CIP_TYPE_FIRST_NAMED);
-    size_t omron_index = (size_t)(code - OMRON_TYPE_FIRST_NAMED);
+/* NULL for a code that is not in the tables. */
+static const type_names_t *atomic_type(plc_type_t plc_type, uint16_t code) {
+    const type_names_t *types = cip_types;
+    size_t count = sizeof(cip_types) / sizeof(cip_types[0]);
+    uint16_t first = CIP_TYPE_FIRST_NAMED;
 
-    if(code >= OMRON_TYPE_FIRST_NAMED && omron_index < sizeof(omron_type_names) / sizeof(omron_type_names[0])) {
-        return omron_type_names[omron_index];
+    if(plc_type == AB_PLC_OMRON_NJNX && code < CIP_TYPE_FIRST_NAMED) {
+        types = omron_types;
+        count = sizeof(omron_types) / sizeof(omron_types[0]);
+        first = OMRON_TYPE_FIRST_NAMED;
     }
 
-    if(code < CIP_TYPE_FIRST_NAMED || index >= sizeof(atomic_type_names) / sizeof(atomic_type_names[0])) { return NULL; }
-
-    return atomic_type_names[index];
+    return (code >= first && (size_t)(code - first) < count) ? &types[code - first] : NULL;
 }

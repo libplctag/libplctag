@@ -259,8 +259,7 @@ tag_byte_order_t omron_tag_byte_order = {.is_allocated = 0,
 #define OMRON_BOOL_SIZE (2)
 #define OMRON_MAX_STRING_SIZE (1986)
 
-/* the Logix STRING is a built-in UDT with this fixed handle: a 4-byte count, 82 characters and 2 pad bytes. */
-#define LOGIX_STRING_STRUCT_HANDLE ((uint16_t)0x0FCE)
+/* the Logix STRING: a 4-byte count, 82 characters and 2 pad bytes. */
 #define LOGIX_STRING_SIZE (88)
 #define CIP_DATA_TYPE_SHORT_STRING ((uint8_t)0xDA)
 
@@ -941,7 +940,7 @@ static int check_read_status(ab_tag_p tag) {
                     mem_copy(tag->encoded_type_info, data, tag->encoded_type_info_size);
 
                     /*
-                     * A BOOL array.  Rockwell sends it as DWORD with a 32-bit word per BOOL.  An Omron
+                     * A BOOL array.  Rockwell sends it as DWORD with 32 BOOLs in each.  An Omron
                      * sends a whole one as BOOL with the bits packed into 2-byte words, and elements
                      * read from an index as a byte each.  Up to 16 packed BOOLs look like one BOOL.
                      */

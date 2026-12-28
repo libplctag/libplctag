@@ -156,6 +156,7 @@ static const cip_service_t rockwell_symbol_services[] = {
 static const cip_service_t rockwell_template_services[] = {
     {CIP_SRV_GET_ATTRIBUTE_LIST, false, logix_template_get_attribute_list},
     {CIP_SRV_READ_NAMED_TAG, false, logix_template_read},
+    {CIP_SRV_LIST_TAGS, false, logix_list_templates},
 };
 
 static const cip_service_t omron_tag_name_server_services[] = {

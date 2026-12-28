@@ -32,8 +32,8 @@
  ***************************************************************************/
 
 /*
- * OMRON NJ/NX tag and UDT listing, @tags and @udt/N.  Omron has neither the Logix Symbol nor the
- * Template object, so both are built from Omron's own objects into the Logix layouts, and the
+ * OMRON NJ/NX tag and UDT listing, @tags, @udts and @udt/N.  Omron has neither the Logix Symbol nor
+ * the Template object, so they are built from Omron's own objects into the same layouts, and the
  * same decoding code reads either PLC's listing.  The wire formats follow aphyt
  * (aphyt/omron/n_series.py), which is known to work against NJ/NX hardware.
  *
@@ -88,7 +88,7 @@
 /* the largest request built here: Get Attributes All on a symbolic segment of a 255-byte name. */
 #define OMRON_MAX_REQUEST_SIZE (2 + 2 + 256)
 
-/* the Logix tag listing entry ahead of each name. */
+/* the Logix tag listing entry ahead of each name.  As the raw @tags data it is deprecated. */
 #define LIST_ENTRY_SIZE (22)
 #define LIST_ENTRY_TYPE_OFFSET (4)
 #define LIST_ENTRY_ELEM_SIZE_OFFSET (6)
@@ -104,13 +104,11 @@
 #define LIST_ENTRY_STARTS_OFFSET (30)
 #define LIST_ENTRY_JSON_SIZE (42)
 
-/* the Logix UDT header and member description. */
-#define UDT_HEADER_SIZE (14)
-#define UDT_MEMBER_SIZE (8)
+/* where the class attributes, Get Attributes All on instance 0, have the highest Variable Type Object instance. */
+#define VTO_CLASS_LAST_INSTANCE_OFFSET (8)
 
 #define LOGIX_TYPE_STRUCT ((uint16_t)0x8000)
 #define LOGIX_TYPE_SYSTEM ((uint16_t)0x1000)
-#define LOGIX_TYPE_ARRAY ((uint16_t)0x2000)
 #define LOGIX_TYPE_ID_MASK ((uint16_t)0x0FFF)
 
 /* one Variable Type Object instance, parsed. */
@@ -119,6 +117,7 @@ typedef struct {
     uint8_t type;
     uint8_t array_type;
     uint32_t elem_count;
+    uint16_t num_dims;
     uint16_t num_members;
     uint16_t crc;
     uint8_t *name;
@@ -135,8 +134,13 @@ static int32_t encode_udt_request(ab_tag_p tag, uint8_t *dest);
 static int decode_reply(ab_tag_p tag);
 static int decode_instance_list(ab_tag_p tag, uint8_t *data, int32_t data_size);
 static int decode_variable_attributes(ab_tag_p tag, uint8_t *data, int32_t data_size);
+static int decode_udt_reply(ab_tag_p tag, uint8_t *data, int32_t data_size, int rc);
+static int decode_udt_class(ab_tag_p tag, uint8_t *data, int32_t data_size);
+static int next_udt(ab_tag_p tag);
 static int decode_udt_header(ab_tag_p tag, omron_vto_t *vto);
 static int decode_udt_member(ab_tag_p tag, omron_vto_t *vto);
+static int finish_udt(ab_tag_p tag);
+static void record_to_logix_udt(ab_tag_p tag);
 static int parse_vto(uint8_t *data, int32_t data_size, omron_vto_t *vto);
 static int append_bytes(ab_tag_p tag, uint8_t *src, int32_t len);
 static void reset_read(ab_tag_p tag);
@@ -206,7 +210,11 @@ int omron_setup_listing_tag(ab_tag_p tag) {
 int omron_setup_udt_tag(ab_tag_p tag, const char *name) {
     int udt_id = 0;
 
-    if(str_to_int(name + str_length("@udt/"), &udt_id) != PLCTAG_STATUS_OK || udt_id < 1 || udt_id > UINT16_MAX) {
+    tag->all_udts = (str_cmp_i(name, "@udts") == 0);
+    if(tag->all_udts) { tag->data_format = AB_DATA_FORMAT_JSON; }
+
+    if(!tag->all_udts
+       && (str_to_int(name + str_length("@udt/"), &udt_id) != PLCTAG_STATUS_OK || udt_id < 1 || udt_id > UINT16_MAX)) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "UDT id in %s must be a number from 1 to 65535!", name);
         return PLCTAG_ERR_BAD_PARAM;
     }
@@ -382,7 +390,7 @@ static int32_t encode_listing_request(ab_tag_p tag, uint8_t *dest) {
 }
 
 
-/* Get Attributes All on Variable Type Object instance N, the UDT or one of its members. */
+/* Get Attributes All on Variable Type Object instance N, the UDT or one of its members.  @udts starts at 0, the class. */
 static int32_t encode_udt_request(ab_tag_p tag, uint8_t *dest) {
     uint16_t instance = (tag->udt_get_fields == 0) ? tag->udt_id : (uint16_t)tag->next_id;
 
@@ -406,23 +414,21 @@ static int decode_reply(ab_tag_p tag) {
     int32_t data_size = (int32_t)(data_end - data);
     bool is_udt = (tag->elem_type == AB_TYPE_TAG_UDT);
     uint8_t service = (is_udt || tag->udt_get_fields == OMRON_LIST_TYPES) ? OMRON_SVC_GET_ATTRIBUTES_ALL : OMRON_SVC_GET_INSTANCE_LIST;
-    omron_vto_t vto;
     int rc = PLCTAG_STATUS_OK;
 
     if(data_size < 0) { return PLCTAG_ERR_TOO_SMALL; }
 
+    /* the PLC has gaps between its type instances. */
+    if(tag->all_udts && tag->udt_id > 0 && tag->udt_get_fields == 0 && special_is_missing_instance(tag)) { return next_udt(tag); }
+
     rc = cip_check_reply(tag->tag_id, tag->req->data, data_end, service, NULL);
+
+    if(is_udt) { return decode_udt_reply(tag, data, data_size, rc); }
+
     if(rc != PLCTAG_STATUS_OK) { return rc; }
 
-    if(!is_udt) {
-        return (tag->udt_get_fields == OMRON_LIST_TYPES) ? decode_variable_attributes(tag, data, data_size)
-                                                         : decode_instance_list(tag, data, data_size);
-    }
-
-    rc = parse_vto(data, data_size, &vto);
-    if(rc != PLCTAG_STATUS_OK) { return rc; }
-
-    return (tag->udt_get_fields == 0) ? decode_udt_header(tag, &vto) : decode_udt_member(tag, &vto);
+    return (tag->udt_get_fields == OMRON_LIST_TYPES) ? decode_variable_attributes(tag, data, data_size)
+                                                     : decode_instance_list(tag, data, data_size);
 }
 
 
@@ -568,15 +574,79 @@ static int decode_variable_attributes(ab_tag_p tag, uint8_t *data, int32_t data_
 
 
 /*
- * @udt/N
+ * @udts and @udt/N
  *
  * Get Attributes All on Variable Type Object instance N gives the UDT's size, member count,
  * CRC, name and first member.  Each member's own instance gives its type, size, name and the
  * next member.  tag->udt_get_fields counts the members read, tag->next_id is the next member's
  * instance and tag->offset the byte offset the next member lands at.
+ *
+ * @udts tries every instance, tag->udt_id, up to the last one that the class gives.  Instances are UDTs, their
+ * members, and types that are not structures.  A member that is a structure has no members of its own but
+ * points at the structure's instance, so only a UDT is a structure with members.
  */
+static int decode_udt_reply(ab_tag_p tag, uint8_t *data, int32_t data_size, int rc) {
+    omron_vto_t vto;
+
+    if(rc == PLCTAG_STATUS_OK && tag->udt_id == 0) { return decode_udt_class(tag, data, data_size); }
+
+    if(rc == PLCTAG_STATUS_OK) { rc = parse_vto(data, data_size, &vto); }
+
+    if(rc == PLCTAG_STATUS_OK && tag->all_udts && tag->udt_get_fields == 0
+       && (vto.type != OMRON_TYPE_STRUCT || vto.num_members == 0)) {
+        return next_udt(tag);
+    }
+
+    if(rc == PLCTAG_STATUS_OK) { rc = (tag->udt_get_fields == 0) ? decode_udt_header(tag, &vto) : decode_udt_member(tag, &vto); }
+
+    if(!tag->all_udts || tag->udt_id == 0 || rc == PLCTAG_STATUS_PENDING) { return rc; }
+
+    if(rc == PLCTAG_ERR_UNSUPPORTED || rc == PLCTAG_ERR_NO_MEM || rc == PLCTAG_ERR_TOO_LARGE) { return rc; }
+
+    /* one bad UDT must not hide the rest. */
+    if(rc != PLCTAG_STATUS_OK) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
+               "Leaving out a UDT: reading it stopped after type instance %u with error %s!", (unsigned int)tag->udt_id,
+               plc_tag_decode_error(rc));
+    }
+
+    return next_udt(tag);
+}
+
+
+/* the class: revision, the highest instance and the number of instances (2 each), 0xFFFF, and both again (4 each). */
+static int decode_udt_class(ab_tag_p tag, uint8_t *data, int32_t data_size) {
+    if(data_size < VTO_CLASS_LAST_INSTANCE_OFFSET + 4) { return PLCTAG_ERR_TOO_SMALL; }
+
+    tag->last_udt_id = special_get_u32(data + VTO_CLASS_LAST_INSTANCE_OFFSET);
+
+    /* the requests carry 16-bit instances. */
+    if(tag->last_udt_id > OMRON_MAX_INSTANCE) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "The last type instance is %u, past instance %u!",
+               (unsigned int)tag->last_udt_id, (unsigned int)OMRON_MAX_INSTANCE);
+        return PLCTAG_ERR_BAD_REPLY;
+    }
+
+    return next_udt(tag);
+}
+
+
+/* @udts: go on to the next instance, dropping what is left of a UDT that failed.  OK when there are no more. */
+static int next_udt(ab_tag_p tag) {
+    tag->size = (int)tag->udt_start;
+    tag->udt_get_fields = 0;
+    tag->offset = 0;
+
+    if(tag->udt_id >= tag->last_udt_id) { return PLCTAG_STATUS_OK; }
+
+    tag->udt_id++;
+
+    return PLCTAG_STATUS_PENDING;
+}
+
+
 static int decode_udt_header(ab_tag_p tag, omron_vto_t *vto) {
-    uint8_t header[UDT_HEADER_SIZE] = {0};
+    uint8_t header[UDT_RECORD_HEADER_SIZE] = {0};
     uint8_t zero = 0;
     int rc = PLCTAG_STATUS_OK;
 
@@ -593,17 +663,14 @@ static int decode_udt_header(ab_tag_p tag, omron_vto_t *vto) {
         return PLCTAG_ERR_BAD_REPLY;
     }
 
-    header[0] = (uint8_t)(tag->udt_id & 0xFF);
-    header[1] = (uint8_t)(tag->udt_id >> 8);
-    for(int32_t i = 0; i < 4; i++) { header[6 + i] = (uint8_t)(vto->size >> (8 * i)); }
-    header[10] = (uint8_t)(vto->num_members & 0xFF);
-    header[11] = (uint8_t)(vto->num_members >> 8);
-    header[12] = (uint8_t)(vto->crc & 0xFF);
-    header[13] = (uint8_t)(vto->crc >> 8);
+    special_put_u32(header + UDT_RECORD_ID_OFFSET, tag->udt_id);
+    special_put_u32(header + UDT_RECORD_INSTANCE_SIZE_OFFSET, vto->size);
+    special_put_u16(header + UDT_RECORD_NUM_MEMBERS_OFFSET, vto->num_members);
+    special_put_u16(header + UDT_RECORD_HANDLE_OFFSET, vto->crc);
 
     /* the header, room for each member's description, then the name. */
-    rc = append_bytes(tag, header, UDT_HEADER_SIZE);
-    if(rc == PLCTAG_STATUS_OK) { rc = append_bytes(tag, NULL, vto->num_members * UDT_MEMBER_SIZE); }
+    rc = append_bytes(tag, header, UDT_RECORD_HEADER_SIZE);
+    if(rc == PLCTAG_STATUS_OK) { rc = append_bytes(tag, NULL, vto->num_members * UDT_RECORD_MEMBER_SIZE); }
     if(rc == PLCTAG_STATUS_OK) { rc = append_bytes(tag, vto->name, vto->name_len); }
     if(rc == PLCTAG_STATUS_OK) { rc = append_bytes(tag, &zero, 1); }
     if(rc != PLCTAG_STATUS_OK) { return rc; }
@@ -614,11 +681,7 @@ static int decode_udt_header(ab_tag_p tag, omron_vto_t *vto) {
 
     if(vto->num_members > 0 && vto->nesting_id != 0) { return PLCTAG_STATUS_PENDING; }
 
-    tag->elem_count = 1;
-    tag->elem_size = tag->size;
-    tag->udt_get_fields = 0;
-
-    return PLCTAG_STATUS_OK;
+    return finish_udt(tag);
 }
 
 
@@ -627,15 +690,15 @@ static int decode_udt_header(ab_tag_p tag, omron_vto_t *vto) {
  * an atomic member at a multiple of its own size, anything else at an even offset.
  */
 static int decode_udt_member(ab_tag_p tag, omron_vto_t *vto) {
-    uint16_t num_members = (uint16_t)(tag->data[10] | (tag->data[11] << 8));
+    uint16_t num_members = special_get_u16(tag->data + tag->udt_start + UDT_RECORD_NUM_MEMBERS_OFFSET);
     uint8_t *desc = NULL;
     uint8_t elem_type = (vto->type == OMRON_TYPE_ARRAY) ? vto->array_type : vto->type;
     uint32_t count = (vto->type == OMRON_TYPE_ARRAY) ? vto->elem_count : 0;
+    uint32_t udt_id = 0;
     uint16_t logix_type = elem_type;
     uint32_t align = 2;
     uint32_t offset = (uint32_t)tag->offset;
     uint32_t total_size = 0;
-    uint32_t words = 0;
     uint8_t zero = 0;
     int rc = PLCTAG_STATUS_OK;
 
@@ -651,27 +714,30 @@ static int decode_udt_member(ab_tag_p tag, omron_vto_t *vto) {
     }
 
     if(elem_type == OMRON_TYPE_STRUCT || elem_type == OMRON_TYPE_ABBREV_STRUCT) {
-        logix_type = (uint16_t)(LOGIX_TYPE_STRUCT | (vto->nesting_id & LOGIX_TYPE_ID_MASK));
+        udt_id = vto->nesting_id;
+        logix_type = (uint16_t)(LOGIX_TYPE_STRUCT | (udt_id & LOGIX_TYPE_ID_MASK));
     } else if(vto->size == 1 || vto->size == 2 || vto->size == 4 || vto->size == 8) {
         align = vto->size;
     }
 
-    if(count > 0) { logix_type = (uint16_t)(logix_type | LOGIX_TYPE_ARRAY); }
+    if(count > 0) { logix_type = (uint16_t)(logix_type | (vto->num_dims << SPECIAL_TYPE_DIMS_SHIFT)); }
 
     offset = (offset + align - 1) / align * align;
     total_size = vto->size * (count > 0 ? count : 1);
 
-    desc = tag->data + UDT_HEADER_SIZE + ((int32_t)(tag->udt_get_fields - 1) * UDT_MEMBER_SIZE);
-    desc[0] = (uint8_t)(count & 0xFF);
-    desc[1] = (uint8_t)((count >> 8) & 0xFF);
-    desc[2] = (uint8_t)(logix_type & 0xFF);
-    desc[3] = (uint8_t)(logix_type >> 8);
-    for(int32_t i = 0; i < 4; i++) { desc[4 + i] = (uint8_t)(offset >> (8 * i)); }
+    desc = tag->data + tag->udt_start + UDT_RECORD_HEADER_SIZE + ((int32_t)(tag->udt_get_fields - 1) * UDT_RECORD_MEMBER_SIZE);
+    special_put_u16(desc, logix_type);
+    special_put_u32(desc + UDT_RECORD_MEMBER_UDT_ID_OFFSET, udt_id);
+    special_put_u32(desc + UDT_RECORD_MEMBER_COUNT_OFFSET, count);
+    special_put_u32(desc + UDT_RECORD_MEMBER_OFFSET_OFFSET, offset);
 
     /* desc points into tag->data, which these appends may move. */
     rc = append_bytes(tag, vto->name, vto->name_len);
     if(rc == PLCTAG_STATUS_OK) { rc = append_bytes(tag, &zero, 1); }
     if(rc != PLCTAG_STATUS_OK) { return rc; }
+
+    /* @udts need not try an instance that the chain of next instances has shown to be a member. */
+    if(tag->all_udts && tag->next_id == (uint32_t)tag->udt_id + 1) { tag->udt_id++; }
 
     tag->offset = (int)(offset + total_size);
     tag->next_id = vto->next_id;
@@ -681,17 +747,84 @@ static int decode_udt_member(ab_tag_p tag, omron_vto_t *vto) {
         return PLCTAG_STATUS_PENDING;
     }
 
-    /* the member description size, in the Logix formula's 32-bit words: bytes = 4 * words - 23. */
-    words = ((uint32_t)(tag->size - UDT_HEADER_SIZE) + 23 + 3) / 4;
-    for(int32_t i = 0; i < 4; i++) { tag->data[2 + i] = (uint8_t)(words >> (8 * i)); }
+    return finish_udt(tag);
+}
 
-    tag->elem_count = 1;
-    tag->elem_size = tag->size;
+
+/* the UDT's members are all in. */
+static int finish_udt(ab_tag_p tag) {
+    int rc = PLCTAG_STATUS_OK;
+
     tag->udt_get_fields = 0;
     tag->offset = 0;
     tag->next_id = 0;
 
+    if(tag->data_format == AB_DATA_FORMAT_RAW) {
+        record_to_logix_udt(tag);
+    } else {
+        rc = append_bytes(tag, NULL, -(tag->size - tag->udt_start) & 3);
+        if(rc != PLCTAG_STATUS_OK) { return rc; }
+
+        special_put_u32(tag->data + tag->udt_start, (uint32_t)(tag->size - tag->udt_start));
+    }
+
+    if(tag->all_udts) {
+        tag->udt_start = (int32_t)tag->size;
+        tag->elem_count++;
+    } else {
+        tag->elem_count = 1;
+        tag->elem_size = tag->size;
+    }
+
     return PLCTAG_STATUS_OK;
+}
+
+
+/*
+ * The raw @udt/N, which is deprecated, returns the Logix layout.  It is smaller, so the record is
+ * rewritten in place from the front.
+ */
+static void record_to_logix_udt(ab_tag_p tag) {
+    uint8_t *data = tag->data;
+    uint32_t udt_id = special_get_u32(data + UDT_RECORD_ID_OFFSET);
+    uint32_t instance_size = special_get_u32(data + UDT_RECORD_INSTANCE_SIZE_OFFSET);
+    uint16_t num_members = special_get_u16(data + UDT_RECORD_NUM_MEMBERS_OFFSET);
+    uint16_t handle = special_get_u16(data + UDT_RECORD_HANDLE_OFFSET);
+    int32_t names = UDT_RECORD_HEADER_SIZE + ((int32_t)num_members * UDT_RECORD_MEMBER_SIZE);
+    int32_t def_size = ((int32_t)num_members * UDT_MEMBER_SIZE) + ((int32_t)tag->size - names);
+
+    /* the member description size, in the Logix formula's 32-bit words: bytes = 4 * words - 23. */
+    special_put_u16(data, (uint16_t)udt_id);
+    special_put_u32(data + UDT_HEADER_WORDS_OFFSET, ((uint32_t)def_size + 23 + 3) / 4);
+    special_put_u32(data + UDT_HEADER_SIZE_OFFSET, instance_size);
+    special_put_u16(data + UDT_HEADER_MEMBERS_OFFSET, num_members);
+    special_put_u16(data + UDT_HEADER_HANDLE_OFFSET, handle);
+
+    for(int32_t i = 0; i < num_members; i++) {
+        const uint8_t *src = data + UDT_RECORD_HEADER_SIZE + (i * UDT_RECORD_MEMBER_SIZE);
+        uint8_t *dest = data + UDT_HEADER_SIZE + (i * UDT_MEMBER_SIZE);
+        uint16_t type = special_get_u16(src);
+        uint32_t nested_id = special_get_u32(src + UDT_RECORD_MEMBER_UDT_ID_OFFSET);
+        uint32_t count = special_get_u32(src + UDT_RECORD_MEMBER_COUNT_OFFSET);
+        uint32_t offset = special_get_u32(src + UDT_RECORD_MEMBER_OFFSET_OFFSET);
+
+        if(nested_id > LOGIX_TYPE_ID_MASK || count > UINT16_MAX) {
+            pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
+                   "Member %d of UDT %u has type %u and %u elements, which the raw @udt/N cannot hold!  Use data_format=json.",
+                   (int)i, (unsigned int)udt_id, (unsigned int)nested_id, (unsigned int)count);
+        }
+
+        /* the layout only has a bit for an array, not the number of dimensions. */
+        type = (uint16_t)(type & ~(SPECIAL_TYPE_DIMS_MASK << SPECIAL_TYPE_DIMS_SHIFT));
+        if(count > 0) { type = (uint16_t)(type | (1 << SPECIAL_TYPE_DIMS_SHIFT)); }
+
+        special_put_u16(dest, (uint16_t)(count & UINT16_MAX));
+        special_put_u16(dest + UDT_MEMBER_TYPE_OFFSET, type);
+        special_put_u32(dest + UDT_MEMBER_OFFSET_OFFSET, offset);
+    }
+
+    mem_move(data + UDT_HEADER_SIZE + ((int32_t)num_members * UDT_MEMBER_SIZE), data + names, (int)(tag->size - names));
+    tag->size = (int)(UDT_HEADER_SIZE + def_size);
 }
 
 
@@ -716,6 +849,7 @@ static int parse_vto(uint8_t *data, int32_t data_size, omron_vto_t *vto) {
     vto->size = special_get_u32(data);
     vto->type = data[5];
     vto->array_type = data[6];
+    vto->num_dims = (uint16_t)dims;
     vto->elem_count = 1;
     for(int32_t i = 0; i < dims; i++) { vto->elem_count *= special_get_u32(data + 8 + (4 * i)); }
     vto->num_members = (uint16_t)(data[8 + base] | (data[9 + base] << 8));
@@ -763,6 +897,8 @@ static void reset_read(ab_tag_p tag) {
     tag->offset = 0;
     tag->size = 0;
     tag->elem_count = 0;
+    tag->udt_start = 0;
+    if(tag->all_udts) { tag->udt_id = 0; }
 }
 
 
@@ -771,9 +907,9 @@ static int32_t list_entry_size(ab_tag_p tag) {
 }
 
 
-/* the UDT data is laid out as the Logix one, so its JSON encoder serves here too. */
+/* both PLCs' UDTs make the same records, so one JSON encoder serves both. */
 static int encode_result(ab_tag_p tag) {
-    return (tag->elem_type == AB_TYPE_TAG_UDT) ? special_udt_to_json(tag) : listing_to_json(tag);
+    return (tag->elem_type == AB_TYPE_TAG_UDT) ? udt_records_to_json(tag) : listing_to_json(tag);
 }
 
 
@@ -787,6 +923,7 @@ static int listing_to_json(ab_tag_p tag) {
     for(int32_t offset = 0; offset < tag->size;) {
         uint8_t *raw = tag->data + offset;
         special_tag_entry_t entry = {0};
+        tag_byte_order_t layout = {0};
 
         entry.name = raw + LIST_ENTRY_JSON_SIZE;
         entry.name_len = raw[LIST_ENTRY_NAME_LEN_OFFSET];
@@ -804,7 +941,9 @@ static int listing_to_json(ab_tag_p tag) {
         /* an NJ/NX refuses more than one element of a variable read by name, and sends the whole array for one. */
         entry.read_count = 1;
 
-        special_tags_json_append(&buf, tag->tag_string_base, &entry, offset == 0);
+        if(find_string_layout(tag, entry.type, entry.udt_id, entry.elem_size, false, &layout)) { entry.string = &layout; }
+
+        special_tags_json_append(&buf, tag, &entry, offset == 0);
         offset += LIST_ENTRY_JSON_SIZE + entry.name_len;
     }
 

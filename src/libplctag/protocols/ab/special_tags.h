@@ -49,6 +49,9 @@ extern int special_tags_set_tag_string_base(ab_tag_p tag, attr attribs);
 /* with data_format=json, rewrite a finished @tags read as JSON; nothing to do otherwise. */
 extern int special_tags_to_json(ab_tag_p tag);
 
+/* the lowest UDT ID after tag->udt_id that a listed tag has and that might be a string, 0 if there is none. */
+extern uint32_t special_tags_next_string_udt(ab_tag_p tag);
+
 /* what the JSON says about one listed tag. */
 typedef struct {
     const uint8_t *name;
@@ -56,6 +59,7 @@ typedef struct {
     uint32_t instance_id;
     uint32_t udt_id;
     uint32_t elem_size;
+    const tag_byte_order_t *string; /* the layout of a string, NULL if it is not one or it is not known. */
     uint32_t dims[3];
     uint32_t dim_starts[3];
     uint64_t read_count; /* the elem_count that reads the whole tag by name. */
@@ -65,5 +69,5 @@ typedef struct {
 
 /* the JSON around the entries, and one entry; first is true for the first of the list. */
 extern void special_tags_json_start(json_buf_t *buf);
-extern void special_tags_json_append(json_buf_t *buf, const char *tag_string_base, const special_tag_entry_t *entry, bool first);
+extern void special_tags_json_append(json_buf_t *buf, ab_tag_p tag, const special_tag_entry_t *entry, bool first);
 extern int special_tags_json_finish(ab_tag_p tag, json_buf_t *buf);

@@ -34,6 +34,7 @@
  ***************************************************************************/
 
 #include <libplctag/protocols/ab/tag.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 /* Logix symbol type bits, which the Omron listing tags fill in too. */
@@ -41,6 +42,11 @@
 #define SPECIAL_TYPE_SYSTEM ((uint16_t)0x1000)
 #define SPECIAL_TYPE_UDT_ID_MASK ((uint16_t)0x0FFF)
 #define SPECIAL_TYPE_ATOMIC_MASK ((uint16_t)0x00FF)
+#define SPECIAL_TYPE_DIMS_SHIFT (13)
+#define SPECIAL_TYPE_DIMS_MASK ((uint16_t)0x3)
+#define SPECIAL_TYPE_BOOL ((uint16_t)0xC1)
+#define SPECIAL_TYPE_SINT ((uint16_t)0xC2)
+#define SPECIAL_TYPE_DINT ((uint16_t)0xC4)
 
 /*
  * JSON text built up in a growing buffer.  The first error sticks in rc and every later append
@@ -57,9 +63,20 @@ extern void json_append_text(json_buf_t *buf, const char *text);
 extern void json_append_string(json_buf_t *buf, const uint8_t *str, int32_t len);
 extern void json_append_escaped(json_buf_t *buf, const uint8_t *str, int32_t len);
 extern void json_append_uint(json_buf_t *buf, uint64_t value);
-extern void json_append_type(json_buf_t *buf, uint16_t type, uint32_t udt_id);
+
+/*
+ * "type", which is deprecated, then "data_type" and what goes with it.  string is the layout of a string, NULL when it
+ * is not one or its layout is not known.  udt_id is passed on its own because the type has only 12 bits for it.
+ */
+extern void json_append_type(json_buf_t *buf, plc_type_t plc_type, uint16_t type, uint32_t udt_id,
+                             const tag_byte_order_t *string);
 extern int32_t json_replace_tag_data(ab_tag_p tag, json_buf_t *buf);
 
-/* little-endian reads from a listing or UDT buffer; the caller checks the bounds. */
+/* little-endian reads and writes in a listing or UDT buffer; the caller checks the bounds. */
 extern uint16_t special_get_u16(const uint8_t *data);
 extern uint32_t special_get_u32(const uint8_t *data);
+extern void special_put_u16(uint8_t *data, uint16_t value);
+extern void special_put_u32(uint8_t *data, uint32_t value);
+
+/* whether the reply in tag->req says that the PLC has no such instance. */
+extern bool special_is_missing_instance(ab_tag_p tag);

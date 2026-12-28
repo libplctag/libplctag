@@ -100,11 +100,11 @@ Thanks to our $25+/month sponsors:
   - read/write 8, 16, 32, and 64-bit signed and unsigned integers.
   - read/write single bits/booleans.
   - read/write 32-bit and 64-bit IEEE format (little endian) floating point.
-  - raw support for user-defined structures (you need to pull out the data piece by piece).  UDT definitions can be read with `@udt/N`, as raw data or as JSON.
+  - raw support for user-defined structures (you need to pull out the data piece by piece).  UDT definitions can be read as JSON with `@udts` (all of them) or `@udt/N`, which also has raw data (deprecated).
   - read/write arrays of the above.
   - multiple-request support per packet.
   - packet size negotiation with newer firmware (version 20+) and hardware.
-  - tag listing, both controller and program tags, as raw data or as JSON (`data_format=json`).
+  - tag listing, both controller and program tags, as JSON (`data_format=json`) or as raw data (deprecated).
 - support for Rockwell/Allen-Bradley Micro 850 PLCs.
   - Support as for ControlLogix where possible.
 - support for older Rockwell/Allen-Bradley such as PLC-5 PLCs (Ethernet upgraded to support Ethernet/IP), SLC 500 and MicroLogix with Ethernet via CIP.

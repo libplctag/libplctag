@@ -67,7 +67,10 @@ typedef enum {
     AB_TYPE_TAG_IDENTITY /* CIP Identity Object data */
 } elem_type_t;
 
-/* how a @tags or @udt/N tag lays out its data: the PLC's listing bytes, or JSON. */
+/*
+ * How a @tags, @udts or @udt/N tag lays out its data.  Raw is binary and deprecated, though still the default of @tags
+ * and @udt/N.  A new special tag gives only JSON, as @udts does.
+ */
 typedef enum { AB_DATA_FORMAT_RAW, AB_DATA_FORMAT_JSON } ab_data_format_t;
 
 
@@ -126,6 +129,29 @@ struct ab_tag_t {
     /* used for UDT tags. */
     uint16_t udt_get_fields;
     uint16_t udt_id;
+
+    /*
+     * @udts reads every UDT in one go: udt_id goes up to last_udt_id, and the UDT being read starts
+     * at udt_start in the data, after the finished ones.  udt_start stays 0 for N itself in @udt/N.
+     */
+    bool all_udts;
+    uint32_t last_udt_id;
+    int32_t udt_start;
+
+    /*
+     * @udts on Rockwell: the PLC's list of UDT IDs, 2 bytes each and in order, takes this much of the start
+     * of the data.  0 if it gave no list; then every ID is tried.
+     */
+    int32_t udt_ids_size;
+
+    /* the N of a Logix @udt/N; udt_id goes on to other UDTs. */
+    uint16_t asked_udt_id;
+
+    /*
+     * JSON @tags and @udt/N on Logix: once the PLC's answer is in, the UDTs it refers to are read to find
+     * the strings.  They start here in the data, after the answer.  0 before that.
+     */
+    int32_t string_udts;
 
     /* data_format, set at create. */
     ab_data_format_t data_format;

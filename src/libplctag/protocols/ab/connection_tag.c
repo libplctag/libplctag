@@ -161,7 +161,7 @@ extern plc_tag_p ab_connection_tag_create(attr attribs,
     }
 
     if(attr_get_str(attribs, "data_format", NULL)) {
-        pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_WARN, 0, "Ignoring data_format: only @tags and @udt/N tags have it.");
+        pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_WARN, 0, "Ignoring data_format: only @tags, @udts and @udt/N tags have it.");
     }
 
     /* get a session */

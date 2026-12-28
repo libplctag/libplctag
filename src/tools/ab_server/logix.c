@@ -172,6 +172,65 @@ byte_slice_t logix_list_tags(cip_request_t *req, byte_slice_t out, plc_s *plc) {
 
 
 /*
+ * Get Instance Attribute List (0x55) on the Template object, from the path's instance on.  Each entry is
+ * the instance (4), then the attributes asked for: 1 structure handle (2), 2 member count (2).  Not known
+ * for a Micro800, so it refuses.
+ */
+byte_slice_t logix_list_templates(cip_request_t *req, byte_slice_t out, plc_s *plc) {
+    uint16_t attr_count = 0;
+    uint16_t attrs[2] = {0};
+    uint32_t listed = 0;
+    bool more = false;
+    byte_slice_t in = req->payload;
+    byte_slice_t header = {0};
+    byte_slice_t entries = {0};
+
+    if(plc->plc_type != PLC_CONTROL_LOGIX) {
+        log_info("This PLC does not list its templates!");
+        return cip_write_reply_header(out, req->service, CIP_ERR_UNSUPPORTED, false, 0);
+    }
+
+    in = byte_slice_read_u16_le(in, &attr_count);
+    in = byte_slice_read_u16_le(in, &attrs[0]);
+    in = byte_slice_read_u16_le(in, &attrs[1]);
+    in = byte_slice_end(in);
+    if(byte_slice_has_error(in)) { return cip_write_reply_header(out, req->service, cip_input_status(in), false, 0); }
+
+    if(attr_count != 2 || attrs[0] < 1 || attrs[0] > 2 || attrs[1] < 1 || attrs[1] > 2) {
+        log_info("Template listing needs attributes 1 and 2!");
+        return cip_write_reply_header(out, req->service, CIP_ERR_ATTRIBUTE_NOT_SUPPORTED, false, 0);
+    }
+
+    entries = byte_slice_take(out, (int32_t)CIP_RESPONSE_HEADER_SIZE, &header);
+
+    for(uint32_t id = req->instance; id <= SYMBOL_TYPE_TEMPLATE_MASK && !more; id++) {
+        uint16_t handle = 0;
+        udt_def_s *udt = find_template(plc, id, &handle);
+        byte_slice_t trial = entries;
+
+        if(!udt) { continue; }
+
+        trial = byte_slice_write_u32_le(trial, id);
+        trial = byte_slice_write_u16_le(trial, (attrs[0] == 1) ? handle : (uint16_t)udt->num_members);
+        trial = byte_slice_write_u16_le(trial, (attrs[1] == 1) ? handle : (uint16_t)udt->num_members);
+
+        if(byte_slice_has_error(trial)) {
+            more = true;
+        } else {
+            entries = trial;
+            listed++;
+        }
+    }
+
+    log_info("Template listing from instance %u: %u templates, more %d.", req->instance, listed, (int)more);
+
+    cip_write_reply_header(header, req->service, more ? CIP_ERR_FRAG : CIP_OK, false, 0);
+
+    return entries;
+}
+
+
+/*
  * Get Attribute List (0x03) on a template.  Request: count (2), attribute IDs (2 each).  Reply:
  * count (2), then per attribute its ID (2), status (2) and value: 1 structure handle (2),
  * 2 member count (2), 4 definition size in 32-bit words (4), 5 structure size in bytes (4).
@@ -285,8 +344,9 @@ byte_slice_t logix_template_read(cip_request_t *req, byte_slice_t out, plc_s *pl
 
 
 /* the dimensions a listing reports; NAME:TYPE[1] stands for a scalar. */
+/* one element is a scalar, except that a DWORD is always from a BOOL array: BOOL[32] is one. */
 static uint16_t num_dims(tag_def_s *tag) {
-    if(tag->num_dimensions == 1 && tag->dimensions[0] == 1) { return 0; }
+    if(tag->num_dimensions == 1 && tag->dimensions[0] == 1 && tag->tag_type != TAG_CIP_TYPE_DWORD) { return 0; }
 
     return (uint16_t)tag->num_dimensions;
 }

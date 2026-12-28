@@ -470,7 +470,7 @@ plc_tag_p mb_tag_create(attr attribs, void (*tag_callback_func)(int32_t tag_id, 
     }
 
     if(attr_get_str(attribs, "data_format", NULL)) {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Ignoring data_format: only @tags and @udt/N tags have it.");
+        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Ignoring data_format: only @tags, @udts and @udt/N tags have it.");
     }
 
     tag->can_auto_destroy = 1;
@@ -4570,7 +4570,7 @@ static plc_tag_p mb_connection_tag_create(attr attribs,
     }
 
     if(attr_get_str(attribs, "data_format", NULL)) {
-        pdebug(DEBUG_MODULE_MB_CONNECTION, DEBUG_WARN, 0, "Ignoring data_format: only @tags and @udt/N tags have it.");
+        pdebug(DEBUG_MODULE_MB_CONNECTION, DEBUG_WARN, 0, "Ignoring data_format: only @tags, @udts and @udt/N tags have it.");
     }
 
     bool plc_is_new = false;

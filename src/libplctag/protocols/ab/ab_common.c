@@ -634,8 +634,8 @@ int finish_tag_create_unsafe(ab_tag_p tag, attr attribs, bool sized) {
         return PLCTAG_ERR_BAD_PARAM;
     }
 
-    /* @udt reads its definition at create, so a UDT the PLC does not have fails the create. */
-    if((!tag->special_tag || tag->elem_type == AB_TYPE_TAG_UDT) && tag->vtable->read && tag->first_read) {
+    /* @udt/N reads its definition at create, so a UDT the PLC does not have fails the create. */
+    if((!tag->special_tag || (tag->elem_type == AB_TYPE_TAG_UDT && !tag->all_udts)) && tag->vtable->read && tag->first_read) {
         pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_DETAIL, 0, "Kicking off initial read.");
         tag->read_in_flight = 1;
 
@@ -656,7 +656,10 @@ int finish_tag_create_unsafe(ab_tag_p tag, attr attribs, bool sized) {
 }
 
 
-/* data_format is raw or json, and only @tags and @udt/N take it.  Any other tag ignores it. */
+/*
+ * data_format is json, or raw, which is deprecated and still the default.  Only @tags, @udts and @udt/N take it, and
+ * @udts is always json.
+ */
 static int set_data_format(ab_tag_p tag, attr attribs) {
     const char *format = attr_get_str(attribs, "data_format", NULL);
     bool is_listing = (tag->elem_type == AB_TYPE_TAG_ENTRY || tag->elem_type == AB_TYPE_TAG_UDT);
@@ -664,8 +667,13 @@ static int set_data_format(ab_tag_p tag, attr attribs) {
     if(!format) { return PLCTAG_STATUS_OK; }
 
     if(!is_listing) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Ignoring data_format: only @tags and @udt/N tags have it.");
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Ignoring data_format: only @tags, @udts and @udt/N tags have it.");
         return PLCTAG_STATUS_OK;
+    }
+
+    if(str_cmp_i(format, "raw") == 0 && tag->all_udts) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "@udts has no raw data, only json!");
+        return PLCTAG_ERR_UNSUPPORTED;
     }
 
     if(str_cmp_i(format, "raw") == 0) {
@@ -758,14 +766,14 @@ int cip_tag_data_type(ab_tag_p tag, attr attribs) {
             special_tag_rc = setup_raw_tag(tag);
         } else if(tag->plc_type == AB_PLC_OMRON_NJNX && str_cmp_i(tmp_tag_name, "@tags") == 0) {
             special_tag_rc = omron_setup_listing_tag(tag);
-        } else if(tag->plc_type == AB_PLC_OMRON_NJNX && str_str_cmp_i(tmp_tag_name, "@udt/")) {
+        } else if(tag->plc_type == AB_PLC_OMRON_NJNX && is_udt_tag_name(tmp_tag_name)) {
             special_tag_rc = omron_setup_udt_tag(tag, tmp_tag_name);
         } else if(tag->plc_type == AB_PLC_OMRON_NJNX && str_str_cmp_i(tmp_tag_name, "@tags")) {
             pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Omron has no program tag listing, only @tags!");
             special_tag_rc = PLCTAG_ERR_BAD_PARAM;
         } else if(str_str_cmp_i(tmp_tag_name, "@tags")) {
             special_tag_rc = setup_tag_listing_tag(tag, tmp_tag_name);
-        } else if(str_str_cmp_i(tmp_tag_name, "@udt/")) {
+        } else if(is_udt_tag_name(tmp_tag_name)) {
             special_tag_rc = setup_udt_tag(tag, tmp_tag_name);
         } /* else not a special tag. */
 
@@ -1473,7 +1481,7 @@ const attr_def_t ab_attribs[] = {
 
     {.name = "dataformat",
      .type = ATTR_TYPE_STRING,
-     .description = "How a @tags or @udt/N tag lays out its data: raw, the PLC's listing bytes, or json.",
+     .description = "How a @tags, @udts or @udt/N tag lays out its data: json, or raw, which is binary and deprecated.",
      .get_bytes = ab_get_data_format,
      .get_bytes_size = ab_get_data_format_size},
 

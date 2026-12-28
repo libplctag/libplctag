@@ -270,7 +270,7 @@ void usage(void) {
                     "                     88-byte STRING UDT; Micro800: SHORT_STRINGs packed at their\n"
                     "                     length; Omron: up to 256 characters.\n"
                     "            BOOL   - boolean value.  Requires array size(s).  On ControlLogix\n"
-                    "                     and Micro800 an array is DWORD (0xD3), 4 bytes per element; on\n"
+                    "                     and Micro800 an array is DWORD (0xD3), 32 BOOLs in each; on\n"
                     "                     Omron the bits are packed into 2-byte words.\n"
                     "\n"
                     "        <sizes> field is one or more (up to 3) numbers separated by commas.\n"
@@ -343,11 +343,13 @@ void usage(void) {
                     "\n"
                     "    UDTs (Omron, ControlLogix and Micro800):\n"
                     "        --udt=<name>:<member>:<type>,<member>:<type>...\n"
-                    "                               define a structure of atomic members.  A tag of\n"
-                    "                               type <name> is then one, e.g. --tag=P:Point[1].\n"
+                    "                               define a structure of atomic members.  A member\n"
+                    "                               can be an array, <type>[<count>], except on Omron.\n"
+                    "                               A tag of type <name> is then one, e.g.\n"
+                    "                               --tag=P:Point[1].\n"
                     "                               A tag with one dimension of 1 is a scalar.\n"
                     "                               Omron, ControlLogix and Micro800 also list their\n"
-                    "                               tags (@tags) and UDTs (@udt/N).  A Micro800 does\n"
+                    "                               tags (@tags) and UDTs (@udts).  A Micro800 does\n"
                     "                               not list its BOOL arrays.\n"
                     "\n"
                     "Example: ab_server --plc=ControlLogix --path=1,0 --tag=MyTag:DINT[10,10]\n"
@@ -1187,8 +1189,8 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
     }
 
     /*
-     * On the wire a Rockwell BOOL[N] is type 0xD3 with a full 32-bit word for each BOOL, and it
-     * is listed that way (seen on a ControlLogix; Micro800 assumed the same).  An
+     * A Rockwell BOOL[N] is an array of DWORD (0xD3) with 32 BOOLs in each, and it is listed and
+     * indexed that way (1756-PM020; Micro800 assumed the same).  It has one dimension.  An
      * Omron BOOL[N] is type 0xC1 with the bits packed.  NAME:BOOL[1] stays a scalar BOOL, which
      * takes two bytes on an Omron.
      */
@@ -1196,6 +1198,14 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
 
     if(tag->tag_type == TAG_CIP_TYPE_BOOL && (tag->num_dimensions > 1 || tag->dimensions[0] > 1)) {
         if(plc->plc_type == PLC_CONTROL_LOGIX || plc->plc_type == PLC_MICRO800) {
+            if(tag->num_dimensions > 1) {
+                /* NOLINTNEXTLINE */
+                fprintf(stderr, "The BOOL array \"%s\" must have one dimension!\n", tag_name);
+                usage();
+            }
+
+            tag->dimensions[0] = (tag->dimensions[0] + 31) / 32;
+            tag->elem_count = tag->dimensions[0];
             tag->tag_type = TAG_CIP_TYPE_DWORD;
             tag->elem_size = 4;
             tag->type_info[0] = (uint8_t)(TAG_CIP_TYPE_DWORD & 0xFF);
@@ -1383,6 +1393,8 @@ void parse_udt(const char *udt_str, plc_s *plc) {
 
     for(member = member_list; member; member = next_member) {
         char *type_str = NULL;
+        char *count_str = NULL;
+        size_t count = 1;
         udt_member_s *m = &udt->members[udt->num_members];
 
         next_member = strchr(member, ',');
@@ -1399,6 +1411,18 @@ void parse_udt(const char *udt_str, plc_s *plc) {
         *type_str = 0;
         type_str++;
 
+        count_str = strchr(type_str, '[');
+        if(count_str) {
+            *count_str++ = 0;
+            count = (size_t)strtoul(count_str, NULL, 10);
+        }
+
+        if(count < 1 || count > UINT16_MAX || (count_str && plc->plc_type == PLC_OMRON)) {
+            /* NOLINTNEXTLINE */
+            fprintf(stderr, "Bad array size in UDT \"%s\", or an array in an Omron UDT!\n", udt_str);
+            usage();
+        }
+
         if(!lookup_atomic_type(type_str, &m->type, &m->size)) {
             /* NOLINTNEXTLINE */
             fprintf(stderr, "UDT member type \"%s\" must be an atomic type!\n", type_str);
@@ -1409,8 +1433,9 @@ void parse_udt(const char *udt_str, plc_s *plc) {
 
         m->name = strdup(member);
         m->offset = (udt->size + m->size - 1) / m->size * m->size;
-        udt->size = m->offset + m->size;
         if(m->size > align) { align = m->size; }
+        m->size *= count;
+        udt->size = m->offset + m->size;
 
         udt->num_members++;
     }
