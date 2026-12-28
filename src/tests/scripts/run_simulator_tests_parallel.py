@@ -1718,6 +1718,22 @@ def build_manifest() -> Manifest:
         sec.test(f"check: Omron BOOL[17] element {idx} is {val}", None, F, depends_on=one.id, ports_needed=0,
                  check=CheckSpec(log_file=one.log_file, pattern=rf"^data\[0\]={val} |^data\[1\]=0 |^data\[2\]=", expected=2))
 
+    # The second byte of a lone BOOL is its forced status, which a write sends as 0.  In an array of up to 16 it is data, and
+    # the read reply looks the same, so the write must leave it alone.  --random-fill=7 makes that byte 7, and tag_rw2
+    # prints it as read before and after the write.  A BOOL that the PLC does not describe could be either.
+    for what, sevens, *args in (("a lone BOOL", 1, "--tag=Flag:BOOL[1]"), ("a whole BOOL[16]", 2, "--tag=Flag:BOOL[16]"),
+                                ("a whole BOOL[1..1]", 2, "--tag=Flag:BOOL[1..1]"),
+                                ("a BOOL not described", 2, "--tag=Flag:BOOL[1]", "--corrupt=no_attrs")):
+        small = sec.test(f"Omron write of {what}",
+                         [exe("tag_rw2"), "--type=uint8",
+                          f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=Flag", "--write=1"], F,
+                         server=ServerSpec(exe_path=exe("ab_server"),
+                                           args_template=["--debug", "--plc=Omron", "--port={PORT}", *args,
+                                                          "--random-fill=7"],
+                                           startup_wait_s=1))
+        sec.test(f"check: the second byte after an Omron write of {what}", None, F, depends_on=small.id, ports_needed=0,
+                 check=CheckSpec(log_file=small.log_file, pattern=r"^data\[1\]=7 ", expected=sevens))
+
     # R1 and R2: two reads of one @tags handle agree, and elem_count is the number of entries.
     # ab_server has no Logix listing, so the Rockwell side of this runs on hardware.
     sec.test("Omron @tags reread, elem_count is the entry count",

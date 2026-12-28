@@ -874,14 +874,10 @@ static int append_bytes(ab_tag_p tag, uint8_t *src, int32_t len) {
 
     if(new_size > AB_MAX_TAG_DATA_SIZE) { return PLCTAG_ERR_TOO_LARGE; }
 
-    new_data = (uint8_t *)mem_realloc(tag->data, new_size);
+    new_data = (uint8_t *)mem_realloc(tag->data, tag->size, new_size);
     if(!new_data) { return PLCTAG_ERR_NO_MEM; }
 
-    if(src) {
-        mem_copy(new_data + tag->size, src, len);
-    } else {
-        mem_set(new_data + tag->size, 0, len);
-    }
+    if(src) { mem_copy(new_data + tag->size, src, len); }
 
     tag->data = new_data;
     tag->size = new_size;

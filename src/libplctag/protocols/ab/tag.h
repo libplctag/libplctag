@@ -68,6 +68,18 @@ typedef enum {
 } elem_type_t;
 
 /*
+ * What a tag's data is: one of the base kinds, and AB_DATA_ARRAY with it for an array of that.  Only a PLC that describes
+ * its variables (cip_plc_type_t) says so; on any other it stays AB_DATA_NOT_ASKED.
+ */
+typedef uint8_t ab_data_kind_t;
+
+#define AB_DATA_NOT_ASKED ((ab_data_kind_t)0x00)
+#define AB_DATA_UNKNOWN ((ab_data_kind_t)0x01) /* asked, but the PLC did not say. */
+#define AB_DATA_ATOMIC ((ab_data_kind_t)0x02)  /* a number, BOOL, string or time. */
+#define AB_DATA_STRUCT ((ab_data_kind_t)0x03)  /* a structure or union. */
+#define AB_DATA_ARRAY ((ab_data_kind_t)0x10)
+
+/*
  * How a @tags, @udts or @udt/N tag lays out its data.  Raw is binary and deprecated, though still the default of @tags
  * and @udt/N.  A new special tag gives only JSON, as @udts does.
  */
@@ -182,8 +194,7 @@ struct ab_tag_t {
      */
     int fragment_retry_count;
 
-    /* the next read asks the PLC for the variable's size, so it can be read in segments. */
-    bool size_probe;
+    ab_data_kind_t data_kind;
 
     /* requests */
     // int abort_requested;

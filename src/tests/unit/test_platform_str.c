@@ -48,6 +48,8 @@
 
 #include <errno.h>
 #include <platform.h>
+#include <stdint.h>
+#include <string.h>
 
 
 /* A stale ERANGE must not turn a valid integer conversion into a failure. */
@@ -120,12 +122,42 @@ static void test_str_to_int_rejects_non_numeric(void **state) {
 }
 
 
+/* the bytes past the old size are zero whatever the block held there, and the bytes in use are kept. */
+static void test_mem_realloc_zeroes_new_bytes(void **state) {
+    uint8_t *data = (uint8_t *)mem_alloc(64);
+
+    (void)state;
+
+    assert_non_null(data);
+    memset(data, 0xFF, 64);
+
+    data = (uint8_t *)mem_realloc(data, 16, 4096);
+    assert_non_null(data);
+    for(size_t i = 0; i < 4096; i++) { assert_int_equal(data[i], i < 16 ? 0xFF : 0); }
+
+    data = (uint8_t *)mem_realloc(data, 4096, 8);
+    assert_non_null(data);
+    for(size_t i = 0; i < 8; i++) { assert_int_equal(data[i], 0xFF); }
+    mem_free(data);
+
+    data = (uint8_t *)mem_realloc(NULL, 0, 32);
+    assert_non_null(data);
+    for(size_t i = 0; i < 32; i++) { assert_int_equal(data[i], 0); }
+
+    /* a refused size leaves the block as it was. */
+    assert_true(mem_realloc(data, 32, 0) == NULL);
+    assert_true(mem_realloc(data, -1, 32) == NULL);
+    mem_free(data);
+}
+
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_str_to_int_ignores_stale_errno),
         cmocka_unit_test(test_str_to_int_still_detects_overflow),
         cmocka_unit_test(test_str_to_int_rejects_values_wider_than_int),
         cmocka_unit_test(test_str_to_int_rejects_non_numeric),
+        cmocka_unit_test(test_mem_realloc_zeroes_new_bytes),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

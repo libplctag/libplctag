@@ -33,6 +33,7 @@
  *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
  ***************************************************************************/
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "cip.h"
@@ -46,6 +47,9 @@
  * its reply at the start of out and returns what is left of out.
  */
 #define OMRON_SIMPLE_DATA_SEGMENT ((uint8_t)0x80)
+
+/* NAME:TYPE[1].  A one-element array has to be given with its indexes, as in NAME:TYPE[1..1]. */
+extern bool omron_is_scalar(tag_def_s *tag);
 
 extern byte_slice_t omron_get_instance_list(cip_request_t *req, byte_slice_t out, plc_s *plc);
 extern byte_slice_t omron_name_server_get_attributes_all(cip_request_t *req, byte_slice_t out, plc_s *plc);

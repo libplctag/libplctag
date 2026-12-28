@@ -384,7 +384,10 @@ typedef enum {
     PLCTAG_TYPE_TIME_OF_DAY = 16, /* A time of day */
     PLCTAG_TYPE_DATE_TIME = 17,  /* A date and time of day */
     PLCTAG_TYPE_UDT = 18,        /* A structure */
-    PLCTAG_TYPE_UNION = 19       /* A union */
+    PLCTAG_TYPE_UNION = 19,      /* A union */
+    PLCTAG_TYPE_BCD16 = 20,      /* 4 BCD digits in 16 bits */
+    PLCTAG_TYPE_BCD32 = 21,      /* 8 BCD digits in 32 bits */
+    PLCTAG_TYPE_BCD64 = 22       /* 16 BCD digits in 64 bits */
 } plctag_type_t;
 
 /**

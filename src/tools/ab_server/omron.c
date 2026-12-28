@@ -38,6 +38,7 @@
  */
 
 #include "omron.h"
+#include "fault.h"
 #include "cip.h"
 #include "log.h"
 #include "mutex.h"
@@ -59,7 +60,6 @@
 #define OMRON_ERR_EX_COUNT_BY_NAME ((uint16_t)0x8017)  /* with 0x20 */
 #define OMRON_ERR_EX_ELEMENT_RANGE ((uint16_t)0x8018)  /* with 0x20 */
 
-static bool is_scalar(tag_def_s *tag);
 static bool is_system(tag_def_s *tag);
 static bool is_string(tag_def_s *tag);
 static uint8_t element_type_code(tag_def_s *tag);
@@ -72,8 +72,10 @@ static byte_slice_t segment_write(uint8_t service, tag_def_s *tag, uint32_t offs
                                   byte_slice_t out);
 
 
-/* ponytail: the tag syntax always has a dimension, so NAME:TYPE[1] stands for a scalar. */
-static bool is_scalar(tag_def_s *tag) { return tag->num_dimensions == 1 && tag->dimensions[0] == 1; }
+/* ponytail: the tag syntax always has a dimension, so NAME:TYPE[1] stands for a scalar.  NAME:TYPE[1..1] is an array. */
+extern bool omron_is_scalar(tag_def_s *tag) {
+    return tag->num_dimensions == 1 && tag->dimensions[0] == 1 && tag->first_indexes[0] == 0;
+}
 
 
 static bool is_system(tag_def_s *tag) { return tag->name[0] == '_'; }
@@ -249,12 +251,12 @@ byte_slice_t omron_variable_get_attributes_all(cip_request_t *req, byte_slice_t 
     byte_slice_t data = {0};
     byte_slice_t rest = cip_find_symbol_tag(req->path, plc, &tag);
 
-    if(!tag || byte_slice_has_error(byte_slice_end(rest))) {
+    if(!tag || byte_slice_has_error(byte_slice_end(rest)) || fault_fires(plc, FAULT_NO_ATTRS)) {
         log_info("Omron Get Attributes All: no such variable.");
         return cip_write_reply_header(out, req->service, CIP_ERR_PATH_SEGMENT, false, 0);
     }
 
-    int32_t dims = is_scalar(tag) ? 0 : (int32_t)tag->num_dimensions;
+    int32_t dims = omron_is_scalar(tag) ? 0 : (int32_t)tag->num_dimensions;
     uint32_t vto_id = tag->udt ? tag->udt->vto_id : 0;
     uint32_t size = (uint32_t)tag->elem_size;
 
@@ -378,7 +380,7 @@ extern uint8_t omron_find_elements(tag_def_s *tag, uint32_t num_indexes, uint32_
         if(element_count != 1) { return CIP_ERR_BAD_PARAMETER; }
 
         *extended_status = OMRON_ERR_EX_NOT_ACCESSIBLE;
-        if(is_string(tag) && !is_scalar(tag)) { return CIP_ERR_VENDOR_SPECIFIC; }
+        if(is_string(tag) && !omron_is_scalar(tag)) { return CIP_ERR_VENDOR_SPECIFIC; }
     }
 
     for(uint32_t i = 0; i < num_indexes; i++) {

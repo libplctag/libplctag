@@ -182,7 +182,7 @@ int raw_tag_check_write_status(ab_tag_p tag) {
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_SPEW, tag->tag_id, "Starting.");
 
-    tag_data_buffer = mem_realloc(tag->data, data_size);
+    tag_data_buffer = mem_realloc(tag->data, tag->size, data_size);
     if(tag_data_buffer) {
         tag->data = tag_data_buffer;
         tag->size = data_size;

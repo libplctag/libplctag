@@ -248,7 +248,7 @@ int identity_tag_check_read_status(ab_tag_p tag) {
 
         data_size = (int)(data_end - data);
 
-        tag_data_buffer = mem_realloc(tag->data, data_size);
+        tag_data_buffer = mem_realloc(tag->data, tag->size, data_size);
         if(!tag_data_buffer) {
             pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Unable to reallocate tag data buffer!");
             rc = PLCTAG_ERR_NO_MEM;

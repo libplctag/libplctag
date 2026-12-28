@@ -56,6 +56,7 @@
 #include "fairness.h"
 #include "fault.h"
 #include "mutex.h"
+#include "omron.h"
 #include "plc.h"
 #include "tcp_server.h"
 #include <libplctag/lib/libplctag.h>
@@ -340,6 +341,7 @@ void usage(void) {
                     "                                 pccc_reply - unexpected PCCC reply code.\n"
                     "                                 pccc_tns   - PCCC transaction number we never sent.\n"
                     "                                 endless_frag - never-ending fragmented read.\n"
+                    "                                 no_attrs   - Omron variable that is not described.\n"
                     "\n"
                     "    UDTs (Omron, ControlLogix and Micro800):\n"
                     "        --udt=<name>:<member>:<type>,<member>:<type>...\n"
@@ -1192,11 +1194,11 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
      * A Rockwell BOOL[N] is an array of DWORD (0xD3) with 32 BOOLs in each, and it is listed and
      * indexed that way (1756-PM020; Micro800 assumed the same).  It has one dimension.  An
      * Omron BOOL[N] is type 0xC1 with the bits packed.  NAME:BOOL[1] stays a scalar BOOL, which
-     * takes two bytes on an Omron.
+     * takes two bytes on an Omron; BOOL[1..1] is an array there.
      */
     if(tag->tag_type == TAG_CIP_TYPE_BOOL && plc->plc_type == PLC_OMRON) { tag->elem_size = 2; }
 
-    if(tag->tag_type == TAG_CIP_TYPE_BOOL && (tag->num_dimensions > 1 || tag->dimensions[0] > 1)) {
+    if(tag->tag_type == TAG_CIP_TYPE_BOOL && !omron_is_scalar(tag)) {
         if(plc->plc_type == PLC_CONTROL_LOGIX || plc->plc_type == PLC_MICRO800) {
             if(tag->num_dimensions > 1) {
                 /* NOLINTNEXTLINE */

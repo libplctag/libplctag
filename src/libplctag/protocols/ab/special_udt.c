@@ -379,7 +379,7 @@ int udt_tag_check_read_metadata_status(ab_tag_p tag) {
             pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "Increasing tag buffer size to %d bytes.",
                    new_size); /* MAGIC */
 
-            new_buffer = (uint8_t *)mem_realloc(tag->data, new_size);
+            new_buffer = (uint8_t *)mem_realloc(tag->data, tag->size, new_size);
             if(!new_buffer) {
                 pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Unable to reallocate tag data memory!");
                 rc = PLCTAG_ERR_NO_MEM;
@@ -688,7 +688,7 @@ int udt_tag_check_read_fields_status(ab_tag_p tag) {
             pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "Increasing tag buffer size to %d bytes.",
                    new_size);
 
-            new_buffer = (uint8_t *)mem_realloc(tag->data, new_size);
+            new_buffer = (uint8_t *)mem_realloc(tag->data, tag->size, new_size);
             if(!new_buffer) {
                 pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Unable to reallocate tag data memory!");
                 rc = PLCTAG_ERR_NO_MEM;
@@ -879,7 +879,7 @@ static plctag_error_code_t store_udt_ids(ab_tag_p tag, const uint8_t *entries, i
 
     if(count == 0) { return PLCTAG_STATUS_OK; }
 
-    data = (uint8_t *)mem_realloc(tag->data, (int)tag->size + (count * UDT_ID_SIZE));
+    data = (uint8_t *)mem_realloc(tag->data, tag->size, tag->size + (count * UDT_ID_SIZE));
     if(!data) { return PLCTAG_ERR_NO_MEM; }
 
     tag->data = data;

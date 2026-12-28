@@ -177,6 +177,7 @@ static ab_tag_p make_omron_tag(const char *name, bool indexed) {
     uint8_t *encoded = tag->encoded_name;
 
     tag->plc_type = AB_PLC_OMRON_NJNX;
+    tag->data_kind = AB_DATA_UNKNOWN; /* asked, so the next reply is the data. */
     tag->size = 0;
     tag->session = (cip_conn_p)calloc(1, sizeof(struct cip_conn_t));
     assert_non_null(tag->session);
@@ -319,6 +320,85 @@ static void test_omron_variable_size(void **state) {
 }
 
 
+/* what the attributes say a variable is; a reply too short to say it leaves that unknown. */
+static void test_omron_variable_kind(void **state) {
+    struct {
+        uint8_t type;
+        uint8_t elem_type;
+        ab_data_kind_t expected;
+    } cases[] = {
+        {0xC1, 0, AB_DATA_ATOMIC},
+        {0xD0, 0, AB_DATA_ATOMIC},
+        {0x07, 0, AB_DATA_ATOMIC},
+        {0xA2, 0, AB_DATA_STRUCT},
+        {0x0C, 0, AB_DATA_STRUCT},
+        {0xA3, 0xC1, AB_DATA_ATOMIC | AB_DATA_ARRAY},
+        {0xA3, 0xA2, AB_DATA_STRUCT | AB_DATA_ARRAY},
+    };
+
+    (void)state;
+
+    for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t reply[12] = {2, 0, 0, 0, cases[i].type, cases[i].elem_type, 1, 0, 1, 0, 0, 0};
+
+        assert_int_equal(omron_variable_kind(reply, reply + sizeof(reply)), cases[i].expected);
+        assert_int_equal(omron_variable_kind(reply, reply + 7), AB_DATA_UNKNOWN);
+    }
+}
+
+
+/* only a name that ends in an index is an element: MyUDTs[2].Flags can be an array itself. */
+static void test_name_ends_in_index(void **state) {
+    struct {
+        const char *name;
+        bool expected;
+    } cases[] = {
+        {"Flag", false},      {"Flags[5]", true},      {"Flags[300]", true},           {"Flags[70000]", true},
+        {"Grid[1,2]", true},  {"UDT.Flag", false},     {"UDTs[2].Flags", false},       {"UDTs[2].Flags[5]", true},
+    };
+
+    (void)state;
+
+    for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ab_tag_p tag = make_tag();
+
+        assert_int_equal(cip_encode_tag_name(tag, cases[i].name), PLCTAG_STATUS_OK);
+        assert_int_equal(name_ends_in_index(tag), cases[i].expected);
+        free_tag(tag);
+    }
+}
+
+
+/* only a lone BOOL has a status byte; in anything else, and in what the PLC would not describe, that byte is data. */
+static void test_omron_single_bool(void **state) {
+    ab_tag_p tag = make_omron_tag("Flag", false);
+
+    (void)state;
+
+    tag->encoded_type_info[0] = AB_CIP_DATA_BIT;
+
+    tag->data_kind = AB_DATA_ATOMIC;
+    assert_true(is_single_bool(tag));
+
+    tag->data_kind = AB_DATA_ATOMIC | AB_DATA_ARRAY;
+    assert_true(!is_single_bool(tag));
+
+    tag->data_kind = AB_DATA_UNKNOWN;
+    assert_true(!is_single_bool(tag));
+
+    /* two elements from an index are two BOOLs in two bytes. */
+    tag->data_kind = AB_DATA_ATOMIC;
+    tag->elem_count = 2;
+    assert_true(!is_single_bool(tag));
+
+    tag->elem_count = 1;
+    tag->encoded_type_info[0] = AB_CIP_DATA_INT;
+    assert_true(!is_single_bool(tag));
+
+    free_omron_tag(tag);
+}
+
+
 /* the reply's struct handle, little-endian after 0xA0 0x02. */
 static void set_struct_handle(ab_tag_p tag, uint16_t handle) {
     tag->req->data[sizeof(cip_header) + 1] = 0x02;
@@ -405,7 +485,7 @@ static void test_size_follows_each_reply(void **state) {
 }
 
 
-/* what an NJ/NX says when it refuses a request (issues 381, 434, 466, 539); each has its own text. */
+/* what an NJ/NX says when it refuses a request (issues 381, 434, 466, 539 and manual W506, 7-6); each has its own text. */
 static void test_omron_statuses(void **state) {
     struct {
         uint8_t status[6];
@@ -413,7 +493,10 @@ static void test_omron_statuses(void **state) {
         const char *expected_text;
     } cases[] = {
         {{0x1F, 0x01, 0x07, 0x80, 0, 0}, PLCTAG_ERR_NOT_ALLOWED, "Variable cannot be accessed."},
-        {{0x1F, 0x02, 0x02, 0x01, 0x03, 0x10}, PLCTAG_ERR_NOT_ALLOWED, "I/O variable cannot be accessed."},
+        {{0x1F, 0x02, 0x02, 0x01, 0x03, 0x10}, PLCTAG_ERR_NOT_ALLOWED, "I/O variable cannot be read, or variable is read-only."},
+        {{0x1F, 0x01, 0x04, 0x21, 0, 0}, PLCTAG_ERR_NOT_ALLOWED, "I/O variable cannot be read."},
+        {{0x1F, 0x01, 0x03, 0x21, 0, 0}, PLCTAG_ERR_NOT_ALLOWED, "Variable is a constant or read-only."},
+        {{0x1F, 0x01, 0x03, 0x11, 0, 0}, PLCTAG_ERR_OUT_OF_BOUNDS, "Address or size is past the end of the segment area."},
         {{0x1F, 0x00, 0, 0, 0, 0}, PLCTAG_ERR_REMOTE_ERR, "Vendor specific error."},
         {{0x20, 0x01, 0x17, 0x80, 0, 0}, PLCTAG_ERR_BAD_PARAM, "More than one element of a variable read or written by name."},
         {{0x20, 0x01, 0x18, 0x80, 0, 0}, PLCTAG_ERR_BAD_PARAM, "No elements, or elements past the end of the array."},
@@ -431,7 +514,7 @@ static void test_omron_statuses(void **state) {
 
     assert_int_equal(cip_extended_status(cases[0].status, 4), 0x8007);
     assert_int_equal(cip_extended_status(cases[0].status, 3), 0);
-    assert_int_equal(cip_extended_status(cases[2].status, 2), 0);
+    assert_int_equal(cip_extended_status(cases[5].status, 2), 0);
 }
 
 
@@ -444,6 +527,9 @@ int main(void) {
         cmocka_unit_test(test_omron_bool_elements),
         cmocka_unit_test(test_omron_long_string),
         cmocka_unit_test(test_omron_variable_size),
+        cmocka_unit_test(test_omron_variable_kind),
+        cmocka_unit_test(test_name_ends_in_index),
+        cmocka_unit_test(test_omron_single_bool),
         cmocka_unit_test(test_logix_string_is_at_most_88_bytes),
         cmocka_unit_test(test_logix_string_handle_only_on_logix),
         cmocka_unit_test(test_structure_has_no_type_limit),

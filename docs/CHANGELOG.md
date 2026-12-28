@@ -20,6 +20,7 @@
 - `list_tags_cip` prints every UDT in the PLC, the predefined ones included, not only those that tags use.
 - Strings on Omron NJ/NX are no longer taken to end in a zero byte: the default is now `str_is_zero_terminated=0`, because the PLC sends none.  `plc_tag_get_string_total_length()` is one less than before, and a string write no longer has an extra byte.  Tags that already set `str_is_zero_terminated=0` do not change.
 - `ab_server --plc=Omron` answers as the NJ and NX PLCs in the logs and packet captures of issues #381, #430, #434 and #466 do.  Among other things, it refuses an element count above one for a variable read by name, takes one string at a time and sends it without a zero at the end.  Its `VSTRING` type is gone: use `STRING`.
+- Creating a tag on an Omron NJ/NX takes one more request: the library first asks the PLC for the variable's type, dimensions and size.  An array element, such as `MyArray[3]`, does not need it.  If the PLC does not answer it for a tag, the library logs a warning and reads the tag as before.
 - `ab_server` packs a ControlLogix or Micro800 BOOL array as the PLCs do, 32 BOOLs in each 32-bit word, and `BOOL[64]` is two words.  It had one word for each BOOL, and the 2.7.3 notes, the wiki and the `bits` example said the same.  The library has not changed: element counts and indexes of a BOOL array are in words, so BOOL 37 is `MyBOOLArray[1].5`.
 
 ### Fixed
@@ -27,8 +28,11 @@
 - 2.7.4 failed Omron NJ/NX reads that 2.7.3 did with `PLCTAG_ERR_BAD_REPLY`: a whole array read by name with `elem_count=1`, one element of a BOOL array, and strings of more than 82 characters.
 - `@tags` on Omron NJ/NX listed some variables more than once on PLCs with more variables than fit in one reply.
 - An Omron NJ/NX array too large for one packet, read by name with `elem_count=1`, came back as its first element only.
-- In the `@tags` JSON of an Omron NJ/NX, element sizes above 65535 bytes and UDT numbers above 4095 were wrong, and the types ENUM, DATE, TIME, DATE_AND_TIME, TIME_OF_DAY and UNION had no name.
+- In the `@tags` JSON of an Omron NJ/NX, element sizes above 65535 bytes and UDT numbers above 4095 were wrong, and the types ENUM, DATE, TIME, DATE_AND_TIME, TIME_OF_DAY, UNION and the BCD types had no name.
 - In the `@udt/N` JSON of an Omron NJ/NX, the numbers of nested UDTs above 4095 and the sizes of array members above 65535 elements were wrong.  The raw data has no room for them: use the JSON.
+- A write of a single BOOL on Omron NJ/NX sent back the forced status that the last read returned in the second byte.  That byte is now 0, as Omron requires.  Arrays of up to 16 BOOLs, which look the same in a reply, are written as they are.
+- If memory ran out during an `@tags` read, the tag's size could be larger than its buffer.
+- Memory added to a tag's buffer, for example by `plc_tag_set_size()`, is now always zero.
 - Errors that Omron NJ/NX PLCs return, such as a variable that cannot be accessed or an element count they do not allow, now have their own error codes and log messages.  The log also shows the extended status of a failed CIP request.
 
 ## 2.7.4 (changes since 2.7.3)

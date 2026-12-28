@@ -152,6 +152,7 @@ typedef enum {
      * carrying no data will keep asking for the next chunk and growing its buffer forever.
      */
     FAULT_ENDLESS_FRAG,
+    FAULT_NO_ATTRS, /* refuse Get Attributes All on an Omron variable, as an NJ/NX may for a structure member. */
     FAULT_MAX
 } fault_kind_t;
 

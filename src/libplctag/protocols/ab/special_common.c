@@ -55,8 +55,8 @@
 /* the first CIP atomic type with a name here, BOOL. */
 #define CIP_TYPE_FIRST_NAMED ((uint16_t)0xC1)
 
-/* the first of Omron's own types with a name here, ENUM. */
-#define OMRON_TYPE_FIRST_NAMED ((uint16_t)0x07)
+/* the first of Omron's own types, UINT BCD. */
+#define OMRON_TYPE_FIRST_NAMED ((uint16_t)0x04)
 
 /* what an atomic type is called by the PLC and what it is in libplctag.h. */
 typedef struct {
@@ -108,11 +108,11 @@ static const type_names_t cip_types[] = {
 };
 
 
-/*
- * Omron's own types, from 0x07.  UNION is an assumption: it fits the variables of issue 466 that
- * overlay BOOL and WORD arrays, and Omron does not document the code.
- */
+/* Omron's own types, from 0x04: NJ/NX manual W506, 7-7-1. */
 static const type_names_t omron_types[] = {
+    {"UINT_BCD", PLCTAG_TYPE_BCD16},          /* 0x04 */
+    {"UDINT_BCD", PLCTAG_TYPE_BCD32},         /* 0x05 */
+    {"ULINT_BCD", PLCTAG_TYPE_BCD64},         /* 0x06 */
     {"ENUM", PLCTAG_TYPE_INT32},              /* 0x07 */
     {"DATE", PLCTAG_TYPE_DATE},               /* 0x08 */
     {"TIME", PLCTAG_TYPE_TIME},               /* 0x09 */
@@ -144,6 +144,9 @@ static const char *const data_type_names[] = {
     [PLCTAG_TYPE_DATE_TIME] = "DATE_TIME",
     [PLCTAG_TYPE_UDT] = "UDT",
     [PLCTAG_TYPE_UNION] = "UNION",
+    [PLCTAG_TYPE_BCD16] = "BCD16",
+    [PLCTAG_TYPE_BCD32] = "BCD32",
+    [PLCTAG_TYPE_BCD64] = "BCD64",
 };
 
 
@@ -339,7 +342,7 @@ static bool json_reserve(json_buf_t *buf, int32_t len) {
 
     if(capacity == buf->capacity) { return true; }
 
-    data = (uint8_t *)mem_realloc(buf->data, capacity);
+    data = (uint8_t *)mem_realloc(buf->data, buf->capacity, capacity);
     if(!data) {
         buf->rc = PLCTAG_ERR_NO_MEM;
         return false;

@@ -425,6 +425,8 @@ static void test_data_types(void **state) {
         {AB_PLC_LGX, 0x0068, "\"data_type\":\"UNKNOWN\""},        {AB_PLC_MICRO800, 0x20D3, "\"data_type\":\"UINT32\""},
         {AB_PLC_OMRON_NJNX, 0x20D3, "\"data_type\":\"UINT32\""},  {AB_PLC_OMRON_NJNX, 0x20C1, "\"data_type\":\"BOOL_ARRAY\""},
         {AB_PLC_OMRON_NJNX, 0x0007, "\"data_type\":\"INT32\""},   {AB_PLC_OMRON_NJNX, 0x0009, "\"data_type\":\"TIME\""},
+        {AB_PLC_OMRON_NJNX, 0x0004, "\"data_type\":\"BCD16\""},   {AB_PLC_OMRON_NJNX, 0x0005, "\"data_type\":\"BCD32\""},
+        {AB_PLC_OMRON_NJNX, 0x0006, "\"data_type\":\"BCD64\""},   {AB_PLC_OMRON_NJNX, 0x0003, "\"data_type\":\"UNKNOWN\""},
         {AB_PLC_OMRON_NJNX, 0x000C, "\"data_type\":\"UNION\""},   {AB_PLC_OMRON_NJNX, 0x000D, "\"data_type\":\"UNKNOWN\""},
         {AB_PLC_OMRON_NJNX, 0x00D2, "\"data_type\":\"UINT16\""},  {AB_PLC_OMRON_NJNX, 0x8FCE, "\"data_type\":\"UDT\""},
     };
@@ -566,7 +568,7 @@ static void test_udt_with_a_string_member(void **state) {
     assert_int_equal(next_udt_id(&tag), 0);
 
     size = put_string_udt(raw, 0x123, 0x20C2, "LEN");
-    tag.data = mem_realloc(tag.data, tag.size + size);
+    tag.data = mem_realloc(tag.data, tag.size, tag.size + size);
     assert_non_null(tag.data);
     mem_copy(tag.data + tag.size, raw, size);
     tag.size += size;

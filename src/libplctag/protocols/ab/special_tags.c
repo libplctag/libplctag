@@ -466,12 +466,10 @@ int listing_tag_check_read_status(ab_tag_p tag) {
             if(new_size > tag->size) {
                 uint8_t *new_buffer = NULL;
 
-                /* tag->elem_count = */ tag->size = new_size;
-
                 pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_DETAIL, tag->tag_id, "Increasing tag buffer size to %d bytes.",
                        new_size);
 
-                new_buffer = (uint8_t *)mem_realloc(tag->data, new_size);
+                new_buffer = (uint8_t *)mem_realloc(tag->data, tag->size, new_size);
                 if(!new_buffer) {
                     pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Unable to reallocate tag data memory!");
                     rc = PLCTAG_ERR_NO_MEM;
