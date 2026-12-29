@@ -43,10 +43,10 @@
  */
 
 // clang-format off
-#define LIB_VER_STRING "2.7.4"
+#define LIB_VER_STRING "2.7.5"
 #define LIB_VER_MAJOR (2)
 #define LIB_VER_MINOR (7)
-#define LIB_VER_PATCH (4)
+#define LIB_VER_PATCH (5)
 
 extern const char *VERSION;
 extern const uint64_t version_major;

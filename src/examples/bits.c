@@ -48,7 +48,9 @@
  *     B3:0/4 or N7:0/4 on PLC/5, SLC 500 and MicroLogix.  The tag holds that one bit, and a write
  *     changes only that bit in the PLC.  Through a ControlLogix's PCCC mapping (plc=lgx-pccc) a
  *     write sends the whole word; see "Bits and Booleans" on the wiki.
- *   - a Logix BOOL, or one element of a BOOL array, MyBOOLArray[5].
+ *   - a Logix BOOL.
+ *   - a BOOL of a Logix BOOL array.  The PLC has 32 of them in each element, so BOOL 37 is bit 5 of
+ *     element 1: MyBOOLArray[1].5.  This is a bit tag too.
  *   - a Modbus coil, co5.  A write changes only that coil.
  *
  * README.txt has tag strings for each.  This WRITES to the PLC: do not point it at a bit that

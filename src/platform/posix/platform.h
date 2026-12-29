@@ -51,7 +51,7 @@
 
 /* memory functions/defs */
 extern void *mem_alloc(int32_t size);
-extern void *mem_realloc(void *orig, int32_t size);
+extern void *mem_realloc(void *orig, int32_t old_size, int32_t new_size);
 extern void mem_free(const void *mem);
 extern void mem_set(void *dest, int c, int32_t size);
 extern void mem_copy(void *dest, void *src, int32_t size);

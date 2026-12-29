@@ -272,7 +272,8 @@ void usage(void) {
         "\n"
         "  --check   - With no value, assert that every value read back after the write matches\n"
         "              what --write asked for, and exit non-zero if any does not.  Works for\n"
-        "              every type but 'raw' and 'identity'.  Requires --write.  Optional.\n"
+        "              every type but 'raw' and 'identity'.  A string too long for the tag is an\n"
+        "              error, and nothing is written.  Requires --write.  Optional.\n"
         "\n"
         "  <bit>     - Assert that the bit reads back as this value, 0 or 1, and exit non-zero if\n"
         "              it does not.  Only valid with --type=bit.  Optional.\n"
@@ -1298,6 +1299,14 @@ void update_values(struct run_args *args) {
 
                     /* clamp the length. */
                     if(str_len > str_capacity) {
+                        /* cut text is not what was asked for, so there is nothing right to write or check. */
+                        if(args->check_written) {
+                            printf("ERROR: string %d, \"%s\", is longer than the tag's capacity of %d, nothing written!\n",
+                                   item_index, args->write_vals.string[item_index], str_capacity);
+                            cleanup(args);
+                            exit(1);
+                        }
+
                         printf("Warning: truncating string %d, \"%s\", to fit fixed string capacity!\n", item_index,
                                args->write_vals.string[item_index]);
                         str_len = str_capacity;
@@ -1513,11 +1522,6 @@ int verify_values(struct run_args *args) {
                     printf("ERROR: element %d: unable to read back the string!\n", item_index);
                     mismatches++;
                 } else if(strcmp(actual, args->write_vals.string[item_index]) != 0) {
-                    /*
-                     * update_values() truncates an over-long write to the tag's capacity and
-                     * shortens its own copy to match, so this compares against what was
-                     * actually sent rather than against the command line.
-                     */
                     printf("ERROR: element %d: wrote \"%s\" but read back \"%s\"!\n", item_index,
                            args->write_vals.string[item_index], actual);
                     mismatches++;

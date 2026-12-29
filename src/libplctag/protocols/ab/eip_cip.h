@@ -36,6 +36,9 @@
 
 #include <libplctag/protocols/ab/ab_common.h>
 
+/* the structure handle and the UDT ID of the built-in Logix STRING.  A user's UDT has an ID from 0x100 to 0xEFF. */
+#define LOGIX_STRING_STRUCT_HANDLE ((uint16_t)0x0FCE)
+
 extern struct tag_vtable_t eip_cip_vtable;
 extern tag_byte_order_t logix_tag_byte_order;
 extern tag_byte_order_t cip_short_string_byte_order;

@@ -83,7 +83,8 @@ static inline int32_t byte_buffer_set_len(byte_buffer_t **buf, int32_t len) {
 
         if(capacity > (int64_t)INT32_MAX - (int64_t)sizeof(byte_buffer_t)) { return PLCTAG_ERR_TOO_LARGE; }
 
-        new_buf = (byte_buffer_t *)mem_realloc(*buf, (int32_t)(sizeof(byte_buffer_t) + (size_t)capacity));
+        new_buf = (byte_buffer_t *)mem_realloc(*buf, (*buf) ? (int32_t)sizeof(byte_buffer_t) + (*buf)->capacity : 0,
+                                               (int32_t)(sizeof(byte_buffer_t) + (size_t)capacity));
         if(!new_buf) { return PLCTAG_ERR_NO_MEM; }
 
         new_buf->capacity = (int32_t)capacity;
