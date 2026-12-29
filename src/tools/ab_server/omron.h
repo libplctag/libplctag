@@ -33,6 +33,7 @@
  *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
  ***************************************************************************/
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "cip.h"
@@ -47,9 +48,29 @@
  */
 #define OMRON_SIMPLE_DATA_SEGMENT ((uint8_t)0x80)
 
+/* NAME:TYPE[1].  A one-element array has to be given with its indexes, as in NAME:TYPE[1..1]. */
+extern bool omron_is_scalar(tag_def_s *tag);
+
 extern byte_slice_t omron_get_instance_list(cip_request_t *req, byte_slice_t out, plc_s *plc);
+extern byte_slice_t omron_name_server_get_attributes_all(cip_request_t *req, byte_slice_t out, plc_s *plc);
 extern byte_slice_t omron_variable_get_attributes_all(cip_request_t *req, byte_slice_t out, plc_s *plc);
 extern byte_slice_t omron_variable_type_get_attributes_all(cip_request_t *req, byte_slice_t out, plc_s *plc);
+
+/*
+ * The bytes of tag->data that a read or write of element_count elements covers, or, for elements
+ * of a BOOL array, the BOOLs.  An index counts from the array's own first one.  Returns a CIP
+ * status and its extended status if an NJ/NX refuses the request.  Call with the data lock held.
+ */
+extern uint8_t omron_find_elements(tag_def_s *tag, uint32_t num_indexes, uint32_t *indexes, uint16_t element_count, size_t *start,
+                                   size_t *end, uint16_t *extended_status);
+
+/* BOOLs first to end - 1 of an array: a byte each, and a pad byte to an even size. */
+extern byte_slice_t omron_read_bools(cip_request_t *req, byte_slice_t out, tag_def_s *tag, size_t first, size_t end);
+extern byte_slice_t omron_write_bools(cip_request_t *req, byte_slice_t out, tag_def_s *tag, size_t first, size_t end,
+                                      byte_slice_t data);
+
+/* the string at byte start of tag->data becomes data, a count and characters.  Call with the data lock held. */
+extern uint8_t omron_store_string(tag_def_s *tag, size_t start, byte_slice_t data);
 
 /* a read or write of tag; segment is the Simple Data Segment at the end of the path. */
 extern byte_slice_t omron_segment_access(cip_request_t *req, tag_def_s *tag, byte_slice_t segment, byte_slice_t out);

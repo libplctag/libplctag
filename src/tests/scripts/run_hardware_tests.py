@@ -216,26 +216,26 @@ def build_manifest() -> list[Test]:
              [exe("tag_rw2"), "--type=sint32",
               f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&elem_count=1000&name=TestBigArray",
               "--debug=4", "--write=1,2,3,4,5,6,7,8,9"]),
-        # TestLargeBoolArray is BOOL[512].  Logix sends a BOOL array as DWORD (0xD3), a 32-bit word
-        # for each BOOL, so it reads whole as 512 words, 2048 bytes in several fragments.
-        test("BOOL[512] array reads whole as 512 32-bit words",
+        # Logix sends a BOOL array as DWORD (0xD3), 32 BOOLs in each.  TestLargeBoolArray is 512 of
+        # them, 2048 bytes in several fragments.
+        test("large BOOL array reads whole as 512 32-bit words",
              [exe("tag_rw2"), "--type=uint32",
               f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&elem_count=512&name=TestLargeBoolArray",
               "--debug=4"]),
-        # Random 0s and 1s in all 512 words, so a write that lands at the wrong offset or stops
+        # Random bits in all 512 words, so a write that lands at the wrong offset or stops
         # short fails the check.
-        test("BOOL[512] array writes whole as 512 32-bit words",
+        test("large BOOL array writes whole as 512 32-bit words",
              [exe("tag_rw2"), "--type=uint32",
               f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&elem_count=512&name=TestLargeBoolArray",
-              "--debug=4", "--write=" + ",".join(str(random.randrange(2)) for _ in range(512)), "--check"]),
-        # One element, in the 16th 32-bit block of BOOLs, set and cleared.
-        test("BOOL[512] array element 500 set",
+              "--debug=4", "--write=" + ",".join(str(random.getrandbits(32)) for _ in range(512)), "--check"]),
+        # One BOOL set and cleared: BOOL 500 is bit 20 of word 15.
+        test("BOOL 500 of an array set",
              [exe("tag_rw2"), "--type=bit",
-              f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestLargeBoolArray[500]",
+              f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestLargeBoolArray[15].20",
               "--debug=4", "--write=1", "--check=1"]),
-        test("BOOL[512] array element 500 clear",
+        test("BOOL 500 of an array clear",
              [exe("tag_rw2"), "--type=bit",
-              f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestLargeBoolArray[500]",
+              f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestLargeBoolArray[15].20",
               "--debug=4", "--write=0", "--check=0"]),
         test("standard strings, Logix",
              [exe("strings"),
@@ -327,8 +327,8 @@ def build_manifest() -> list[Test]:
              [exe("simple"), f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&elem_count=10&name=TestBigArray"]),
         test("example bits, ControlLogix bit tag",
              [exe("bits"), f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestDINTArray[3].17"]),
-        test("example bits, ControlLogix BOOL array element",
-             [exe("bits"), f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestLargeBoolArray[100]"]),
+        test("example bits, ControlLogix BOOL in an array",
+             [exe("bits"), f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&name=TestLargeBoolArray[3].4"]),
         test("example strings write, ControlLogix",
              [exe("strings"), f"--tag=protocol=ab-eip&gateway={logix_gw}&path={logix_path}&plc=ControlLogix&elem_count=11&name=barcodes",
               "--write"]),
@@ -771,7 +771,7 @@ def build_logix_matrix() -> list[Test]:
         tests.append(test(f"{target.label}: identity",
                           [exe("get_identity"),
                            f"--tag=protocol=ab_eip&gateway={gw}&path={path}&plc=generic&name=@identity&debug=3"]))
-        # program tags too, and a UDT that cannot be read is a warning, not a failure.
+        # program tags too, and UDTs that cannot be read are a warning, not a failure.
         tests.append(test(f"{target.label}: tag listing and UDT definitions",
                           [exe("list_tags_cip"), f"--tag=protocol=ab-eip&gateway={gw}&path={path}"]))
         # Review defect R1: a second @tags read on the same handle must describe the same listing.
@@ -780,6 +780,7 @@ def build_logix_matrix() -> list[Test]:
         # data_format=json: two reads agree, the JSON has no zero byte, one entry per elem_count.
         tests.append(test(f"{target.label}: tag listing as JSON",
                           [exe("test_data_format"), f"--tag={base}&name=@tags&data_format=json"]))
+        tests.append(test(f"{target.label}: all UDTs as JSON", [exe("test_data_format"), f"--tag={base}&name=@udts"]))
         tests.append(test(f"{target.label}: tag listing as JSON, PLC type from Identity",
                           [exe("test_data_format"),
                            f"--tag=protocol=ab-eip&gateway={gw}&path={path}&name=@tags&data_format=json"]))

@@ -17,7 +17,7 @@ simple.c        Read an integer tag, add one to each element, write it back and 
                 Elements of 1, 2, 4 or 8 bytes.  Start here.
 
 bits.c          Read one bit, flip it, write it and read it back: a bit in a word (MyDINT.17,
-                B3:0/4), a BOOL, an element of a BOOL array or a Modbus coil.
+                B3:0/4), a BOOL, a BOOL of a BOOL array or a Modbus coil.
 
 strings.c       Print every string in a string tag; with --write, set new ones and print them
                 again.  Shows the str_* attributes for strings that are not the PLC's standard
@@ -72,7 +72,7 @@ ControlLogix and CompactLogix
     simple      '--tag=protocol=ab-eip&gateway=127.0.0.1&path=1,0&plc=ControlLogix&elem_count=10&name=TestBigArray'
     bits        '--tag=protocol=ab-eip&gateway=127.0.0.1&path=1,0&plc=ControlLogix&name=TestBigArray[3].17'
     bits        '--tag=protocol=ab-eip&gateway=127.0.0.1&path=1,0&plc=ControlLogix&name=TestBOOL'
-    bits        '--tag=protocol=ab-eip&gateway=127.0.0.1&path=1,0&plc=ControlLogix&name=TestBOOLArray[5]'
+    bits        '--tag=protocol=ab-eip&gateway=127.0.0.1&path=1,0&plc=ControlLogix&name=TestBOOLArray[1].5'
     strings     '--tag=protocol=ab-eip&gateway=127.0.0.1&path=1,0&plc=ControlLogix&elem_count=4&name=TestSTRINGArray' --write
     async       '--tag=protocol=ab-eip&gateway=127.0.0.1&path=1,0&plc=ControlLogix&name=TestBigArray[%d]'
     multithread '--tag=protocol=ab-eip&gateway=127.0.0.1&path=1,0&plc=ControlLogix&name=TestBigArray[0]'

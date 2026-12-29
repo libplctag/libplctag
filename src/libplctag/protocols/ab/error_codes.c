@@ -133,6 +133,8 @@ static const struct error_code_entry error_code_table[] = {
     {0x09, -1, PLCTAG_ERR_BAD_DATA, "Error in Data Segment"},
     {0x0A, -1, PLCTAG_ERR_BAD_STATUS, "Attribute list error"},
     {0x0B, -1, PLCTAG_ERR_DUPLICATE, "Already in requested mode/state"},
+    {0x0C, 0x8010, PLCTAG_ERR_BAD_STATUS, "PLC is downloading or starting up."},
+    {0x0C, 0x8011, PLCTAG_ERR_BAD_STATUS, "Tag memory error."},
     {0x0C, -1, PLCTAG_ERR_BAD_STATUS, "Object State Error"},
     {0x0D, -1, PLCTAG_ERR_DUPLICATE, "Object already exists."},
     {0x0E, -1, PLCTAG_ERR_NOT_ALLOWED, "Attribute not settable"},
@@ -152,6 +154,27 @@ static const struct error_code_entry error_code_table[] = {
     {0x1C, -1, PLCTAG_ERR_NO_DATA, "Missing attribute list entry data."},
     {0x1E, -1, PLCTAG_ERR_PARTIAL, "One or more bundled requests failed.."},
     {0x1D, -1, PLCTAG_ERR_BAD_DATA, "Invalid attribute value list."},
+    {0x1F, 0x0102, PLCTAG_ERR_NOT_ALLOWED, "I/O variable cannot be read, or variable is read-only."},
+    {0x1F, 0x0104, PLCTAG_ERR_OUT_OF_BOUNDS, "Address or size is past the end of the segment area."},
+    {0x1F, 0x1103, PLCTAG_ERR_OUT_OF_BOUNDS, "Address or size is past the end of the segment area."},
+    {0x1F, 0x2103, PLCTAG_ERR_NOT_ALLOWED, "Variable is a constant or read-only."},
+    {0x1F, 0x2104, PLCTAG_ERR_NOT_ALLOWED, "I/O variable cannot be read."},
+    {0x1F, 0x8001, PLCTAG_ERR_REMOTE_ERR, "Internal error in the PLC."},
+    {0x1F, 0x8007, PLCTAG_ERR_NOT_ALLOWED, "Variable cannot be accessed."},
+    {0x1F, 0x8029, PLCTAG_ERR_NOT_ALLOWED, "Region in the data segment cannot be accessed at once."},
+    {0x1F, 0x8031, PLCTAG_ERR_REMOTE_ERR, "Memory allocation error in the PLC."},
+    {0x1F, -1, PLCTAG_ERR_REMOTE_ERR, "Vendor specific error."},
+    {0x20, 0x8009, PLCTAG_ERR_BAD_PARAM, "Segment type error."},
+    {0x20, 0x800F, PLCTAG_ERR_BAD_PARAM, "Data length in the request is inconsistent."},
+    {0x20, 0x8017, PLCTAG_ERR_BAD_PARAM, "More than one element of a variable read or written by name."},
+    {0x20, 0x8018, PLCTAG_ERR_BAD_PARAM, "No elements, or elements past the end of the array."},
+    {0x20, 0x8021, PLCTAG_ERR_BAD_PARAM, "Additional type information length is not 0 or 2."},
+    {0x20, 0x8022, PLCTAG_ERR_BAD_PARAM, "Data type does not match the variable."},
+    {0x20, 0x8023, PLCTAG_ERR_BAD_PARAM, "Internal error in the PLC, command format."},
+    {0x20, 0x8024, PLCTAG_ERR_BAD_PARAM, "Internal error in the PLC, command length."},
+    {0x20, 0x8025, PLCTAG_ERR_BAD_PARAM, "Internal error in the PLC, invalid parameter."},
+    {0x20, 0x8027, PLCTAG_ERR_BAD_PARAM, "Internal error in the PLC, parameter error."},
+    {0x20, 0x8028, PLCTAG_ERR_BAD_PARAM, "Value is outside the variable's range or enumeration."},
     {0x20, -1, PLCTAG_ERR_BAD_PARAM, "Invalid parameter."},
     {0x21, -1, PLCTAG_ERR_DUPLICATE, "Write-once value or medium already written."},
     {0x22, -1, PLCTAG_ERR_BAD_REPLY, "Invalid Reply Received"},
@@ -256,6 +279,12 @@ fo_reply_t classify_fo_reply(const uint8_t *status, size_t status_size, uint16_t
 }
 
 
+/* the first extended status word, or 0 if there is none. */
+extern uint16_t cip_extended_status(const uint8_t *status, size_t status_size) {
+    return (uint16_t)((status_size >= 4 && status[1] >= 1) ? (status[2] | (status[3] << 8)) : 0);
+}
+
+
 int cip_check_reply(int32_t tag_id, uint8_t *reply, uint8_t *reply_end, uint8_t service, bool *partial) {
     cip_header *resp = (cip_header *)reply;
     size_t status_size = 0;
@@ -277,7 +306,8 @@ int cip_check_reply(int32_t tag_id, uint8_t *reply, uint8_t *reply_end, uint8_t 
 
     status_size = cip_error_data_size(&resp->status, reply_end);
 
-    pdebug(DEBUG_MODULE_AB_CIP, DEBUG_WARN, tag_id, "CIP request failed with status: 0x%x %s", (unsigned int)resp->status,
+    pdebug(DEBUG_MODULE_AB_CIP, DEBUG_WARN, tag_id, "CIP request failed with status: 0x%x/0x%04x %s",
+           (unsigned int)resp->status, (unsigned int)cip_extended_status(&resp->status, status_size),
            decode_cip_error_short(&resp->status, status_size));
 
     return decode_cip_error_code(&resp->status, status_size);

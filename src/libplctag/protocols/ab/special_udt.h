@@ -34,8 +34,81 @@
  ***************************************************************************/
 
 #include <libplctag/protocols/ab/tag.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+/*
+ * A UDT that the JSON is made from, the same for Logix and Omron, little-endian, one after the other.  Only used inside
+ * the library: an application never sees it.
+ *
+ * 0  record size in bytes (4), a multiple of 4
+ * 4  UDT ID (4)
+ * 8  instance size in bytes (4)
+ * 12 number of members (2)
+ * 14 structure handle, or Omron's CRC (2)
+ * 16 the members, 16 bytes each:
+ *      0  type word (2)
+ *      2  bit number of a BOOL (2)
+ *      4  ID of the member's UDT (4), 0 if it is not a structure
+ *      8  number of array elements (4), 0 if it is not an array
+ *      12 offset in the structure (4)
+ * then the UDT's name and one per member, each zero terminated, and zeros up to the record size.
+ */
+#define UDT_RECORD_HEADER_SIZE ((int32_t)16)
+#define UDT_RECORD_ID_OFFSET (4)
+#define UDT_RECORD_INSTANCE_SIZE_OFFSET (8)
+#define UDT_RECORD_NUM_MEMBERS_OFFSET (12)
+#define UDT_RECORD_HANDLE_OFFSET (14)
+
+#define UDT_RECORD_MEMBER_SIZE ((int32_t)16)
+#define UDT_RECORD_MEMBER_BIT_OFFSET (2)
+#define UDT_RECORD_MEMBER_UDT_ID_OFFSET (4)
+#define UDT_RECORD_MEMBER_COUNT_OFFSET (8)
+#define UDT_RECORD_MEMBER_OFFSET_OFFSET (12)
+
+/*
+ * A UDT as the raw @udt/N returns it, little-endian.  This format is deprecated: the nested UDT ID is the low 12 bits
+ * of the type and the element count has 16 bits, which is all a Logix needs but too little for an Omron.
+ *
+ * 0  UDT ID (2)
+ * 2  member description size, in the PLC's 32-bit words (4)
+ * 6  instance size in bytes (4)
+ * 10 number of members (2)
+ * 12 structure handle, or Omron's CRC (2)
+ * 14 the members, 8 bytes each: element count or bit number (2), type word (2), offset (4)
+ * then the names, as above.
+ */
+#define UDT_HEADER_SIZE ((int32_t)14)
+#define UDT_HEADER_WORDS_OFFSET (2)
+#define UDT_HEADER_SIZE_OFFSET (6)
+#define UDT_HEADER_MEMBERS_OFFSET (10)
+#define UDT_HEADER_HANDLE_OFFSET (12)
+#define UDT_MEMBER_SIZE ((int32_t)8)
+#define UDT_MEMBER_TYPE_OFFSET (2)
+#define UDT_MEMBER_OFFSET_OFFSET (4)
+
+/* @udts or @udt/N. */
+extern bool is_udt_tag_name(const char *name);
 
 extern int setup_udt_tag(ab_tag_p tag, const char *name);
 
-/* with data_format=json, rewrite a finished @udt/N read as JSON; nothing to do otherwise. */
-extern int special_udt_to_json(ab_tag_p tag);
+/* with data_format=json, rewrite the finished records in the tag's data as JSON; nothing to do otherwise. */
+extern int udt_records_to_json(ab_tag_p tag);
+
+/*
+ * The PLC's answer to @tags or @udt/N is in.  With data_format=json on a Logix, read the UDTs it refers to, to find
+ * which are strings, and then make the JSON.  PENDING while there are replies to come, each for check_udt_reply();
+ * otherwise the read is over.
+ */
+extern int find_string_udts(ab_tag_p tag);
+extern int check_udt_reply(ab_tag_p tag);
+
+/*
+ * How the string with this type is laid out.  False for anything else, and for a string whose layout is not known.
+ * is_member is for a member of a UDT, where an Omron or Micro800 string may not be laid out as it is on its own.
+ */
+extern bool find_string_layout(ab_tag_p tag, uint16_t type, uint32_t udt_id, uint32_t elem_size, bool is_member,
+                               tag_byte_order_t *layout);
+
+/* the lower of best and the ID of type's UDT, if that UDT comes after tag->udt_id and might be a string.  0 is none. */
+extern uint32_t lower_string_udt(ab_tag_p tag, uint16_t type, uint32_t best);

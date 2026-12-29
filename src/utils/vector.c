@@ -347,14 +347,12 @@ int ensure_capacity(vector_p vec, int capacity) {
     new_inc = num_incs * vec->max_inc;
 
     /* allocate the new data area */
-    new_data = (void **)mem_realloc(vec->data, (int)((sizeof(void *) * (size_t)(vec->capacity + new_inc))));
+    new_data = (void **)mem_realloc(vec->data, (int32_t)(sizeof(void *) * (size_t)vec->capacity),
+                                    (int32_t)(sizeof(void *) * (size_t)(vec->capacity + new_inc)));
     if(!new_data) {
         pdebug(DEBUG_MODULE_UTILS, DEBUG_ERROR, 0, "Unable to allocate new data area!");
         return PLCTAG_ERR_NO_MEM;
     }
-
-    /* clear the new area */
-    mem_set(&new_data[vec->capacity], 0, (int)(sizeof(void *) * (size_t)new_inc)); /* clear the new area */
 
     vec->data = new_data;
 

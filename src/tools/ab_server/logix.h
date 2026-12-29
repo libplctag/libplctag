@@ -45,12 +45,14 @@
  * is left of out.
  *
  *   Get Instance Attribute List (0x55) on the Symbol object (class 0x6B).
- *   Get Attribute List (0x03) and Read Template (0x4C) on the Template object (class 0x6C).
+ *   Get Attribute List (0x03) and Read Template (0x4C) on the Template object (class 0x6C), and on a
+ *   ControlLogix service 0x55 there too, which Rockwell does not document (seen on an L61).
  */
 #define CIP_SRV_GET_ATTRIBUTE_LIST ((uint8_t)0x03)
 #define CIP_SRV_LIST_TAGS ((uint8_t)0x55)
 #define CIP_CLASS_TEMPLATE ((uint16_t)0x6c)
 
 extern byte_slice_t logix_list_tags(cip_request_t *req, byte_slice_t out, plc_s *plc);
+extern byte_slice_t logix_list_templates(cip_request_t *req, byte_slice_t out, plc_s *plc);
 extern byte_slice_t logix_template_get_attribute_list(cip_request_t *req, byte_slice_t out, plc_s *plc);
 extern byte_slice_t logix_template_read(cip_request_t *req, byte_slice_t out, plc_s *plc);

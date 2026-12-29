@@ -42,6 +42,7 @@
 #include <libplctag/protocols/ab/eip_cip.h>
 #include <libplctag/protocols/ab/error_codes.h>
 #include <libplctag/protocols/ab/session.h>
+#include <libplctag/protocols/ab/special_common.h>
 #include <libplctag/protocols/ab/tag.h>
 #include <platform.h>
 #include <utils/attr.h>
@@ -139,11 +140,17 @@ static int calculate_write_data_per_packet(ab_tag_p tag);
 static bool uses_segments(ab_tag_p tag);
 static bool is_counted_string(ab_tag_p tag);
 static int max_read_data_size(ab_tag_p tag);
+static plctag_error_code_t omron_variable_size(uint8_t *data, uint8_t *data_end, int64_t *size);
+static ab_data_kind_t omron_base_kind(uint8_t type);
+static ab_data_kind_t omron_variable_kind(uint8_t *data, uint8_t *data_end);
 static bool name_has_index(ab_tag_p tag);
+static bool name_ends_in_index(ab_tag_p tag);
+static bool asks_for_attributes(ab_tag_p tag);
+static bool is_single_bool(ab_tag_p tag);
 static int segment_read_budget(ab_tag_p tag);
 static bool reads_in_segments(ab_tag_p tag);
 static int encode_segment_path(ab_tag_p tag, uint8_t *dest, int byte_offset, int size);
-static int check_size_probe_status(ab_tag_p tag);
+static plctag_error_code_t check_attributes_status(ab_tag_p tag);
 static int64_t max_reply_data_size(ab_tag_p tag);
 
 static int tag_read_start_unsafe(plc_tag_p tag_arg);
@@ -208,7 +215,7 @@ tag_byte_order_t cip_short_string_byte_order = {.is_allocated = 0,
                                                 .str_pad_bytes = 0};
 
 
-/* Omron NJ/NX strings: a 2-byte count, then the characters, zero terminated. */
+/* Omron NJ/NX strings: a 2-byte count, then the characters, with no zero after them. */
 tag_byte_order_t omron_tag_byte_order = {.is_allocated = 0,
 
                                          .int16_order = {0, 1},
@@ -220,7 +227,7 @@ tag_byte_order_t omron_tag_byte_order = {.is_allocated = 0,
                                          .str_is_defined = 1,
                                          .str_is_counted = 1,
                                          .str_is_fixed_length = 0,
-                                         .str_is_zero_terminated = 1,
+                                         .str_is_zero_terminated = 0,
                                          .str_is_byte_swapped = 0,
 
                                          .str_pad_to_multiple_bytes = 1,
@@ -245,15 +252,24 @@ tag_byte_order_t omron_tag_byte_order = {.is_allocated = 0,
 /* the largest atomic type; a segment is cut on a multiple of it so no member is split. */
 #define CIP_MAX_ATOMIC_SIZE (8)
 
-/* an NJ/NX refuses a plain read too large for one reply with this, and does not say the size. */
+/* the ab_server simulator refuses a plain read too large for one reply with this; not confirmed on an NJ/NX. */
 #define CIP_STATUS_REPLY_TOO_LARGE ((uint8_t)0x11)
 
 #define CIP_SYMBOLIC_SEGMENT ((uint8_t)0x91)
+#define CIP_ELEMENT_SEGMENT_8 ((uint8_t)0x28)
+#define CIP_ELEMENT_SEGMENT_16 ((uint8_t)0x29)
+#define CIP_ELEMENT_SEGMENT_32 ((uint8_t)0x2A)
 #define CIP_CMD_GET_ATTRIBUTES_ALL ((uint8_t)0x01)
 #define CIP_DATA_TYPE_STRING ((uint8_t)0xD0)
+#define CIP_DATA_TYPE_STRUCT ((uint8_t)0xA2)
+#define CIP_DATA_TYPE_ARRAY ((uint8_t)0xA3)
+#define OMRON_DATA_TYPE_UNION ((uint8_t)0x0C)
 
-/* the Logix STRING is a built-in UDT with this fixed handle: a 4-byte count, 82 characters and 2 pad bytes. */
-#define LOGIX_STRING_STRUCT_HANDLE ((uint16_t)0x0FCE)
+/* what an NJ/NX sends for one BOOL, its value and its forced status, and the longest STRING that can be declared on one. */
+#define OMRON_BOOL_SIZE (2)
+#define OMRON_MAX_STRING_SIZE (1986)
+
+/* the Logix STRING: a 4-byte count, 82 characters and 2 pad bytes. */
 #define LOGIX_STRING_SIZE (88)
 #define CIP_DATA_TYPE_SHORT_STRING ((uint8_t)0xDA)
 
@@ -445,8 +461,7 @@ int build_read_request(ab_tag_p tag, int byte_offset) {
     read_cmd = ab_plc_type_get(tag->plc_type)->fragmented ? AB_EIP_CMD_CIP_READ_FRAG : AB_EIP_CMD_CIP_READ;
 
     /* reply_size stays 0, unknown, unless this PLC needs it and it can be worked out. */
-    if(tag->size_probe) {
-        /* Get Attributes All on the variable gives its size; the reply size is not known. */
+    if(asks_for_attributes(tag)) {
         *data++ = CIP_CMD_GET_ATTRIBUTES_ALL;
         mem_copy(data, tag->encoded_name, tag->encoded_name_size);
         data += tag->encoded_name_size;
@@ -772,6 +787,10 @@ int build_write_request(ab_tag_p tag, int byte_offset) {
 
     /* now copy the data to write */
     mem_copy(data, tag->data + tag->offset, write_size);
+
+    /* the forced status is for the PLC to give; manual W506, 7-7-3, says to write it as 0. */
+    if(is_single_bool(tag) && write_size == OMRON_BOOL_SIZE) { data[1] = 0; }
+
     data += write_size;
     tag->offset += write_size;
 
@@ -838,7 +857,7 @@ static int check_read_status(ab_tag_p tag) {
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_SPEW, tag->tag_id, "Starting.");
 
-    if(tag->size_probe) { return check_size_probe_status(tag); }
+    if(asks_for_attributes(tag)) { return check_attributes_status(tag); }
 
     /* The request is valid. */
 
@@ -868,17 +887,14 @@ static int check_read_status(ab_tag_p tag) {
            && (cip_resp->status != AB_CIP_STATUS_FRAG || !ab_plc_type_get(tag->plc_type)->fragmented)) {
             size_t status_size = cip_error_data_size((uint8_t *)&cip_resp->status, data_end);
 
-            pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "CIP read failed with status: 0x%x %s", cip_resp->status,
+            pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "CIP read failed with status: 0x%x/0x%04x %s",
+                   cip_resp->status, (unsigned int)cip_extended_status(&cip_resp->status, status_size),
                    decode_cip_error_short((uint8_t *)&cip_resp->status, status_size));
 
             rc = decode_cip_error_code((uint8_t *)&cip_resp->status, status_size);
 
-            /* too large for one reply: find the size, then read it in segments. */
-            if(cip_resp->status == CIP_STATUS_REPLY_TOO_LARGE && !segmented && uses_segments(tag)) {
-                pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_DETAIL, tag->tag_id, "Too large for one reply, asking for its size.");
-                tag->size_probe = true;
-                rc = PLCTAG_STATUS_PENDING;
-            }
+            /* the variable is larger than the PLC said before, so the next read asks again. */
+            if(cip_resp->status == CIP_STATUS_REPLY_TOO_LARGE && uses_segments(tag)) { tag->data_kind = AB_DATA_NOT_ASKED; }
 
             break;
         }
@@ -932,11 +948,18 @@ static int check_read_status(ab_tag_p tag) {
                     tag->encoded_type_info_size = type_length;
                     mem_copy(tag->encoded_type_info, data, tag->encoded_type_info_size);
 
+                    /* an element's name says that it is no array, and its reply says what it is. */
+                    if(ab_plc_type_get(tag->plc_type)->describes_variables && name_ends_in_index(tag)) {
+                        tag->data_kind = omron_base_kind(*data);
+                    }
+
                     /*
-                     * A BOOL array.  Rockwell sends it as DWORD with a 32-bit word per BOOL; an Omron
-                     * as BOOL with the bits packed, which is the only way more than one BOOL comes back.
+                     * A BOOL array.  Rockwell sends it as DWORD with 32 BOOLs in each.  An Omron
+                     * sends a whole one as BOOL with the bits packed into 2-byte words, and elements
+                     * read from an index as a byte each.  Up to 16 packed BOOLs look like one BOOL.
                      */
-                    if(*data == AB_CIP_DATA_DWORD || (*data == AB_CIP_DATA_BIT && tag->elem_count > 1)) {
+                    if(*data == AB_CIP_DATA_DWORD
+                       || (*data == AB_CIP_DATA_BIT && !name_has_index(tag) && payload_size > type_length + OMRON_BOOL_SIZE)) {
                         tag->elem_type = AB_TYPE_BOOL_ARRAY;
                     }
                 } else {
@@ -960,8 +983,13 @@ static int check_read_status(ab_tag_p tag) {
             /* check payload size now that we have bumped past the data type info. */
             payload_size = (data_end - data);
 
-            /* the reply's type gives the most data that many elements can take; a PLC sending more is broken or hostile. */
-            if(max_reply_data_size(tag) > 0 && (int64_t)payload_size + tag->offset > max_reply_data_size(tag)) {
+            /*
+             * The reply's type gives the most data that many elements can take; a PLC sending more is
+             * broken or hostile.  It matters where fragments could go on forever.  An Omron sends none,
+             * and sends a whole array for an element count of one.
+             */
+            if(ab_plc_type_get(tag->plc_type)->fragmented && max_reply_data_size(tag) > 0
+               && (int64_t)payload_size + tag->offset > max_reply_data_size(tag)) {
                 pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id,
                        "Reply data of %" PRId64 " bytes is more than %" PRId64 " bytes, the most %d elements of type 0x%02x can take!",
                        (int64_t)payload_size + tag->offset, max_reply_data_size(tag), tag->elem_count, tag->encoded_type_info[0]);
@@ -986,7 +1014,7 @@ static int check_read_status(ab_tag_p tag) {
                 pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_DETAIL, tag->tag_id, "Increasing tag buffer size to %d bytes.", new_size);
 
                 /* on failure the tag keeps its old buffer and size. */
-                new_data = (uint8_t *)mem_realloc(tag->data, new_size);
+                new_data = (uint8_t *)mem_realloc(tag->data, tag->size, new_size);
                 if(!new_data) {
                     pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "Unable to reallocate tag data memory!");
                     rc = PLCTAG_ERR_NO_MEM;
@@ -1028,9 +1056,6 @@ static int check_read_status(ab_tag_p tag) {
 
     /* clean up the request */
     ab_tag_abort_request_only_unsafe(tag);
-
-    /* the size probe goes next. */
-    if(rc == PLCTAG_STATUS_PENDING) { rc = tag_read_start_unsafe((plc_tag_p)tag); }
 
     /* are we actually done? */
     if(rc == PLCTAG_STATUS_OK) {
@@ -1127,7 +1152,8 @@ static int check_write_status(ab_tag_p tag) {
         if(cip_resp->status != AB_CIP_STATUS_OK && cip_resp->status != AB_CIP_STATUS_FRAG) {
             size_t status_size = cip_error_data_size((uint8_t *)&cip_resp->status, tag->req->data + tag->req->request_size);
 
-            pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "CIP read failed with status: 0x%x %s", cip_resp->status,
+            pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "CIP read failed with status: 0x%x/0x%04x %s",
+                   cip_resp->status, (unsigned int)cip_extended_status(&cip_resp->status, status_size),
                    decode_cip_error_short((uint8_t *)&cip_resp->status, status_size));
             rc = decode_cip_error_code((uint8_t *)&cip_resp->status, status_size);
             break;
@@ -1285,11 +1311,11 @@ static bool is_counted_string(ab_tag_p tag) {
 
 
 /*
- * The most data a read of the whole tag can return: the size the last read found or, for strings,
- * whose text can have grown since, the most their type can hold.
+ * The most data a read of a whole Omron tag can return: the size the last read found or, for
+ * strings, whose text can have grown since, the most a STRING can be declared to hold.
  */
 static int max_read_data_size(ab_tag_p tag) {
-    int64_t type_max = is_counted_string(tag) ? max_reply_data_size(tag) : 0;
+    int64_t type_max = is_counted_string(tag) ? (int64_t)(2 + OMRON_MAX_STRING_SIZE) * tag->elem_count : 0;
 
     return (type_max > tag->size) ? (int)type_max : tag->size;
 }
@@ -1310,6 +1336,48 @@ static bool name_has_index(ab_tag_p tag) {
     }
 
     return false;
+}
+
+
+/* true when the encoded name is that of an array element: MyArray[3] is, MyUDTs[3].Flags is not. */
+static bool name_ends_in_index(ab_tag_p tag) {
+    bool ends_in_index = false;
+    int32_t i = 1; /* past the word count */
+
+    while(i + 1 < tag->encoded_name_size) {
+        uint8_t segment = tag->encoded_name[i];
+
+        ends_in_index = (segment != CIP_SYMBOLIC_SEGMENT);
+
+        if(segment == CIP_SYMBOLIC_SEGMENT) {
+            int32_t name_len = tag->encoded_name[i + 1];
+
+            i += 2 + name_len + (name_len & 1);
+        } else if(segment == CIP_ELEMENT_SEGMENT_8) {
+            i += 2;
+        } else if(segment == CIP_ELEMENT_SEGMENT_16) {
+            i += 4;
+        } else if(segment == CIP_ELEMENT_SEGMENT_32) {
+            i += 6;
+        } else {
+            return false;
+        }
+    }
+
+    return ends_in_index;
+}
+
+
+/* the read about to go out, or in flight, is Get Attributes All, which comes before the first read of the data. */
+static bool asks_for_attributes(ab_tag_p tag) {
+    return tag->data_kind == AB_DATA_NOT_ASKED && ab_plc_type_get(tag->plc_type)->describes_variables
+           && !name_ends_in_index(tag);
+}
+
+
+/* one BOOL, whose second byte is not data.  An array of up to 16 BOOLs has the same type and size on the wire. */
+static bool is_single_bool(ab_tag_p tag) {
+    return tag->data_kind == AB_DATA_ATOMIC && tag->encoded_type_info[0] == AB_CIP_DATA_BIT && tag->elem_count == 1;
 }
 
 
@@ -1367,11 +1435,7 @@ static int64_t max_reply_data_size(ab_tag_p tag) {
         case AB_CIP_DATA_LTIME: elem_max = 8; break;
 
         case AB_CIP_DATA_SHORT_STRING: elem_max = 1 + 255; break;
-        /*
-         * The CIP STRING holds a 2-byte count and 82 bytes of characters on every PLC.  Only the
-         * wire encoding differs: Rockwell sends all 84 bytes; Omron sends the count, the valid
-         * characters and a NUL, which is one byte more than 84 if all 82 are used.
-         */
+        /* a 2-byte count, 82 bytes of characters and perhaps a NUL. */
         case AB_CIP_DATA_STRING: elem_max = 2 + 82 + 1; break;
         case AB_CIP_DATA_STRING2: elem_max = 2 + (2 * 65535); break;
 
@@ -1414,69 +1478,104 @@ static int encode_segment_path(ab_tag_p tag, uint8_t *dest, int byte_offset, int
 
 
 /*
- * The reply to Get Attributes All on the variable: its size (4), type (1) and array element
- * type (1).  The size is one element's, so the tag's elem_count elements from the start are
- * then read in segments.
- *
- * ponytail: that an NJ/NX refuses an oversized read with 0x11, rather than another error, is
- * not confirmed on hardware; the simulator does.
+ * The bytes a whole variable takes on the wire, from Get Attributes All: the size (4) of the
+ * variable or of one array element, the type (1), the array element type (1), the number of
+ * dimensions (1), a pad and each dimension (4).  A BOOL array is packed into 2-byte words.
  */
-static int check_size_probe_status(ab_tag_p tag) {
+static plctag_error_code_t omron_variable_size(uint8_t *data, uint8_t *data_end, int64_t *size) {
+    int64_t count = 1;
+    bool is_array = false;
+    uint8_t num_dims = 0;
+    uint8_t elem_type = 0;
+
+    *size = 0;
+
+    if(data_end - data < 8) { return PLCTAG_ERR_TOO_SMALL; }
+
+    is_array = (data[4] == CIP_DATA_TYPE_ARRAY);
+    elem_type = is_array ? data[5] : data[4];
+    num_dims = is_array ? data[6] : 0;
+
+    if(data_end - data < 8 + (4 * (ptrdiff_t)num_dims)) { return PLCTAG_ERR_TOO_SMALL; }
+
+    for(size_t i = 0; i < num_dims; i++) {
+        count *= special_get_u32(data + 8 + (4 * i));
+
+        /* no more bits than the largest tag has, so the product cannot overflow. */
+        if(count > (int64_t)AB_MAX_TAG_DATA_SIZE * 8) { return PLCTAG_ERR_TOO_LARGE; }
+    }
+
+    *size = special_get_u32(data) * count;
+    if(is_array && elem_type == AB_CIP_DATA_BIT) { *size = ((count + 15) / 16) * 2; }
+
+    if(elem_type == CIP_DATA_TYPE_STRING || *size <= 0 || *size > AB_MAX_TAG_DATA_SIZE) { return PLCTAG_ERR_TOO_LARGE; }
+
+    return PLCTAG_STATUS_OK;
+}
+
+
+static ab_data_kind_t omron_base_kind(uint8_t type) {
+    bool is_struct = (type == CIP_DATA_TYPE_STRUCT || type == AB_CIP_DATA_ABREV_STRUCT || type == OMRON_DATA_TYPE_UNION);
+
+    return is_struct ? AB_DATA_STRUCT : AB_DATA_ATOMIC;
+}
+
+
+/* what a variable is, from the same reply. */
+static ab_data_kind_t omron_variable_kind(uint8_t *data, uint8_t *data_end) {
+    if(data_end - data < 8) { return AB_DATA_UNKNOWN; }
+
+    if(data[4] == CIP_DATA_TYPE_ARRAY) { return (ab_data_kind_t)(omron_base_kind(data[5]) | AB_DATA_ARRAY); }
+
+    return omron_base_kind(data[4]);
+}
+
+
+/*
+ * The reply to Get Attributes All on the variable; the read of its data goes next.  The size is needed first, because an
+ * Omron takes a variable by name only whole, and one too large for a reply has to be read in segments.
+ *
+ * An NJ/NX can refuse this for a member of a structure (aphyt allows for it), so a refusal does not fail the read.
+ */
+static plctag_error_code_t check_attributes_status(ab_tag_p tag) {
     uint8_t *data = tag->req->data + sizeof(cip_header);
     uint8_t *data_end = tag->req->data + tag->req->request_size;
-    int64_t total = 0;
-    int rc = PLCTAG_STATUS_OK;
+    int64_t size = 0;
+    plctag_error_code_t rc = PLCTAG_STATUS_OK;
 
-    tag->size_probe = false;
+    tag->data_kind = AB_DATA_UNKNOWN;
 
     do {
-        rc = cip_check_reply(tag->tag_id, tag->req->data, data_end, CIP_CMD_GET_ATTRIBUTES_ALL, NULL);
-        if(rc != PLCTAG_STATUS_OK) { break; }
+        uint8_t *new_data = NULL;
 
-        if(data_end - data < 6) {
-            pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "Variable attributes reply is too short!");
-            rc = PLCTAG_ERR_TOO_SMALL;
+        if(cip_check_reply(tag->tag_id, tag->req->data, data_end, CIP_CMD_GET_ATTRIBUTES_ALL, NULL) != PLCTAG_STATUS_OK) {
+            pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "The PLC did not describe the variable, reading it anyway.");
             break;
         }
 
-        total = (int64_t)((uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24))
-                * tag->elem_count;
+        tag->data_kind = omron_variable_kind(data, data_end);
 
-        if(data[4] == CIP_DATA_TYPE_STRING || data[5] == CIP_DATA_TYPE_STRING || total <= 0 || total > AB_MAX_TAG_DATA_SIZE) {
-            pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id,
-                   "Variable of %" PRId64 " bytes, type 0x%02x, cannot be read in segments!", total, (unsigned int)data[4]);
-            rc = PLCTAG_ERR_TOO_LARGE;
+        pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_DETAIL, tag->tag_id, "Variable is of kind 0x%02x.", (unsigned int)tag->data_kind);
+
+        /* a string's size is its text's, which only the data gives. */
+        if(!uses_segments(tag) || omron_variable_size(data, data_end, &size) != PLCTAG_STATUS_OK || size == tag->size) { break; }
+
+        new_data = (uint8_t *)mem_realloc(tag->data, tag->size, (int32_t)size);
+        if(!new_data) {
+            pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "Unable to reallocate tag data memory!");
+            rc = PLCTAG_ERR_NO_MEM;
             break;
         }
 
-        if(total != tag->size) {
-            uint8_t *new_data = (uint8_t *)mem_realloc(tag->data, (int)total);
-
-            if(!new_data) {
-                rc = PLCTAG_ERR_NO_MEM;
-                break;
-            }
-
-            tag->data = new_data;
-            tag->size = (int)total;
-        }
-
+        tag->data = new_data;
+        tag->size = (int32_t)size;
         tag->elem_size = tag->size / tag->elem_count;
         tag->offset = 0;
-
-        /* small enough for one read means the refusal was not about size; asking again would loop. */
-        if(!reads_in_segments(tag)) {
-            pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "Read of %d bytes was refused as too large!", tag->size);
-            rc = PLCTAG_ERR_TOO_LARGE;
-            break;
-        }
-
-        pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_DETAIL, tag->tag_id, "Variable is %d bytes, reading it in segments.", tag->size);
     } while(0);
 
     ab_tag_abort_request_only_unsafe(tag);
 
-    if(rc == PLCTAG_STATUS_OK) { rc = tag_read_start_unsafe((plc_tag_p)tag); }
+    if(rc == PLCTAG_STATUS_OK) { rc = (plctag_error_code_t)tag_read_start_unsafe((plc_tag_p)tag); }
 
     if(rc != PLCTAG_STATUS_PENDING) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "Error reading tag data! rc=%d %s", rc, plc_tag_decode_error(rc));

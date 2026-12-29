@@ -359,6 +359,38 @@ LIB_EXPORT int32_t plc_tag_shutdown(void);
 
 
 /**
+ * @brief Data types, the same for every PLC type.
+ *
+ * The "data_type" of a tag or a UDT field in the JSON of @tags, @udts and @udt/N is one of these names
+ * without the PLCTAG_TYPE_ prefix, such as "INT32".  The numbers do not change; new types go at the end.
+ */
+typedef enum {
+    PLCTAG_TYPE_UNKNOWN = 0,     /* The library has no type for what the PLC reported */
+    PLCTAG_TYPE_BOOL = 1,        /* One BOOL */
+    PLCTAG_TYPE_BOOL_ARRAY = 2,  /* An array of BOOL; how the bits are packed depends on the PLC */
+    PLCTAG_TYPE_INT8 = 3,        /* Signed 8-bit integer */
+    PLCTAG_TYPE_INT16 = 4,       /* Signed 16-bit integer */
+    PLCTAG_TYPE_INT32 = 5,       /* Signed 32-bit integer, or an enumeration */
+    PLCTAG_TYPE_INT64 = 6,       /* Signed 64-bit integer */
+    PLCTAG_TYPE_UINT8 = 7,       /* Unsigned 8-bit integer or 8-bit string of bits */
+    PLCTAG_TYPE_UINT16 = 8,      /* Unsigned 16-bit integer or 16-bit string of bits */
+    PLCTAG_TYPE_UINT32 = 9,      /* Unsigned 32-bit integer or 32-bit string of bits */
+    PLCTAG_TYPE_UINT64 = 10,     /* Unsigned 64-bit integer or 64-bit string of bits */
+    PLCTAG_TYPE_FLOAT32 = 11,    /* 32-bit floating point */
+    PLCTAG_TYPE_FLOAT64 = 12,    /* 64-bit floating point */
+    PLCTAG_TYPE_STRING = 13,     /* A string; the layout is given by the str_* attributes */
+    PLCTAG_TYPE_DATE = 14,       /* A date */
+    PLCTAG_TYPE_TIME = 15,       /* A length of time */
+    PLCTAG_TYPE_TIME_OF_DAY = 16, /* A time of day */
+    PLCTAG_TYPE_DATE_TIME = 17,  /* A date and time of day */
+    PLCTAG_TYPE_UDT = 18,        /* A structure */
+    PLCTAG_TYPE_UNION = 19,      /* A union */
+    PLCTAG_TYPE_BCD16 = 20,      /* 4 BCD digits in 16 bits */
+    PLCTAG_TYPE_BCD32 = 21,      /* 8 BCD digits in 32 bits */
+    PLCTAG_TYPE_BCD64 = 22       /* 16 BCD digits in 64 bits */
+} plctag_type_t;
+
+/**
  * @brief Connection Status Values.
  *
  * Values returned by plc_tag_get_int_attribute() when querying

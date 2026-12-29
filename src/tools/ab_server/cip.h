@@ -126,6 +126,8 @@ typedef struct {
 #define CIP_ERR_TOO_MUCH_DATA ((uint8_t)0x15)
 #define CIP_ERR_OBJECT_DOES_NOT_EXIST ((uint8_t)0x16)
 #define CIP_ERR_EMBEDDED_SERVICE ((uint8_t)0x1e)
+#define CIP_ERR_VENDOR_SPECIFIC ((uint8_t)0x1f)
+#define CIP_ERR_BAD_PARAMETER ((uint8_t)0x20)
 
 #define CIP_ERR_EX_DUPLICATE_CONN ((uint16_t)0x0100)
 #define CIP_ERR_EX_LINK_OFFLINE ((uint16_t)0x0800)

@@ -5677,7 +5677,7 @@ int resize_tag_buffer_unsafe(plc_tag_p tag, int new_size) {
 
         pdebug(DEBUG_MODULE_LIB, DEBUG_INFO, tag->tag_id, "Changing the tag buffer size from %d to %d.", tag->size, new_size);
 
-        new_data = mem_realloc(tag->data, (int)new_size);
+        new_data = mem_realloc(tag->data, tag->size, (int32_t)new_size);
         if(!new_data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Unable to allocate new tag data buffer!");
             rc = PLCTAG_ERR_NO_MEM;

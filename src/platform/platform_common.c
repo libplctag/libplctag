@@ -46,6 +46,7 @@
 #include <limits.h>
 #include <math.h>
 #include <platform.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -68,13 +69,27 @@ void mem_free(const void *mem) {
 }
 
 
-void *mem_realloc(void *orig, int32_t size) {
-    if(size <= 0) {
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "New allocation size must be greater than zero bytes!");
+/*
+ * old_size is how much of orig is in use, at most what it was allocated with.  Bytes past it are zero in the new block, and
+ * bytes past new_size are zeroed before the block is given up.  If this fails, orig is still valid, but with those zeros.
+ */
+void *mem_realloc(void *orig, int32_t old_size, int32_t new_size) {
+    uint8_t *data = NULL;
+
+    if(old_size < 0 || new_size <= 0) {
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Cannot resize a block from %d to %d bytes!", (int)old_size, (int)new_size);
         return NULL;
     }
 
-    return realloc(orig, (size_t)(ssize_t)size);
+    if(!orig) { return mem_alloc(new_size); }
+
+    if(new_size < old_size) { memset((uint8_t *)orig + new_size, 0, (size_t)(old_size - new_size)); }
+
+    data = (uint8_t *)realloc(orig, (size_t)new_size);
+
+    if(data && new_size > old_size) { memset(data + old_size, 0, (size_t)(new_size - old_size)); }
+
+    return data;
 }
 
 
