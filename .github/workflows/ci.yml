@@ -77,7 +77,7 @@ jobs:
           OUT: ${{ runner.temp }}
           CMAKE_BUILD_PARALLEL_LEVEL: 4
         run: |
-          mkdir -p "$OUT/zips" "$OUT/packages"
+          mkdir -p "$OUT/packages"
 
           # build NAME [cmake options]
           build() {
@@ -87,10 +87,11 @@ jobs:
             cmake --build "$OUT/$name" --verbose
           }
 
-          # pack NAME KIND FILES: libplctag_VERSION_NAME_KIND.zip, or without _KIND if KIND is empty.
+          # pack NAME KIND FILES: zips/NAME/libplctag_VERSION_NAME_KIND.zip, or without _KIND if KIND is empty.
           # Quote patterns in FILES: they are for bin_dist.
           pack() {
-            local zip="$OUT/zips/libplctag_${VERSION}_$1${2:+_$2}.zip"
+            local zip="$OUT/zips/$1/libplctag_${VERSION}_$1${2:+_$2}.zip"
+            mkdir -p "$OUT/zips/$1"
             cd "$OUT/$1/bin_dist"
             shift 2
             zip -r "$zip" $@
@@ -133,15 +134,54 @@ jobs:
           for file in *.deb *.rpm; do
             mv "$file" "$OUT/packages/${file%.*}_EXP.${file##*.}"
           done
-          ls -la "$OUT/zips" "$OUT/packages"
+          ls -laR "$OUT/zips" "$OUT/packages"
+          echo "NATIVE=$NATIVE" >> $GITHUB_ENV
 
-      - name: Upload glibc and musl release files
+      # One upload per OS and processor, so that nobody has to download the others.
+      - name: Upload ${{ env.NATIVE }}_zips
         uses: actions/upload-artifact@v7
         with:
-          name: linux_${{ matrix.arch }}_release
-          path: |
-            ${{ runner.temp }}/zips/*.zip
-            ${{ runner.temp }}/packages/*
+          name: libplctag_${{ env.VERSION }}_${{ env.NATIVE }}_zips
+          path: ${{ runner.temp }}/zips/${{ env.NATIVE }}/*.zip
+          if-no-files-found: error
+
+      - name: Upload ${{ env.NATIVE }}_packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: libplctag_${{ env.VERSION }}_${{ env.NATIVE }}_packages
+          path: ${{ runner.temp }}/packages/*
+          if-no-files-found: error
+
+      - name: Upload ubuntu_x64_musl_zips
+        if: matrix.arch == 'x86_64'
+        uses: actions/upload-artifact@v7
+        with:
+          name: libplctag_${{ env.VERSION }}_ubuntu_x64_musl_zips
+          path: ${{ runner.temp }}/zips/ubuntu_x64_musl/*.zip
+          if-no-files-found: error
+
+      - name: Upload ubuntu_x86_zips
+        if: matrix.arch == 'x86_64'
+        uses: actions/upload-artifact@v7
+        with:
+          name: libplctag_${{ env.VERSION }}_ubuntu_x86_zips
+          path: ${{ runner.temp }}/zips/ubuntu_x86/*.zip
+          if-no-files-found: error
+
+      - name: Upload ubuntu_armv6_zips
+        if: matrix.arch == 'x86_64'
+        uses: actions/upload-artifact@v7
+        with:
+          name: libplctag_${{ env.VERSION }}_ubuntu_armv6_zips
+          path: ${{ runner.temp }}/zips/ubuntu_armv6/*.zip
+          if-no-files-found: error
+
+      - name: Upload ubuntu_armv7_hf_zips
+        if: matrix.arch == 'x86_64'
+        uses: actions/upload-artifact@v7
+        with:
+          name: libplctag_${{ env.VERSION }}_ubuntu_armv7_hf_zips
+          path: ${{ runner.temp }}/zips/ubuntu_armv7_hf/*.zip
           if-no-files-found: error
 
       - name: Prepare build directory on host
@@ -492,18 +532,18 @@ jobs:
           OUT: ${{ runner.temp }}
           CMAKE_BUILD_PARALLEL_LEVEL: 4
         run: |
-          mkdir -p "$OUT/zips"
           for arch in x86_64 arm64; do
             if [ $arch = x86_64 ]; then name=macos_x64; else name=macos_aarch64; fi
+            mkdir -p "$OUT/zips/$name"
             cmake -S . -B "$OUT/$name" -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_OSX_ARCHITECTURES=$arch -DCMAKE_VERBOSE_MAKEFILE=On
             cmake --build "$OUT/$name" --verbose
 
             cd "$OUT/$name/bin_dist"
             test "$(lipo -archs libplctag.dylib)" = $arch
             codesign --verify --verbose libplctag.dylib || [ $arch = x86_64 ]
-            zip -r "$OUT/zips/libplctag_${VERSION}_${name}_dev.zip" libplctag.*
-            zip -r "$OUT/zips/libplctag_${VERSION}_${name}_tools.zip" libplctag.* ab_server list_tags_cip
-            zip -r "$OUT/zips/libplctag_${VERSION}_${name}.zip" .
+            zip -r "$OUT/zips/$name/libplctag_${VERSION}_${name}_dev.zip" libplctag.*
+            zip -r "$OUT/zips/$name/libplctag_${VERSION}_${name}_tools.zip" libplctag.* ab_server list_tags_cip
+            zip -r "$OUT/zips/$name/libplctag_${VERSION}_${name}.zip" .
             cd - > /dev/null
           done
 
@@ -522,11 +562,18 @@ jobs:
             logs/*.log
           retention-days: 7
 
-      - name: Upload release files
+      - name: Upload macos_x64_zips
         uses: actions/upload-artifact@v7
         with:
-          name: macos_release
-          path: ${{ runner.temp }}/zips/*.zip
+          name: libplctag_${{ env.VERSION }}_macos_x64_zips
+          path: ${{ runner.temp }}/zips/macos_x64/*.zip
+          if-no-files-found: error
+
+      - name: Upload macos_aarch64_zips
+        uses: actions/upload-artifact@v7
+        with:
+          name: libplctag_${{ env.VERSION }}_macos_aarch64_zips
+          path: ${{ runner.temp }}/zips/macos_aarch64/*.zip
           if-no-files-found: error
 
   windows_msvc_matrix:
