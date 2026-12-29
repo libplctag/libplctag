@@ -6,11 +6,10 @@
 # Usage:
 #   run_local_matrix_vm.sh [run_local_matrix.py arguments]
 #   run_local_matrix_vm.sh --only asan tsan
-#   run_local_matrix_vm.sh --tier 2
+#   run_local_matrix_vm.sh --tier 1
 #
-# The first run creates and provisions the VM (needs network).  Every run copies the working
-# tree into the VM, builds and tests there, and copies the logs back to ~/tmp/matrix-vm.
-# Do not pass --out; the logs are copied back from the default.
+# The first run creates and provisions the VM (needs network).  run_remote_matrix.sh does the
+# rest; the logs come back to ~/tmp/matrix-lima-$VM.
 #
 # The VM is plain: no mounts and no port forwarding, so nothing it listens on reaches the Mac.
 # It gets 4 CPUs by default, the M1's performance core count.  macOS still runs the VM's
@@ -26,7 +25,6 @@ CPUS=${LIBPLCTAG_VM_CPUS:-4}
 MEMORY=${LIBPLCTAG_VM_MEMORY:-8}
 DISK=${LIBPLCTAG_VM_DISK:-60}
 REPO=$(cd "$(dirname "$0")/../../.." && pwd -P)
-LOGS=$HOME/tmp/matrix-vm
 SSH_CONFIG=$HOME/.lima/$VM/ssh.config
 
 if ! command -v limactl >/dev/null 2>&1; then
@@ -51,7 +49,7 @@ echo 'kernel.apparmor_restrict_unprivileged_userns=0' > /etc/sysctl.d/60-libplct
 sysctl -p /etc/sysctl.d/60-libplctag-userns.conf
 
 apt-get update
-apt-get install -y build-essential cmake ninja-build clang musl-tools valgrind python3 rsync ccache iproute2 \
+apt-get install -y build-essential cmake ninja-build clang musl-tools valgrind python3 rsync ccache iproute2 curl bubblewrap \
     qemu-user-static binfmt-support
 
 # Tier 2 cross compilers.  One the archive lacks for this host leaves its target as SKIP.
@@ -75,21 +73,4 @@ if [ "$(limactl list --format '{{.Status}}' "$VM")" != "Running" ]; then
     limactl start "$VM"
 fi
 
-echo "Copying the working tree into $VM..."
-rsync -a --delete --exclude /build/ --exclude /out/ --exclude /.git/ -e "ssh -F $SSH_CONFIG" \
-    "$REPO/" "lima-$VM:libplctag/"
-
-# quoted for the VM's shell; printf with no arguments would pass one empty argument.
-ARGS=
-if [ $# -gt 0 ]; then
-    ARGS=$(printf '%q ' "$@")
-fi
-
-rc=0
-ssh -F "$SSH_CONFIG" "lima-$VM" "cd libplctag && python3 src/tests/scripts/run_local_matrix.py $ARGS" || rc=$?
-
-echo "Copying logs to $LOGS..."
-mkdir -p "$LOGS"
-rsync -a --delete --exclude '/*/build/' -e "ssh -F $SSH_CONFIG" "lima-$VM:tmp/matrix/" "$LOGS/" || true
-
-exit $rc
+MATRIX_SSH="ssh -F $SSH_CONFIG" exec "$REPO/src/tests/scripts/run_remote_matrix.sh" "lima-$VM" "$@"

@@ -1,5 +1,9 @@
 name: libplctag CI
 
+# Builds the release files, and tests only what our own machines cannot: macOS Intel and Windows.
+# src/tests/scripts/run_local_matrix.py runs all other tests: Linux on every processor, macOS arm64,
+# the sanitizers and Valgrind.  Nothing here checks that it ran, so read its report before a release.
+
 on:
   push:
     branches: [release, prerelease]
@@ -16,7 +20,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  ubuntu_matrix:
+  # Every Linux release file, on one host per processor family.
+  linux:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
 
@@ -24,1205 +29,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - arch: x86_64
-            libc: glibc
-            runner: ubuntu-24.04
-            cmake_flags: ""
-            apt_packages: "build-essential cmake clang"
-            compiler: clang
-            artifact_suffix: "ubuntu_x64"
-          - arch: x86_64
-            libc: musl
-            runner: ubuntu-24.04
-            cmake_flags: ""
-            apt_packages: "build-essential cmake musl-tools musl-dev"
-            compiler: gcc
-            artifact_suffix: "ubuntu_x64_musl"
-          - arch: x86
-            libc: glibc
-            runner: ubuntu-24.04
-            cmake_flags: "-DBUILD_32_BIT=1 -DCMAKE_SYSTEM_PROCESSOR=x86"
-            apt_packages: "gcc-multilib g++-multilib"
-            compiler: gcc
-            artifact_suffix: "ubuntu_x86"
-          - arch: arm64
-            libc: glibc
-            runner: ubuntu-24.04-arm
-            cmake_flags: ""
-            apt_packages: "build-essential cmake zip clang"
-            compiler: clang
-            artifact_suffix: "ubuntu_arm64"
-
-    env:
-      ARTIFACT: ""
-      BUILD: "${{ github.workspace }}/build"
-      DIST: "${{ github.workspace }}/build/bin_dist"
-      BRANCH: ${{ github.head_ref || github.ref_name }}
-
-    steps:
-      - name: Print out current configuration
-        run: echo "Building branch ${{ env.BRANCH }} for ${{ matrix.arch }}/${{ matrix.libc }}"
-
-      - name: "Checkout library source."
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event_name == 'pull_request' && github.sha || env.BRANCH }}
-
-      - name: Extract version from CMakeLists.txt
-        run: |
-          MAJOR=$(grep -E "set \(libplctag_VERSION_MAJOR" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
-          MINOR=$(grep -E "set \(libplctag_VERSION_MINOR" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
-          PATCH=$(grep -E "set \(libplctag_VERSION_PATCH" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
-          VERSION="${MAJOR}.${MINOR}.${PATCH}"
-          echo "VERSION=${VERSION}" >> $GITHUB_ENV
-          echo "ARTIFACT=libplctag_${VERSION}_${{ matrix.artifact_suffix }}" >> $GITHUB_ENV
-          echo "Detected version: ${VERSION}"
-          echo "Artifact name: libplctag_${VERSION}_${{ matrix.artifact_suffix }}"
-
-      - name: Set up build environment
-        run: |
-          sudo apt update
-          sudo apt install -y ${{ matrix.apt_packages }}
-
-      - name: Set up musl compiler (if needed)
-        if: matrix.libc == 'musl'
-        run: |
-          if [ "${{ matrix.arch }}" = "x86_64" ]; then
-            echo "CC=musl-gcc" >> $GITHUB_ENV
-            echo "CXX=musl-gcc" >> $GITHUB_ENV
-            echo "CFLAGS=" >> $GITHUB_ENV
-            echo "CXXFLAGS=" >> $GITHUB_ENV
-          else
-            # For x86 musl, we need to use the -m32 flag as compiler flags
-            echo "CC=musl-gcc" >> $GITHUB_ENV
-            echo "CXX=musl-gcc" >> $GITHUB_ENV
-            echo "CFLAGS=-m32" >> $GITHUB_ENV
-            echo "CXXFLAGS=-m32" >> $GITHUB_ENV
-          fi
-
-      - name: Create build directory
-        run: rm -rf ${{ env.BUILD }}; mkdir -p ${{ env.BUILD }}
-
-      - name: Configure CMake
-        run: |
-          cd ${{ env.BUILD }}
-          CMAKE_EXTRA_FLAGS=""
-          if [ "${{ matrix.libc }}" = "musl" ]; then
-            CMAKE_EXTRA_FLAGS="-DCMAKE_C_COMPILER=${CC} -DCMAKE_CXX_COMPILER=${CXX}"
-            if [ -n "${CFLAGS}" ]; then
-              CMAKE_EXTRA_FLAGS="${CMAKE_EXTRA_FLAGS} -DCMAKE_C_FLAGS='${CFLAGS}'"
-            fi
-            if [ -n "${CXXFLAGS}" ]; then
-              CMAKE_EXTRA_FLAGS="${CMAKE_EXTRA_FLAGS} -DCMAKE_CXX_FLAGS='${CXXFLAGS}'"
-            fi
-          elif [ "${{ matrix.compiler }}" = "clang" ]; then
-            CMAKE_EXTRA_FLAGS="-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++"
-          fi
-          # Set install prefix for proper Linux packaging
-          if [ "${{ matrix.libc }}" = "glibc" ]; then
-            CMAKE_EXTRA_FLAGS="${CMAKE_EXTRA_FLAGS} -DCMAKE_INSTALL_PREFIX=/usr"
-          fi
-          cmake -DCMAKE_BUILD_TYPE=MinSizeRel ${{ matrix.cmake_flags }} -DCMAKE_VERBOSE_MAKEFILE=On $CMAKE_EXTRA_FLAGS ..
-
-      - name: Build
-        run: cd ${{ env.BUILD }}; cmake --build . --verbose
-
-      - name: Run unit tests
-        run: cd ${{ env.BUILD }}; ctest -R unit_test --output-on-failure
-
-      - name: Run Simulator Tests
-        run: |
-          cd ${{ github.workspace }}
-          python3 src/tests/scripts/run_simulator_tests_parallel.py ${{ env.DIST }} logs
-
-      - name: Upload test logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-logs-${{ matrix.artifact_suffix }}
-          path: |
-            logs/*.log
-          retention-days: 7
-
-      - name: Create ZIP artifacts
-        run: |
-          cd ${{ env.DIST }}
-
-          if [ "${{ matrix.arch }}" = "x86_64" ] && [ "${{ matrix.libc }}" = "glibc" ]; then
-            # Create dev ZIP with only library files (for backward compatibility)
-            zip -r "../${{ env.ARTIFACT }}_dev.zip" libplctag.*
-
-            # Create tools ZIP with library and tools (for backward compatibility)
-            zip -r "../${{ env.ARTIFACT }}_tools.zip" libplctag.* ab_server list_tags_cip
-          else
-            # Create basic ZIP with just binaries for other configurations
-            zip -r "../${{ env.ARTIFACT }}_bin.zip" .
-          fi
-
-          # Create full ZIP with all binaries (for all configurations)
-          zip -r "../${{ env.ARTIFACT }}.zip" .
-
-          # Move ZIPs to a release directory
-          cd ..
-          mkdir -p release_zips
-          mv *.zip release_zips/
-
-      - name: Upload ZIP artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ env.ARTIFACT }}_zips
-          path: ${{ env.BUILD }}/release_zips/*.zip
-
-      - name: Install packaging tools
-        if: (matrix.arch == 'x86_64' || matrix.arch == 'arm64') && matrix.libc == 'glibc'
-        run: |
-          sudo apt update
-          sudo apt install -y dpkg-dev debhelper fakeroot rpm alien
-
-      - name: Create DEB and RPM packages (runtime + devel components)
-        if: (matrix.arch == 'x86_64' || matrix.arch == 'arm64') && matrix.libc == 'glibc'
-        run: |
-          cd ${{ env.BUILD }}
-
-          # Create DEB packages (components)
-          cpack -G DEB -V \
-            -D CPACK_PACKAGE_CONTACT="Kyle Hayes <kyle.hayes@gmail.com>" \
-            -D CPACK_DEBIAN_PACKAGE_SHLIBDEPS=ON
-
-          # Create RPM packages (components)
-          cpack -G RPM -V \
-            -D CPACK_RPM_PACKAGE_LICENSE="LGPL-2.0 OR MPL-2.0"
-
-          # Move packages to release directory and add _EXP suffix
-          mkdir -p packages
-          for file in *.deb *.rpm; do
-            if [ -f "$file" ]; then
-              # Insert _EXP before the file extension
-              filename="${file%.*}"
-              extension="${file##*.}"
-              mv "$file" "packages/${filename}_EXP.${extension}"
-            fi
-          done
-
-          # List created packages
-          echo "Created packages:"
-          ls -la packages/
-
-      - name: Upload package artifacts
-        if: (matrix.arch == 'x86_64' || matrix.arch == 'arm64') && matrix.libc == 'glibc'
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ env.ARTIFACT }}_packages
-          path: ${{ env.BUILD }}/packages/*
-          if-no-files-found: warn
-
-  macos_matrix:
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: x64
-            runner: macos-26-intel
-            cmake_arch: x86_64
-            artifact_suffix: "macos_x64"
-          - name: arm64
-            runner: macos-26
-            cmake_arch: arm64
-            artifact_suffix: "macos_aarch64"
-
-    env:
-      ARTIFACT: ""
-      BUILD: "${{ github.workspace }}/build"
-      DIST: "${{ github.workspace }}/build/bin_dist"
-      BRANCH: ${{ github.head_ref || github.ref_name }}
-
-    steps:
-      - name: Print out current branch
-        run: echo "Building branch ${{ env.BRANCH }} on macOS ${{ matrix.name }}"
-
-      - name: "Checkout library source."
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event_name == 'pull_request' && github.sha || env.BRANCH }}
-
-      - name: Extract version from CMakeLists.txt
-        run: |
-          MAJOR=$(grep -E "set \(libplctag_VERSION_MAJOR" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
-          MINOR=$(grep -E "set \(libplctag_VERSION_MINOR" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
-          PATCH=$(grep -E "set \(libplctag_VERSION_PATCH" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
-          VERSION="${MAJOR}.${MINOR}.${PATCH}"
-          echo "VERSION=${VERSION}" >> $GITHUB_ENV
-          echo "ARTIFACT=libplctag_${VERSION}_${{ matrix.artifact_suffix }}" >> $GITHUB_ENV
-          echo "Detected version: ${VERSION}"
-          echo "Artifact name: libplctag_${VERSION}_${{ matrix.artifact_suffix }}"
-
-      - name: Create build directory
-        run: rm -rf ${{ env.BUILD }}; mkdir -p ${{ env.BUILD }}
-
-      - name: Configure CMake
-        run: cd ${{ env.BUILD }}; cmake -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_OSX_ARCHITECTURES=${{ matrix.cmake_arch }} -DCMAKE_VERBOSE_MAKEFILE=On ..
-
-      - name: Build
-        run: cd ${{ env.BUILD }}; cmake --build . --verbose
-
-      - name: Run unit tests
-        run: cd ${{ env.BUILD }}; ctest -R unit_test --output-on-failure
-
-      - name: Run Simulator Tests
-        run: |
-          cd ${{ github.workspace }}
-          python3 src/tests/scripts/run_simulator_tests_parallel.py ${{ env.DIST }} logs
-
-      - name: Upload test logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-logs-${{ matrix.artifact_suffix }}
-          path: |
-            logs/*.log
-          retention-days: 7
-
-      - name: Create ZIP artifacts
-        run: |
-          cd ${{ env.DIST }}
-          # Create dev ZIP with only library files
-          zip -r "../${{ env.ARTIFACT }}_dev.zip" libplctag.*
-
-          # Create tools ZIP with library and tools
-          zip -r "../${{ env.ARTIFACT }}_tools.zip" libplctag.* ab_server list_tags_cip
-
-          # Create full ZIP with all binaries
-          zip -r "../${{ env.ARTIFACT }}.zip" .
-
-          # Move ZIPs to a release directory
-          cd ..
-          mkdir -p release_zips
-          mv *.zip release_zips/
-
-      - name: Upload ZIP artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ env.ARTIFACT }}_zips
-          path: ${{ env.BUILD }}/release_zips/*.zip
-
-  ubuntu_mem_sanitizer:
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
+          # gcc-multilib conflicts with the ARM cross compilers; gcc-13-multilib does not.
           - arch: x86_64
             runner: ubuntu-24.04
+            apt_packages: >-
+              musl-tools musl-dev gcc-13-multilib g++-13-multilib
+              gcc-arm-linux-gnueabi g++-arm-linux-gnueabi gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
           - arch: aarch64
             runner: ubuntu-24.04-arm
-
-    env:
-      BUILD: "${{ github.workspace }}/build"
-      DIST: "${{ github.workspace }}/build/bin_dist"
-      BRANCH: ${{ github.head_ref || github.ref_name }}
-      # detect_stack_use_after_return and strict_string_checks are both off by
-      # default and are what turn "happens to still read the right bytes" into a
-      # reported error. detect_invalid_pointer_pairs needs the
-      # -fsanitize=pointer-compare/pointer-subtract instrumentation, which
-      # clang_or_gcc.cmake probes for and enables where the runtime supports it
-      # (Linux only -- the Darwin ASan runtime has no such detector).
-      ASAN_OPTIONS: "halt_on_error=1:abort_on_error=1:detect_stack_use_after_return=1:detect_leaks=1:strict_string_checks=1:detect_invalid_pointer_pairs=2:alloc_dealloc_mismatch=1"
-      LSAN_OPTIONS: "report_objects=1"
-      UBSAN_OPTIONS: "halt_on_error=1:abort_on_error=1:print_stacktrace=1"
-
-    steps:
-      - name: "Checkout library source."
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event_name == 'pull_request' && github.sha || env.BRANCH }}
-
-      - name: Set up build environment
-        run: |
-          sudo apt update
-          sudo apt install -y build-essential cmake clang
-
-      - name: Create build directory
-        run: rm -rf ${{ env.BUILD }}; mkdir -p ${{ env.BUILD }}
-
-      - name: Configure CMake (Debug, ASan/UBSan)
-        run: |
-          cd ${{ env.BUILD }}
-          cmake -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DUSE_MEM_SANITIZERS=1 -DUSE_THREAD_SANITIZERS=0 -DUSE_SERVER_MEM_SANITIZERS=0 -DUSE_SERVER_THREAD_SANITIZERS=0 -DCMAKE_VERBOSE_MAKEFILE=On ..
-
-      - name: Build
-        run: cd ${{ env.BUILD }}; cmake --build . --verbose
-
-      - name: Run unit tests
-        run: cd ${{ env.BUILD }}; ctest -R unit_test --output-on-failure
-
-      # Step budget sits below the job budget on purpose. A job that hits its own
-      # timeout-minutes is cancelled outright and the always() upload step below is
-      # not reliably reached -- so the run that hangs is exactly the run whose logs
-      # you lose, which is when you need them most. Killing the runner here instead
-      # leaves the job alive to upload what it has.
-      - name: Run Simulator Tests under ASan/UBSan
-        timeout-minutes: 50
-        run: |
-          cd ${{ github.workspace }}
-          python3 src/tests/scripts/run_simulator_tests_parallel.py ${{ env.DIST }} logs
-
-      - name: Upload test logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-logs-ubuntu_mem_sanitizer_${{ matrix.arch }}
-          path: |
-            logs/*.log
-          retention-days: 7
-
-  ubuntu_thread_sanitizer:
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-
-    env:
-      BUILD: "${{ github.workspace }}/build"
-      DIST: "${{ github.workspace }}/build/bin_dist"
-      BRANCH: ${{ github.head_ref || github.ref_name }}
-      # second_deadlock_stack makes lock-order-inversion reports show both
-      # acquisition sites instead of one, and history_size=7 (the maximum) keeps
-      # enough per-thread history that the *previous* access in a race report
-      # still has a full stack rather than "failed to restore the stack".
-      TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1:history_size=7"
-
-    steps:
-      - name: "Checkout library source."
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event_name == 'pull_request' && github.sha || env.BRANCH }}
-
-      - name: Set up build environment
-        run: |
-          sudo apt update
-          sudo apt install -y build-essential cmake clang
-
-      - name: Create build directory
-        run: rm -rf ${{ env.BUILD }}; mkdir -p ${{ env.BUILD }}
-
-      - name: Configure CMake (Debug, TSan)
-        run: |
-          cd ${{ env.BUILD }}
-          cmake -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DUSE_MEM_SANITIZERS=0 -DUSE_THREAD_SANITIZERS=1 -DUSE_SERVER_MEM_SANITIZERS=0 -DUSE_SERVER_THREAD_SANITIZERS=0 -DCMAKE_VERBOSE_MAKEFILE=On ..
-
-      - name: Build
-        run: cd ${{ env.BUILD }}; cmake --build . --verbose
-
-      - name: Run unit tests
-        run: cd ${{ env.BUILD }}; ctest -R unit_test --output-on-failure
-
-      # Step budget sits below the job budget on purpose. A job that hits its own
-      # timeout-minutes is cancelled outright and the always() upload step below is
-      # not reliably reached -- so the run that hangs is exactly the run whose logs
-      # you lose, which is when you need them most. Killing the runner here instead
-      # leaves the job alive to upload what it has.
-      - name: Run Simulator Tests under TSan
-        timeout-minutes: 80
-        run: |
-          cd ${{ github.workspace }}
-          python3 src/tests/scripts/run_simulator_tests_parallel.py ${{ env.DIST }} logs
-
-      - name: Upload test logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-logs-ubuntu_thread_sanitizer_${{ matrix.arch }}
-          path: |
-            logs/*.log
-          retention-days: 7
-
-  macos_mem_sanitizer:
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: macos-26-intel
-          - arch: aarch64
-            runner: macos-26
-
-    env:
-      BUILD: "${{ github.workspace }}/build"
-      DIST: "${{ github.workspace }}/build/bin_dist"
-      BRANCH: ${{ github.head_ref || github.ref_name }}
-      # No detect_leaks or detect_invalid_pointer_pairs here: the Darwin ASan
-      # runtime ships neither LeakSanitizer nor an invalid-pointer-pair detector.
-      ASAN_OPTIONS: "halt_on_error=1:abort_on_error=1:detect_stack_use_after_return=1:strict_string_checks=1:alloc_dealloc_mismatch=1"
-      UBSAN_OPTIONS: "halt_on_error=1:abort_on_error=1:print_stacktrace=1"
-
-    steps:
-      - name: "Checkout library source."
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event_name == 'pull_request' && github.sha || env.BRANCH }}
-
-      - name: Create build directory
-        run: rm -rf ${{ env.BUILD }}; mkdir -p ${{ env.BUILD }}
-
-      - name: Configure CMake (Debug, ASan/UBSan)
-        run: cd ${{ env.BUILD }}; cmake -DCMAKE_BUILD_TYPE=Debug -DUSE_MEM_SANITIZERS=1 -DUSE_THREAD_SANITIZERS=0 -DUSE_SERVER_MEM_SANITIZERS=0 -DUSE_SERVER_THREAD_SANITIZERS=0 -DCMAKE_VERBOSE_MAKEFILE=On ..
-
-      - name: Build
-        run: cd ${{ env.BUILD }}; cmake --build . --verbose
-
-      - name: Run unit tests
-        run: cd ${{ env.BUILD }}; ctest -R unit_test --output-on-failure
-
-      # Step budget sits below the job budget on purpose. A job that hits its own
-      # timeout-minutes is cancelled outright and the always() upload step below is
-      # not reliably reached -- so the run that hangs is exactly the run whose logs
-      # you lose, which is when you need them most. Killing the runner here instead
-      # leaves the job alive to upload what it has.
-      - name: Run Simulator Tests under ASan/UBSan
-        timeout-minutes: 50
-        run: |
-          cd ${{ github.workspace }}
-          python3 src/tests/scripts/run_simulator_tests_parallel.py ${{ env.DIST }} logs
-
-      - name: Upload test logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-logs-macos_mem_sanitizer_${{ matrix.arch }}
-          path: |
-            logs/*.log
-          retention-days: 7
-
-  macos_thread_sanitizer:
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: macos-26-intel
-          - arch: aarch64
-            runner: macos-26
-
-    env:
-      BUILD: "${{ github.workspace }}/build"
-      DIST: "${{ github.workspace }}/build/bin_dist"
-      BRANCH: ${{ github.head_ref || github.ref_name }}
-      # second_deadlock_stack makes lock-order-inversion reports show both
-      # acquisition sites instead of one, and history_size=7 (the maximum) keeps
-      # enough per-thread history that the *previous* access in a race report
-      # still has a full stack rather than "failed to restore the stack".
-      TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1:history_size=7"
-
-    steps:
-      - name: "Checkout library source."
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event_name == 'pull_request' && github.sha || env.BRANCH }}
-
-      - name: Create build directory
-        run: rm -rf ${{ env.BUILD }}; mkdir -p ${{ env.BUILD }}
-
-      - name: Configure CMake (Debug, TSan)
-        run: cd ${{ env.BUILD }}; cmake -DCMAKE_BUILD_TYPE=Debug -DUSE_MEM_SANITIZERS=0 -DUSE_THREAD_SANITIZERS=1 -DUSE_SERVER_MEM_SANITIZERS=0 -DUSE_SERVER_THREAD_SANITIZERS=0 -DCMAKE_VERBOSE_MAKEFILE=On ..
-
-      - name: Build
-        run: cd ${{ env.BUILD }}; cmake --build . --verbose
-
-      - name: Run unit tests
-        run: cd ${{ env.BUILD }}; ctest -R unit_test --output-on-failure
-
-      # Step budget sits below the job budget on purpose. A job that hits its own
-      # timeout-minutes is cancelled outright and the always() upload step below is
-      # not reliably reached -- so the run that hangs is exactly the run whose logs
-      # you lose, which is when you need them most. Killing the runner here instead
-      # leaves the job alive to upload what it has.
-      - name: Run Simulator Tests under TSan
-        timeout-minutes: 50
-        run: |
-          cd ${{ github.workspace }}
-          python3 src/tests/scripts/run_simulator_tests_parallel.py ${{ env.DIST }} logs
-
-      - name: Upload test logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-logs-macos_thread_sanitizer_${{ matrix.arch }}
-          path: |
-            logs/*.log
-          retention-days: 7
-
-  # Valgrind memcheck covers the one class ASan and TSan both miss: reads of
-  # uninitialized memory, e.g. the tail of a receive buffer left untouched by a
-  # truncated response. Linux only -- Valgrind has never supported macOS on
-  # ARM64 and is unmaintained on modern macOS generally.
-  #
-  # Valgrind serializes threads onto a single core and costs roughly 20-50x, so
-  # this job deliberately runs only the FUNCTIONAL group:
-  #   - TIMING tests assert on wall-clock behaviour (idle disconnect windows,
-  #     auto-sync intervals) and would fail on the slowdown alone, reporting
-  #     nothing about memory safety.
-  #   - STRESS tests open up to 200 connections/threads each, which Valgrind's
-  #     serialization turns into an hours-long run for no extra coverage --
-  #     FUNCTIONAL already walks every protocol decode path.
-  # Only the client is wrapped; the simulators run natively.
-  ubuntu_valgrind:
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-
-    env:
-      BUILD: "${{ github.workspace }}/build"
-      DIST: "${{ github.workspace }}/build/bin_dist"
-      BRANCH: ${{ github.head_ref || github.ref_name }}
-      # test_shutdown_restart's two fixed timeouts are both far too short under
-      # Valgrind. Its ten worker threads serialize, so a single plc_tag_create()
-      # was measured spending 10-36s just reaching its wait loop -- then expiring
-      # against a 5s operation timeout before doing any work. The settle waits in
-      # steps 2 and 4 have to outlast that whole sequence, or the shutdown lands
-      # while creates are still in flight. Both are generous on purpose; they are
-      # fixed sleeps, so the cost is bounded and paid only by this one test.
-      LIBPLCTAG_TEST_OP_TIMEOUT_MS: "30000"
-      LIBPLCTAG_TEST_SHUTDOWN_WAIT_MS: "90000"
-
-    steps:
-      - name: "Checkout library source."
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event_name == 'pull_request' && github.sha || env.BRANCH }}
-
-      - name: Set up build environment
-        run: |
-          sudo apt update
-          sudo apt install -y build-essential cmake valgrind
-          valgrind --version
-
-      - name: Create build directory
-        run: rm -rf ${{ env.BUILD }}; mkdir -p ${{ env.BUILD }}
-
-      # No sanitizers: ASan's shadow-memory allocator and Valgrind's are
-      # mutually exclusive. Debug build for -O0 and full symbols so Valgrind's
-      # stacks name real lines.
-      #
-      # USE_VALGRIND=1 is required, not cosmetic. Turning the sanitizers off is
-      # exactly what re-enables -static in the toolchain, and Memcheck cannot
-      # interpose on a statically linked libc -- the first run of this job spent
-      # 2026 of its 2055 reported errors inside glibc's own allocator, thread
-      # cancellation, and AVX string routines because of it.
-      - name: Configure CMake (Debug, no sanitizers, dynamic link for Valgrind)
-        run: |
-          cd ${{ env.BUILD }}
-          cmake -DCMAKE_BUILD_TYPE=Debug -DUSE_VALGRIND=1 -DUSE_MEM_SANITIZERS=0 -DUSE_THREAD_SANITIZERS=0 -DUSE_SERVER_MEM_SANITIZERS=0 -DUSE_SERVER_THREAD_SANITIZERS=0 -DCMAKE_VERBOSE_MAKEFILE=On ..
-
-      - name: Build
-        run: cd ${{ env.BUILD }}; cmake --build . --verbose
-
-      # --errors-for-leak-kinds excludes "still reachable", which every library
-      # with process-lifetime globals reports and which is not a defect.
-      # --log-file keeps Valgrind's output out of each test's own log (so a
-      # failing test's log still reads normally) and gives the scan step below
-      # one file per client process.
-      - name: Run unit tests
-        run: cd ${{ env.BUILD }}; ctest -R unit_test --output-on-failure
-
-      # Deliberately NO --error-exitcode: it makes Valgrind's own findings
-      # override the client's exit status, which conflates two different
-      # questions. It reported every exit-0-expecting test as a failure while
-      # the expect_failure=True tests "passed" on a Valgrind error, so the run
-      # produced no usable signal in either direction. The "Check Valgrind
-      # summaries" step below is the sole authority on findings; the test's
-      # exit code is left to mean what it has always meant.
-      #
-      # --errors-for-leak-kinds=none: leaks are still reported in the logs for
-      # information, but do not count as errors. Valgrind is here for the class
-      # ASan and TSan both miss -- reads of uninitialized memory -- and leaks at
-      # exit are a separate concern that needs its own baseline before it can
-      # gate CI.
-      #
-      # --timeout-scale 4, not 20: the budget is a kill-switch, not an expected
-      # duration, and 20x on the already-generous 300s default gave each test
-      # 100 minutes. Two genuinely stuck tests then outlived the whole job.
-      # Observed worst case under Valgrind so far is 493s, which 1200s covers.
-      #
-      # --max-workers 1, and --fair-sched=yes, both for the same reason.
-      #
-      # Valgrind serializes a client's threads onto a single core. The three
-      # test_shutdown-family tests spawn ~20 threads each, and measured against
-      # their own debug output they were executing at 0.2, 1.4 and 2.1 log lines
-      # per second while every other test in the same run managed 42 to 6230.
-      # Two of those thread-heavy tests happened to run concurrently, so each
-      # starved the other; a tag creation that should be near-instant spent 223
-      # seconds just reaching plc_tag_create()'s wait loop, then timed out there
-      # against a client-side budget the harness cannot extend (--timeout-scale
-      # only moves the harness's own kill budget, not timeouts compiled into the
-      # test or baked into a tag string).
-      #
-      # --fair-sched=yes replaces Valgrind's default scheduler, which is
-      # explicitly unfair and pathological for a lock-heavy multithreaded program.
-      # --max-workers 1 stops two such tests from starving each other. Serial
-      # execution costs less wall clock here than it appears to: the previous run
-      # spent 1200 of its 1228 seconds with one worker blocked on a single test.
-      # Step budget sits below the job budget on purpose. A job that hits its own
-      # timeout-minutes is cancelled outright and the always() upload step below is
-      # not reliably reached -- so the run that hangs is exactly the run whose logs
-      # you lose, which is when you need them most. Killing the runner here instead
-      # leaves the job alive to upload what it has.
-      - name: Run Simulator Tests under Valgrind
-        timeout-minutes: 100
-        run: |
-          cd ${{ github.workspace }}
-          mkdir -p logs
-          python3 src/tests/scripts/run_simulator_tests_parallel.py ${{ env.DIST }} logs \
-            --skip-groups stress,timing \
-            --timeout-scale 4 \
-            --max-workers 1 \
-            --client-wrapper "valgrind --tool=memcheck --fair-sched=yes --leak-check=full --show-leak-kinds=definite,indirect --errors-for-leak-kinds=none --child-silent-after-fork=yes --suppressions=${{ github.workspace }}/src/tests/valgrind.supp --log-file=${{ github.workspace }}/logs/valgrind-%p.log"
-
-      # The client's exit code carries no Valgrind information now, so this scan
-      # is the only thing that turns a finding into a build failure.
-      - name: Check Valgrind summaries
-        if: always()
-        run: |
-          cd ${{ github.workspace }}
-          if grep -l -E "ERROR SUMMARY: [1-9]" logs/valgrind-*.log 2>/dev/null; then
-            echo "::error::Valgrind reported errors in the logs listed above."
-            grep -h -A 20 -E "ERROR SUMMARY: [1-9]" logs/valgrind-*.log | head -200
-            exit 1
-          fi
-          echo "No Valgrind errors reported."
-
-      - name: Upload test logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-logs-ubuntu_valgrind_${{ matrix.arch }}
-          path: |
-            logs/*.log
-          retention-days: 7
-
-  windows_msvc_matrix:
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # MSVC toolchain variants
-          - name: x64
-            toolchain: msvc
-            runner: windows-2025
-            msvc_arch: amd64
-            cmake_processor: AMD64
-            artifact_suffix: "windows_x64"
-          - name: x86
-            toolchain: msvc
-            runner: windows-2025
-            msvc_arch: amd64_x86
-            cmake_processor: Win32
-            artifact_suffix: "windows_x86"
-          - name: arm64
-            toolchain: msvc
-            runner: windows-11-arm
-            msvc_arch: arm64
-            cmake_processor: ARM64
-            artifact_suffix: "windows_arm64"
-            # This runner has shown far more scheduling jitter under 4-way parallel load
-            # than the other Windows legs (multi-second stalls tripping timing-sensitive
-            # reconnect tests); fewer concurrent workers gives each test more headroom.
-            max_workers: 2
-          # MinGW toolchain variants (no ZIP artifacts)
-          - name: x64_MinGW
-            toolchain: mingw
-            runner: windows-2025
-            cmake_processor: AMD64
-            artifact_suffix: "windows_x64_MinGW"
-          # x86_MinGW dropped: MSYS2 is removing its 32-bit MINGW32 packages (mingw-w64-i686-make is gone).
-
-    env:
-      ARTIFACT: ""
-      BUILD: "${{ github.workspace }}\\build"
-      DIST: "${{ github.workspace }}\\build\\bin_dist"
-      BRANCH: ${{ github.head_ref || github.ref_name }}
-
-    steps:
-      - name: Print out current branch
-        run: echo "Building branch ${{ env.BRANCH }} for Windows ${{ matrix.name }}"
-
-      - name: "Checkout library source."
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event_name == 'pull_request' && github.sha || env.BRANCH }}
-
-      - name: Extract version from CMakeLists.txt
-        shell: bash
-        run: |
-          MAJOR=$(grep -E "set \(libplctag_VERSION_MAJOR" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
-          MINOR=$(grep -E "set \(libplctag_VERSION_MINOR" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
-          PATCH=$(grep -E "set \(libplctag_VERSION_PATCH" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
-          VERSION="${MAJOR}.${MINOR}.${PATCH}"
-          echo "VERSION=${VERSION}" >> $GITHUB_ENV
-          echo "ARTIFACT=libplctag_${VERSION}_${{ matrix.artifact_suffix }}" >> $GITHUB_ENV
-          echo "Detected version: ${VERSION}"
-          echo "Artifact name: libplctag_${VERSION}_${{ matrix.artifact_suffix }}"
-
-      - name: Create build directory
-        run: mkdir ${{ env.BUILD }}
-
-      - name: Setup MSVC for ${{ matrix.name }}
-        if: matrix.toolchain == 'msvc'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: ${{ matrix.msvc_arch }}
-
-      - name: Setup MSYS2 MINGW32 environment (x86_MinGW only)
-        if: matrix.toolchain == 'mingw' && matrix.cmake_toolchain_file
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW32
-          update: false
-          install: mingw-w64-i686-gcc mingw-w64-i686-binutils mingw-w64-i686-make mingw-w64-i686-cmake
-          path-type: inherit
-
-      - name: Debug MinGW x86 environment (pre-configure)
-        if: matrix.toolchain == 'mingw' && matrix.cmake_toolchain_file
-        shell: msys2 {0}
-        run: |
-          echo "=== Matrix / job settings ==="
-          echo "matrix.name=${{ matrix.name }}"
-          echo "matrix.toolchain=${{ matrix.toolchain }}"
-          echo "matrix.cmake_processor=${{ matrix.cmake_processor }}"
-          echo "matrix.cmake_toolchain_file=${{ matrix.cmake_toolchain_file }}"
-          echo "GITHUB_WORKSPACE=${GITHUB_WORKSPACE}"
-          echo "BUILD=${BUILD}"
-          echo "MSYSTEM=${MSYSTEM}"
-
-          echo "=== Shell / path basics ==="
-          uname -a || true
-          echo "SHELL=${SHELL}"
-          echo "PWD=$(pwd)"
-          echo "PATH=${PATH}"
-
-          echo "=== Tool discovery (Windows view) ==="
-          where.exe cmake || true
-          where.exe i686-w64-mingw32-gcc || true
-          where.exe gcc || true
-          where.exe i686-w64-mingw32-g++ || true
-          where.exe g++ || true
-          where.exe mingw32-make || true
-
-          echo "=== Tool discovery (POSIX view) ==="
-          which cmake || true
-          which i686-w64-mingw32-gcc || true
-          which gcc || true
-          which i686-w64-mingw32-g++ || true
-          which g++ || true
-          which mingw32-make || true
-
-          echo "=== Toolchain file check ==="
-          ls -la "${GITHUB_WORKSPACE}/${{ matrix.cmake_toolchain_file }}"
-          sed -n '1,120p' "${GITHUB_WORKSPACE}/${{ matrix.cmake_toolchain_file }}"
-
-      - name: Configure CMake (MSVC)
-        if: matrix.toolchain == 'msvc'
-        run: cd ${{ env.BUILD }} && cmake .. -G "Ninja" -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.cmake_processor }} -DCMAKE_VERBOSE_MAKEFILE=On
-
-      - name: Configure CMake (MinGW x64)
-        if: matrix.toolchain == 'mingw' && !matrix.cmake_toolchain_file
-        run: cd ${{ env.BUILD }} && cmake .. -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.cmake_processor }} -DCMAKE_VERBOSE_MAKEFILE=On
-
-      - name: Configure CMake (MinGW x86 with toolchain file)
-        if: matrix.toolchain == 'mingw' && matrix.cmake_toolchain_file
-        shell: msys2 {0}
-        run: |
-          echo "=== Configure diagnostics ==="
-          echo "PWD=$(pwd)"
-          echo "PATH=${PATH}"
-          echo "MSYSTEM=${MSYSTEM}"
-          echo "MINGW_PREFIX=${MINGW_PREFIX}"
-          echo "MINGW_PACKAGE_PREFIX=${MINGW_PACKAGE_PREFIX}"
-          which cmake
-          which i686-w64-mingw32-gcc || true
-          which gcc
-          which i686-w64-mingw32-g++ || true
-          which g++
-          which mingw32-make
-          ls -la "${MINGW_PREFIX}/bin" | sed -n '1,80p'
-
-          cd build
-          gcc --version
-          i686-w64-mingw32-gcc --version || true
-          cmake --version
-          which mingw32-make
-          cmake .. -G "MinGW Makefiles" \
-            -DCMAKE_BUILD_TYPE=MinSizeRel \
-            -DCMAKE_SYSTEM_NAME=Windows \
-            -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.cmake_processor }} \
-            "-DCMAKE_TOOLCHAIN_FILE=../${{ matrix.cmake_toolchain_file }}" \
-            -DCMAKE_VERBOSE_MAKEFILE=On
-
-      - name: Debug MinGW x86 build environment (post-configure)
-        if: matrix.toolchain == 'mingw' && matrix.cmake_toolchain_file
-        shell: msys2 {0}
-        run: |
-          echo "=== Build diagnostics ==="
-          echo "PWD=$(pwd)"
-          echo "PATH=${PATH}"
-          echo "MSYSTEM=${MSYSTEM}"
-          echo "MINGW_PREFIX=${MINGW_PREFIX}"
-          cd build
-          ls -la
-          ls -la CMakeCache.txt || true
-          grep -E '^CMAKE_(C|CXX)_COMPILER:|^CMAKE_MAKE_PROGRAM:|^CMAKE_FIND_ROOT_PATH:' CMakeCache.txt || true
-
-      - name: Build (MinGW x86 with toolchain file)
-        if: matrix.toolchain == 'mingw' && matrix.cmake_toolchain_file
-        shell: msys2 {0}
-        run: |
-          cd build
-          cmake --build . --verbose --config MinSizeRel
-
-      - name: Build (all other Windows variants)
-        if: matrix.toolchain != 'mingw' || !matrix.cmake_toolchain_file
-        run: cd ${{ env.BUILD }}; cmake --build . --verbose --config MinSizeRel
-
-      - name: Run unit tests (MinGW x86 with toolchain file)
-        if: matrix.toolchain == 'mingw' && matrix.cmake_toolchain_file
-        shell: msys2 {0}
-        run: |
-          cd build
-          ctest -R unit_test -C MinSizeRel --output-on-failure
-
-      - name: Run unit tests (all other Windows variants)
-        if: matrix.toolchain != 'mingw' || !matrix.cmake_toolchain_file
-        run: cd ${{ env.BUILD }}; ctest -R unit_test -C MinSizeRel --output-on-failure
-
-      - name: Run Simulator Tests
-        run: |
-          ARGS=()
-          if [ -n "${{ matrix.max_workers }}" ]; then
-            ARGS+=(--max-workers "${{ matrix.max_workers }}")
-          fi
-          python3 src/tests/scripts/run_simulator_tests_parallel.py '${{ env.DIST }}' logs "${ARGS[@]}"
-        shell: bash
-
-      - name: Upload test logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-logs-${{ matrix.artifact_suffix }}
-          path: |
-            logs/*.log
-          retention-days: 7
-
-      - name: Create ZIP artifacts (MSVC only)
-        if: matrix.toolchain == 'msvc'
-        run: |
-          cd "${{ env.DIST }}"
-          # Create dev ZIP with only library files
-          7z a -tzip "../${{ env.ARTIFACT }}_dev.zip" libplctag.* plctag.*
-
-          # Create tools ZIP with library and tools
-          7z a -tzip "../${{ env.ARTIFACT }}_tools.zip" libplctag.* plctag.* ab_server.exe list_tags_cip.exe
-
-          # Create full ZIP with all binaries
-          7z a -tzip "../${{ env.ARTIFACT }}.zip" *
-
-          # Move ZIPs to a release directory
-          cd ..
-          mkdir release_zips
-          move *.zip release_zips\
-        shell: cmd
-
-      - name: Upload ZIP artifacts (MSVC only)
-        if: matrix.toolchain == 'msvc'
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ env.ARTIFACT }}_zips
-          path: ${{ env.BUILD }}\release_zips\*.zip
-
-  ubuntu_arm_cross:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: armv6
-            gcc_prefix: arm-linux-gnueabi
-            cmake_toolchain_file: armv6.cmake
-            artifact_suffix: armv6
-            target_arch: armhf
-          - arch: armv7hf
-            gcc_prefix: arm-linux-gnueabihf
-            cmake_toolchain_file: armv7hf.cmake
-            artifact_suffix: armv7_hf
-            target_arch: armhf
-
-    env:
-      ARTIFACT: ""
-      BUILD: "${{ github.workspace }}/build"
-      DIST: "${{ github.workspace }}/build/bin_dist"
-      BRANCH: ${{ github.head_ref || github.ref_name }}
-
-    steps:
-      - name: Print out current branch and architecture
-        run: echo "Building branch ${{ env.BRANCH }} for ${{ matrix.arch }}"
-
-      - name: "Checkout library source."
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event_name == 'pull_request' && github.sha || env.BRANCH }}
-
-      - name: Extract version from CMakeLists.txt
-        run: |
-          MAJOR=$(grep -E "set \(libplctag_VERSION_MAJOR" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
-          MINOR=$(grep -E "set \(libplctag_VERSION_MINOR" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
-          PATCH=$(grep -E "set \(libplctag_VERSION_PATCH" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
-          VERSION="${MAJOR}.${MINOR}.${PATCH}"
-          echo "VERSION=${VERSION}" >> $GITHUB_ENV
-          echo "ARTIFACT=libplctag_${VERSION}_ubuntu_${{ matrix.artifact_suffix }}" >> $GITHUB_ENV
-          echo "Detected version: ${VERSION}"
-          echo "Artifact name: libplctag_${VERSION}_ubuntu_${{ matrix.artifact_suffix }}"
-
-      - name: Setup ARM cross-compilation
-        run: |
-          set -e  # Exit on any error
-
-          # Add target architecture
-          sudo dpkg --add-architecture ${{ matrix.target_arch }}
-
-          # Ubuntu 24.04 uses DEB822 format in /etc/apt/sources.list.d/ubuntu.sources
-          # We need to restrict the main repos to amd64/i386 only, then add ports for ARM
-
-          # Check for DEB822 format sources file (Ubuntu 24.04+)
-          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
-            echo "Detected DEB822 format apt sources (Ubuntu 24.04+)"
-            # Add architecture restriction to existing sources
-            sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64 i386/' /etc/apt/sources.list.d/ubuntu.sources
-            
-            # Remove any azure-specific sources that might cause issues
-            sudo rm -f /etc/apt/sources.list.d/azure*.list /etc/apt/sources.list.d/azure*.sources 2>/dev/null || true
-          else
-            # Traditional sources.list format (older Ubuntu)
-            sudo sed -i 's/^deb /deb [arch=amd64,i386] /' /etc/apt/sources.list
-            sudo sed -i 's/^deb-src /deb-src [arch=amd64,i386] /' /etc/apt/sources.list
-          fi
-
-          # Also handle any other .list files in sources.list.d that might not have arch restrictions
-          for f in /etc/apt/sources.list.d/*.list; do
-            if [ -f "$f" ]; then
-              # Skip our own ARM sources file
-              if [[ "$f" != *"${{ matrix.target_arch }}.list"* ]]; then
-                sudo sed -i 's/^deb http/deb [arch=amd64,i386] http/' "$f" 2>/dev/null || true
-                sudo sed -i 's/^deb https/deb [arch=amd64,i386] https/' "$f" 2>/dev/null || true
-              fi
-            fi
-          done
-
-          # Add ARM ports repository for the target architecture
-          cat << EOF | sudo tee /etc/apt/sources.list.d/${{ matrix.target_arch }}.list
-          deb [arch=${{ matrix.target_arch }}] http://ports.ubuntu.com/ubuntu-ports/ noble main restricted universe multiverse
-          deb [arch=${{ matrix.target_arch }}] http://ports.ubuntu.com/ubuntu-ports/ noble-updates main restricted universe multiverse
-          deb [arch=${{ matrix.target_arch }}] http://ports.ubuntu.com/ubuntu-ports/ noble-backports main restricted universe multiverse
-          deb [arch=${{ matrix.target_arch }}] http://ports.ubuntu.com/ubuntu-ports/ noble-security main restricted universe multiverse
-          EOF
-
-          # Single apt update after adding repositories
-          sudo apt update
-
-          # Install cross-compilation tools and target libraries
-          sudo apt install -y \
-            build-essential \
-            cmake \
-            gcc-${{ matrix.gcc_prefix }} \
-            g++-${{ matrix.gcc_prefix }} \
-            libc6-dev:${{ matrix.target_arch }} \
-            libgcc-s1:${{ matrix.target_arch }}
-
-      - name: Verify cross-compilation tools
-        run: |
-          echo "Verifying installed cross-compilation tools:"
-          ${{ matrix.gcc_prefix }}-gcc --version
-          ${{ matrix.gcc_prefix }}-g++ --version
-
-      - name: Create build directory
-        run: |
-          rm -rf ${{ env.BUILD }}
-          mkdir -p ${{ env.BUILD }}
-
-      - name: Configure CMake with cross-compilation
-        run: |
-          cd ${{ env.BUILD }}
-          cmake \
-            -DCMAKE_BUILD_TYPE=MinSizeRel \
-            -DBUILD_MODBUS_EMULATOR:BOOL=Off \
-            -DCMAKE_VERBOSE_MAKEFILE=On \
-            -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/cmake_toolchains/${{ matrix.cmake_toolchain_file }} \
-            ..
-
-      - name: Build
-        run: |
-          cd ${{ env.BUILD }}
-          cmake --build . --verbose
-
-      - name: Verify build artifacts
-        run: |
-          echo "Build completed. Checking artifacts in ${{ env.DIST }}:"
-          ls -la ${{ env.DIST }} || echo "No artifacts directory found"
-
-      # 32-bit ARM is where issue #679 was worst, so the backoff tests have to run here.
-      # QEMU_LD_PREFIX points the emulator at the cross toolchain's own target libc.
-      - name: Run unit tests under QEMU
-        run: |
-          sudo apt install -y qemu-user-static binfmt-support
-          cd ${{ env.BUILD }}
-          QEMU_LD_PREFIX=/usr/${{ matrix.gcc_prefix }} ctest -R unit_test --output-on-failure
-
-      - name: Create ZIP artifacts
-        run: |
-          cd ${{ env.DIST }}
-          # Create dev ZIP with only library files
-          zip -r "../${{ env.ARTIFACT }}_dev.zip" libplctag.*
-
-          # Create tools ZIP with library and tools
-          zip -r "../${{ env.ARTIFACT }}_tools.zip" libplctag.* ab_server list_tags_cip
-
-          # Create full ZIP with all binaries
-          zip -r "../${{ env.ARTIFACT }}.zip" .
-
-          # Move ZIPs to a release directory
-          cd ..
-          mkdir -p release_zips
-          mv *.zip release_zips/
-
-      - name: Upload test logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-logs-ubuntu_${{ matrix.artifact_suffix }}
-          path: |
-            logs/*.log
-          retention-days: 7
-
-      - name: Upload ZIP artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ env.ARTIFACT }}_zips
-          path: ${{ env.BUILD }}/release_zips/*.zip
-          if-no-files-found: error
-
-  ubuntu_s390x_qemu:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-
-    env:
-      BUILD: "${{ github.workspace }}/build"
-      DIST: "${{ github.workspace }}/build/bin_dist"
-      BRANCH: ${{ github.head_ref || github.ref_name }}
-
-    steps:
-      - name: "Checkout library source."
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event_name == 'pull_request' && github.sha || env.BRANCH }}
-
-      - name: Install s390x cross-compiler and QEMU user-mode emulation
-        run: |
-          sudo apt update
-          sudo apt install -y build-essential cmake gcc-s390x-linux-gnu g++-s390x-linux-gnu qemu-user-static binfmt-support
-
-      - name: Verify cross-compiler and QEMU
-        run: |
-          s390x-linux-gnu-gcc --version
-          s390x-linux-gnu-g++ --version
-          qemu-s390x-static --version
-
-      - name: Create build directory
-        run: rm -rf ${{ env.BUILD }}; mkdir -p ${{ env.BUILD }}
-
-      - name: Configure CMake (s390x, big-endian, static)
-        run: |
-          cd ${{ env.BUILD }}
-          cmake \
-            -DCMAKE_BUILD_TYPE=MinSizeRel \
-            -DCMAKE_SYSTEM_NAME=Linux \
-            -DCMAKE_SYSTEM_PROCESSOR=s390x \
-            -DCMAKE_C_COMPILER=s390x-linux-gnu-gcc \
-            -DCMAKE_CXX_COMPILER=s390x-linux-gnu-g++ \
-            -DCMAKE_C_FLAGS='-static' \
-            -DCMAKE_CXX_FLAGS='-static' \
-            -DCMAKE_CROSSCOMPILING_EMULATOR=/usr/bin/qemu-s390x-static \
-            -DCMAKE_VERBOSE_MAKEFILE=On \
-            ..
-
-      - name: Build
-        run: cd ${{ env.BUILD }}; cmake --build . --verbose
-
-      - name: Run Simulator Tests under QEMU (s390x, big-endian)
-        run: |
-          cd ${{ github.workspace }}
-          python3 src/tests/scripts/run_simulator_tests_parallel.py ${{ env.DIST }} logs
-
-      - name: Upload test logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-logs-ubuntu_s390x_qemu
-          path: |
-            logs/*.log
-          retention-days: 7
-
-  alpine_native:
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
+            apt_packages: ""
 
     env:
       ARTIFACT: ""
       VERSION: ""
       BUILD: "${{ github.workspace }}/build"
-      DIST: "${{ github.workspace }}/build/bin_dist"
       BRANCH: ${{ github.head_ref || github.ref_name }}
 
     steps:
-      - name: Print out current configuration
-        run: |
-          echo "Building branch ${{ env.BRANCH }} natively on Alpine Linux for ${{ matrix.arch }} (host runner: ${{ matrix.runner }})"
       - name: "Checkout library source."
         uses: actions/checkout@v5
         with:
@@ -1235,9 +58,92 @@ jobs:
           PATCH=$(grep -E "set \(libplctag_VERSION_PATCH" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
           VERSION="${MAJOR}.${MINOR}.${PATCH}"
           echo "VERSION=${VERSION}" >> $GITHUB_ENV
-          echo "ARTIFACT=libplctag_${VERSION}_alpine_native_${{ matrix.arch }}" >> $GITHUB_ENV
           echo "Detected version: ${VERSION}"
-          echo "Artifact name: libplctag_${VERSION}_alpine_native_${{ matrix.arch }}"
+          echo "ARTIFACT=libplctag_${VERSION}_alpine_native_${{ matrix.arch }}" >> $GITHUB_ENV
+
+      - name: Install build tools
+        run: |
+          sudo apt update
+          sudo apt install -y build-essential cmake clang zip dpkg-dev debhelper fakeroot rpm alien ${{ matrix.apt_packages }}
+
+      # gcc-multilib would add this link.
+      - name: Kernel headers for the 32-bit x86 build
+        if: matrix.arch == 'x86_64'
+        run: sudo ln -sfn x86_64-linux-gnu/asm /usr/include/asm
+
+      - name: Build glibc and musl release files
+        env:
+          ARCH: ${{ matrix.arch }}
+          OUT: ${{ runner.temp }}
+          CMAKE_BUILD_PARALLEL_LEVEL: 4
+        run: |
+          mkdir -p "$OUT/zips" "$OUT/packages"
+
+          # build NAME [cmake options]
+          build() {
+            local name=$1
+            shift
+            cmake -S . -B "$OUT/$name" -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_VERBOSE_MAKEFILE=On "$@"
+            cmake --build "$OUT/$name" --verbose
+          }
+
+          # pack NAME KIND FILES: libplctag_VERSION_NAME_KIND.zip, or without _KIND if KIND is empty.
+          # Quote patterns in FILES: they are for bin_dist.
+          pack() {
+            local zip="$OUT/zips/libplctag_${VERSION}_$1${2:+_$2}.zip"
+            cd "$OUT/$1/bin_dist"
+            shift 2
+            zip -r "$zip" $@
+            cd - > /dev/null
+          }
+
+          CLANG="-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++"
+
+          if [ "$ARCH" = x86_64 ]; then
+            NATIVE=ubuntu_x64
+            build ubuntu_x64 $CLANG -DCMAKE_INSTALL_PREFIX=/usr
+            build ubuntu_x64_musl -DCMAKE_C_COMPILER=musl-gcc -DCMAKE_CXX_COMPILER=musl-gcc
+            build ubuntu_x86 -DBUILD_32_BIT=1 -DCMAKE_SYSTEM_PROCESSOR=x86 -DCMAKE_INSTALL_PREFIX=/usr
+            build ubuntu_armv6 -DBUILD_MODBUS_EMULATOR:BOOL=Off -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake_toolchains/armv6.cmake"
+            build ubuntu_armv7_hf -DBUILD_MODBUS_EMULATOR:BOOL=Off -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake_toolchains/armv7hf.cmake"
+
+            for name in ubuntu_x64 ubuntu_armv6 ubuntu_armv7_hf; do
+              pack $name dev 'libplctag.*'
+              pack $name tools 'libplctag.*' ab_server list_tags_cip
+              pack $name "" .
+            done
+            for name in ubuntu_x64_musl ubuntu_x86; do
+              pack $name bin .
+              pack $name "" .
+            done
+          else
+            NATIVE=ubuntu_arm64
+            build ubuntu_arm64 $CLANG -DCMAKE_INSTALL_PREFIX=/usr
+            pack ubuntu_arm64 bin .
+            pack ubuntu_arm64 "" .
+          fi
+
+          # DEB and RPM packages (runtime + devel components)
+          cd "$OUT/$NATIVE"
+          cpack -G DEB -V \
+            -D CPACK_PACKAGE_CONTACT="Kyle Hayes <kyle.hayes@gmail.com>" \
+            -D CPACK_DEBIAN_PACKAGE_SHLIBDEPS=ON
+          cpack -G RPM -V \
+            -D CPACK_RPM_PACKAGE_LICENSE="LGPL-2.0 OR MPL-2.0"
+          for file in *.deb *.rpm; do
+            mv "$file" "$OUT/packages/${file%.*}_EXP.${file##*.}"
+          done
+          ls -la "$OUT/zips" "$OUT/packages"
+
+      - name: Upload glibc and musl release files
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux_${{ matrix.arch }}_release
+          path: |
+            ${{ runner.temp }}/zips/*.zip
+            ${{ runner.temp }}/packages/*
+          if-no-files-found: error
+
       - name: Prepare build directory on host
         run: |
           mkdir -p "${{ env.BUILD }}"
@@ -1264,7 +170,7 @@ jobs:
             echo "=== ALPINE CONTAINER SCRIPT START ==="
             echo "VERSION=$VERSION, MATRIX_ARCH=$MATRIX_ARCH"
             apk update && apk add --no-cache \
-              build-base cmake git bash zip musl-dev linux-headers pkgconfig abuild apk-tools tar python3
+              build-base cmake git bash zip musl-dev linux-headers pkgconfig abuild apk-tools tar
 
             # Prepare build: preserve host-owned build dir, just clean contents
             mkdir -p /workspace/build || { echo "ERROR: Failed to create build directory" >&2; exit 1; }
@@ -1284,16 +190,6 @@ jobs:
             echo "=== CMAKE BUILD START ==="
             cmake --build . --verbose || { echo "ERROR: CMake build failed" >&2; exit 1; }
             echo "=== CMAKE BUILD COMPLETED ==="
-
-            # Run tests inside container if binaries exist
-            if [ -f /workspace/build/bin_dist/ab_server ]; then
-              echo "=== RUNNING SIMULATOR TESTS ==="
-              mkdir -p /workspace/logs
-              python3 /workspace/src/tests/scripts/run_simulator_tests_parallel.py /workspace/build/bin_dist /workspace/logs || { echo "WARNING: Some tests failed, continuing with packaging" >&2; true; }
-              cd /workspace/build
-            else
-              echo "=== TESTS SKIPPED (ab_server binary not found) ==="
-            fi
 
             # Install into controlled staging prefix inside workspace
             echo "=== INSTALL START ==="
@@ -1560,15 +456,6 @@ jobs:
           echo "Fallback README created. This build may have issues."
           ls -la "${{ env.BUILD }}/release_packages"
 
-      - name: Upload Alpine test logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-logs-alpine_native_${{ matrix.arch }}
-          path: logs/*.log
-          if-no-files-found: warn
-          retention-days: 7
-
       - name: Upload Alpine package artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -1576,19 +463,315 @@ jobs:
           path: ${{ env.BUILD }}/release_packages/
           if-no-files-found: warn
 
+  # Both macOS release files on one Intel host, because GitHub is often short of arm64 ones.
+  macos:
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+
+    env:
+      VERSION: ""
+      BRANCH: ${{ github.head_ref || github.ref_name }}
+
+    steps:
+      - name: "Checkout library source."
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.sha || env.BRANCH }}
+
+      - name: Extract version from CMakeLists.txt
+        run: |
+          MAJOR=$(grep -E "set \(libplctag_VERSION_MAJOR" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
+          MINOR=$(grep -E "set \(libplctag_VERSION_MINOR" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
+          PATCH=$(grep -E "set \(libplctag_VERSION_PATCH" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
+          VERSION="${MAJOR}.${MINOR}.${PATCH}"
+          echo "VERSION=${VERSION}" >> $GITHUB_ENV
+          echo "Detected version: ${VERSION}"
+
+      - name: Build and pack
+        env:
+          OUT: ${{ runner.temp }}
+          CMAKE_BUILD_PARALLEL_LEVEL: 4
+        run: |
+          mkdir -p "$OUT/zips"
+          for arch in x86_64 arm64; do
+            if [ $arch = x86_64 ]; then name=macos_x64; else name=macos_aarch64; fi
+            cmake -S . -B "$OUT/$name" -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_OSX_ARCHITECTURES=$arch -DCMAKE_VERBOSE_MAKEFILE=On
+            cmake --build "$OUT/$name" --verbose
+
+            cd "$OUT/$name/bin_dist"
+            test "$(lipo -archs libplctag.dylib)" = $arch
+            codesign --verify --verbose libplctag.dylib || [ $arch = x86_64 ]
+            zip -r "$OUT/zips/libplctag_${VERSION}_${name}_dev.zip" libplctag.*
+            zip -r "$OUT/zips/libplctag_${VERSION}_${name}_tools.zip" libplctag.* ab_server list_tags_cip
+            zip -r "$OUT/zips/libplctag_${VERSION}_${name}.zip" .
+            cd - > /dev/null
+          done
+
+      - name: Run unit tests (Intel)
+        run: ctest --test-dir "${{ runner.temp }}/macos_x64" -R unit_test --output-on-failure
+
+      - name: Run Simulator Tests (Intel)
+        run: python3 src/tests/scripts/run_simulator_tests_parallel.py "${{ runner.temp }}/macos_x64/bin_dist" logs
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-logs-macos_x64
+          path: |
+            logs/*.log
+          retention-days: 7
+
+      - name: Upload release files
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos_release
+          path: ${{ runner.temp }}/zips/*.zip
+          if-no-files-found: error
+
+  windows_msvc_matrix:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # MSVC toolchain variants
+          - name: x64
+            toolchain: msvc
+            runner: windows-2025
+            msvc_arch: amd64
+            cmake_processor: AMD64
+            artifact_suffix: "windows_x64"
+          - name: x86
+            toolchain: msvc
+            runner: windows-2025
+            msvc_arch: amd64_x86
+            cmake_processor: Win32
+            artifact_suffix: "windows_x86"
+          - name: arm64
+            toolchain: msvc
+            runner: windows-11-arm
+            msvc_arch: arm64
+            cmake_processor: ARM64
+            artifact_suffix: "windows_arm64"
+            # This runner has shown far more scheduling jitter under 4-way parallel load
+            # than the other Windows legs (multi-second stalls tripping timing-sensitive
+            # reconnect tests); fewer concurrent workers gives each test more headroom.
+            max_workers: 2
+          # MinGW toolchain variants (no ZIP artifacts)
+          - name: x64_MinGW
+            toolchain: mingw
+            runner: windows-2025
+            cmake_processor: AMD64
+            artifact_suffix: "windows_x64_MinGW"
+          # x86_MinGW dropped: MSYS2 is removing its 32-bit MINGW32 packages (mingw-w64-i686-make is gone).
+
+    env:
+      ARTIFACT: ""
+      BUILD: "${{ github.workspace }}\\build"
+      DIST: "${{ github.workspace }}\\build\\bin_dist"
+      BRANCH: ${{ github.head_ref || github.ref_name }}
+
+    steps:
+      - name: Print out current branch
+        run: echo "Building branch ${{ env.BRANCH }} for Windows ${{ matrix.name }}"
+
+      - name: "Checkout library source."
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.sha || env.BRANCH }}
+
+      - name: Extract version from CMakeLists.txt
+        shell: bash
+        run: |
+          MAJOR=$(grep -E "set \(libplctag_VERSION_MAJOR" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
+          MINOR=$(grep -E "set \(libplctag_VERSION_MINOR" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
+          PATCH=$(grep -E "set \(libplctag_VERSION_PATCH" CMakeLists.txt | sed -E 's/.*[^0-9]([0-9]+).*/\1/')
+          VERSION="${MAJOR}.${MINOR}.${PATCH}"
+          echo "VERSION=${VERSION}" >> $GITHUB_ENV
+          echo "ARTIFACT=libplctag_${VERSION}_${{ matrix.artifact_suffix }}" >> $GITHUB_ENV
+          echo "Detected version: ${VERSION}"
+          echo "Artifact name: libplctag_${VERSION}_${{ matrix.artifact_suffix }}"
+
+      - name: Create build directory
+        run: mkdir ${{ env.BUILD }}
+
+      - name: Setup MSVC for ${{ matrix.name }}
+        if: matrix.toolchain == 'msvc'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Setup MSYS2 MINGW32 environment (x86_MinGW only)
+        if: matrix.toolchain == 'mingw' && matrix.cmake_toolchain_file
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          update: false
+          install: mingw-w64-i686-gcc mingw-w64-i686-binutils mingw-w64-i686-make mingw-w64-i686-cmake
+          path-type: inherit
+
+      - name: Debug MinGW x86 environment (pre-configure)
+        if: matrix.toolchain == 'mingw' && matrix.cmake_toolchain_file
+        shell: msys2 {0}
+        run: |
+          echo "=== Matrix / job settings ==="
+          echo "matrix.name=${{ matrix.name }}"
+          echo "matrix.toolchain=${{ matrix.toolchain }}"
+          echo "matrix.cmake_processor=${{ matrix.cmake_processor }}"
+          echo "matrix.cmake_toolchain_file=${{ matrix.cmake_toolchain_file }}"
+          echo "GITHUB_WORKSPACE=${GITHUB_WORKSPACE}"
+          echo "BUILD=${BUILD}"
+          echo "MSYSTEM=${MSYSTEM}"
+
+          echo "=== Shell / path basics ==="
+          uname -a || true
+          echo "SHELL=${SHELL}"
+          echo "PWD=$(pwd)"
+          echo "PATH=${PATH}"
+
+          echo "=== Tool discovery (Windows view) ==="
+          where.exe cmake || true
+          where.exe i686-w64-mingw32-gcc || true
+          where.exe gcc || true
+          where.exe i686-w64-mingw32-g++ || true
+          where.exe g++ || true
+          where.exe mingw32-make || true
+
+          echo "=== Tool discovery (POSIX view) ==="
+          which cmake || true
+          which i686-w64-mingw32-gcc || true
+          which gcc || true
+          which i686-w64-mingw32-g++ || true
+          which g++ || true
+          which mingw32-make || true
+
+          echo "=== Toolchain file check ==="
+          ls -la "${GITHUB_WORKSPACE}/${{ matrix.cmake_toolchain_file }}"
+          sed -n '1,120p' "${GITHUB_WORKSPACE}/${{ matrix.cmake_toolchain_file }}"
+
+      - name: Configure CMake (MSVC)
+        if: matrix.toolchain == 'msvc'
+        run: cd ${{ env.BUILD }} && cmake .. -G "Ninja" -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.cmake_processor }} -DCMAKE_VERBOSE_MAKEFILE=On
+
+      - name: Configure CMake (MinGW x64)
+        if: matrix.toolchain == 'mingw' && !matrix.cmake_toolchain_file
+        run: cd ${{ env.BUILD }} && cmake .. -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.cmake_processor }} -DCMAKE_VERBOSE_MAKEFILE=On
+
+      - name: Configure CMake (MinGW x86 with toolchain file)
+        if: matrix.toolchain == 'mingw' && matrix.cmake_toolchain_file
+        shell: msys2 {0}
+        run: |
+          echo "=== Configure diagnostics ==="
+          echo "PWD=$(pwd)"
+          echo "PATH=${PATH}"
+          echo "MSYSTEM=${MSYSTEM}"
+          echo "MINGW_PREFIX=${MINGW_PREFIX}"
+          echo "MINGW_PACKAGE_PREFIX=${MINGW_PACKAGE_PREFIX}"
+          which cmake
+          which i686-w64-mingw32-gcc || true
+          which gcc
+          which i686-w64-mingw32-g++ || true
+          which g++
+          which mingw32-make
+          ls -la "${MINGW_PREFIX}/bin" | sed -n '1,80p'
+
+          cd build
+          gcc --version
+          i686-w64-mingw32-gcc --version || true
+          cmake --version
+          which mingw32-make
+          cmake .. -G "MinGW Makefiles" \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_SYSTEM_NAME=Windows \
+            -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.cmake_processor }} \
+            "-DCMAKE_TOOLCHAIN_FILE=../${{ matrix.cmake_toolchain_file }}" \
+            -DCMAKE_VERBOSE_MAKEFILE=On
+
+      - name: Debug MinGW x86 build environment (post-configure)
+        if: matrix.toolchain == 'mingw' && matrix.cmake_toolchain_file
+        shell: msys2 {0}
+        run: |
+          echo "=== Build diagnostics ==="
+          echo "PWD=$(pwd)"
+          echo "PATH=${PATH}"
+          echo "MSYSTEM=${MSYSTEM}"
+          echo "MINGW_PREFIX=${MINGW_PREFIX}"
+          cd build
+          ls -la
+          ls -la CMakeCache.txt || true
+          grep -E '^CMAKE_(C|CXX)_COMPILER:|^CMAKE_MAKE_PROGRAM:|^CMAKE_FIND_ROOT_PATH:' CMakeCache.txt || true
+
+      - name: Build (MinGW x86 with toolchain file)
+        if: matrix.toolchain == 'mingw' && matrix.cmake_toolchain_file
+        shell: msys2 {0}
+        run: |
+          cd build
+          cmake --build . --verbose --config MinSizeRel
+
+      - name: Build (all other Windows variants)
+        if: matrix.toolchain != 'mingw' || !matrix.cmake_toolchain_file
+        run: cd ${{ env.BUILD }}; cmake --build . --verbose --config MinSizeRel
+
+      - name: Run unit tests (MinGW x86 with toolchain file)
+        if: matrix.toolchain == 'mingw' && matrix.cmake_toolchain_file
+        shell: msys2 {0}
+        run: |
+          cd build
+          ctest -R unit_test -C MinSizeRel --output-on-failure
+
+      - name: Run unit tests (all other Windows variants)
+        if: matrix.toolchain != 'mingw' || !matrix.cmake_toolchain_file
+        run: cd ${{ env.BUILD }}; ctest -R unit_test -C MinSizeRel --output-on-failure
+
+      - name: Run Simulator Tests
+        run: |
+          ARGS=()
+          if [ -n "${{ matrix.max_workers }}" ]; then
+            ARGS+=(--max-workers "${{ matrix.max_workers }}")
+          fi
+          python3 src/tests/scripts/run_simulator_tests_parallel.py '${{ env.DIST }}' logs "${ARGS[@]}"
+        shell: bash
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-logs-${{ matrix.artifact_suffix }}
+          path: |
+            logs/*.log
+          retention-days: 7
+
+      - name: Create ZIP artifacts (MSVC only)
+        if: matrix.toolchain == 'msvc'
+        run: |
+          cd "${{ env.DIST }}"
+          # Create dev ZIP with only library files
+          7z a -tzip "../${{ env.ARTIFACT }}_dev.zip" libplctag.* plctag.*
+
+          # Create tools ZIP with library and tools
+          7z a -tzip "../${{ env.ARTIFACT }}_tools.zip" libplctag.* plctag.* ab_server.exe list_tags_cip.exe
+
+          # Create full ZIP with all binaries
+          7z a -tzip "../${{ env.ARTIFACT }}.zip" *
+
+          # Move ZIPs to a release directory
+          cd ..
+          mkdir release_zips
+          move *.zip release_zips\
+        shell: cmd
+
+      - name: Upload ZIP artifacts (MSVC only)
+        if: matrix.toolchain == 'msvc'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT }}_zips
+          path: ${{ env.BUILD }}\release_zips\*.zip
+
   create_release:
-    needs:
-      [
-        ubuntu_matrix,
-        macos_matrix,
-        windows_msvc_matrix,
-        ubuntu_arm_cross,
-        alpine_native,
-        ubuntu_mem_sanitizer,
-        ubuntu_thread_sanitizer,
-        macos_mem_sanitizer,
-        macos_thread_sanitizer,
-      ]
+    needs: [linux, macos, windows_msvc_matrix]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     if: github.event_name == 'push' && github.ref == 'refs/heads/release'

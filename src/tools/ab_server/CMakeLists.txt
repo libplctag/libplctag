@@ -65,4 +65,9 @@ if(UNIX)
     target_link_libraries(ab_server PUBLIC m)
 endif()
 
+# 64-bit atomics need libatomic on some 32-bit CPUs; src/libplctag/CMakeLists.txt does the check.
+if(UNIX AND NOT APPLE AND NOT PLCTAG_ATOMICS_WITHOUT_LIB)
+    target_link_libraries(ab_server PUBLIC atomic)
+endif()
+
 target_link_options(ab_server PRIVATE ${STATIC_C_LINKER_OPTIONS} ${EXTRA_LINK_FLAGS})

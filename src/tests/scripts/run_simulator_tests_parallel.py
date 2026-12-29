@@ -1676,6 +1676,24 @@ def build_manifest() -> Manifest:
              [sys.executable, str(Path(__file__).resolve().parent / "test_omron_captures.py"), exe("ab_server"),
               exe("list_tags_cip"), "{PORT}"], F, server=None, ports_needed=1)
 
+    # tag_rw2 --write: 0x is hexadecimal and anything else is decimal, --type=raw included.
+    hex_dec = sec.test("tag_rw2 writes hexadecimal and decimal numbers",
+                       [exe("tag_rw2"), "--type=sint32",
+                        f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=Nums",
+                        "--write=0x1F,010,-5,-0x10", "--check"], F,
+                       server=ServerSpec(exe_path=exe("ab_server"),
+                                         args_template=["--debug", "--plc=Omron", "--port={PORT}", "--tag=Nums:DINT[4]"],
+                                         startup_wait_s=1))
+    sec.test("check: tag_rw2 hexadecimal and decimal numbers", None, F, depends_on=hex_dec.id, ports_needed=0,
+             check=CheckSpec(log_file=hex_dec.log_file, expected=4,
+                             pattern=r"^data\[0\]=31 |^data\[1\]=10 |^data\[2\]=-5 |^data\[3\]=-16 "))
+    for write_type, bad in (("raw", "4c"), ("uint8", "12abc"), ("uint8", "256"), ("sint8", "-129"), ("sint32", "0x")):
+        bad_num = sec.test(f"tag_rw2 refuses to write {bad} as {write_type}",
+                           [exe("tag_rw2"), f"--type={write_type}", "--tag=protocol=ab-eip&name=Unused", f"--write=1,{bad}"], F,
+                           server=None, ports_needed=0, expect_failure=True)
+        sec.test(f"check: tag_rw2 refused {bad} as {write_type}", None, F, depends_on=bad_num.id, ports_needed=0,
+                 check=CheckSpec(log_file=bad_num.log_file, pattern=rf'^ERROR: "{bad}" is not a whole number', expected=1))
+
     # discovery: ab_server answers ListIdentity with the interface that faces the scanner.
     list_identity(sec, "Omron", 47, 14, 142, "NX102-9000")
 
