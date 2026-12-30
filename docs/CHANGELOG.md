@@ -36,6 +36,7 @@
 - If memory ran out during an `@tags` read, the tag's size could be larger than its buffer.
 - Memory added to a tag's buffer, for example by `plc_tag_set_size()`, is now always zero.
 - Errors that Omron NJ/NX PLCs return, such as a variable that cannot be accessed or an element count they do not allow, now have their own error codes and log messages.  The log also shows the extended status of a failed CIP request.
+- The release had Alpine `.apk` packages for only one CPU, because the x86_64 and aarch64 files had the same names.  The names now include the CPU, for example `libplctag-2.7.5-r0_x86_64_EXP.apk`.
 
 ## 2.7.4 (changes since 2.7.3)
 
