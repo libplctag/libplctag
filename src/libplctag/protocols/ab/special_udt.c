@@ -48,6 +48,7 @@
 #include <platform.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include <utils/debug.h>
 
 
@@ -1130,7 +1131,7 @@ static int logix_udt_to_record(ab_tag_p tag) {
     for(int32_t i = 0; i <= num_members; i++) {
         int32_t next = next_string(src, src_size, src_names, &len);
 
-        /* the UDT's own name ends at the first ';'; a Logix adds more after it. */
+        /* the UDT's own name ends at the first ';', if there is one. */
         for(int32_t j = 0; j < len && (i > 0 || src[src_names + j] != ';'); j++) { record[names++] = src[src_names + j]; }
 
         names++;
@@ -1214,8 +1215,9 @@ static plctag_error_code_t check_udt_metadata(int32_t tag_id, const uint8_t *pay
 
 /*
  * The Read Template data as the PLC sent it: a description per member, then the UDT's name and
- * one name per member, each zero terminated and at most UDT_MAX_NAME_LEN bytes.  Bytes after the
- * last name are padding.
+ * one name per member, each zero terminated and at most UDT_MAX_NAME_LEN bytes.  The UDT's own name
+ * ends at the first ';'.  1756-PM020 leaves what follows it, up to the nul, undefined, so its length is
+ * not limited here.  Bytes after the last name are padding.
  */
 static plctag_error_code_t check_udt_definition(int32_t tag_id, const uint8_t *def, int32_t size, uint16_t num_members) {
     int32_t offset = (int32_t)num_members * UDT_MEMBER_SIZE;
@@ -1234,6 +1236,12 @@ static plctag_error_code_t check_udt_definition(int32_t tag_id, const uint8_t *d
             pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag_id,
                    "UDT name %d at offset %d is not terminated in the %d bytes of the definition!", i, offset, size);
             return PLCTAG_ERR_BAD_REPLY;
+        }
+
+        if(i == 0) {
+            const uint8_t *name_end = memchr(def + offset, ';', (size_t)len);
+
+            if(name_end) { len = (int32_t)(name_end - (def + offset)); }
         }
 
         if(len > UDT_MAX_NAME_LEN) {

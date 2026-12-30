@@ -46,6 +46,10 @@
 /* #define MAX_SESSION_HOST    (128) */
 
 #    define SESSION_DEFAULT_TIMEOUT (2000)
+/* the bounds of the conn_max_buffer_size attribute.  The top is also the default: no PLC type asks for more. */
+#    define CONN_MAX_BUFFER_SIZE_MIN (128)
+#    define CONN_MAX_BUFFER_SIZE_LIMIT MAX_CIP_LGX_MSG_SIZE_EX
+
 /* the default ceiling of the reconnect wait, the connection_retry_max_delay_ms attribute. */
 #    define RETRY_WAIT_MAX_MS (10000)
 /* idle timeout, as for Modbus: 2 s under the ~32 s the Forward Open asks for. */
@@ -111,6 +115,7 @@ struct cip_conn_t {
     /* connection variables. */
     bool use_connected_msg;
     atomic_bool only_use_old_forward_open; /* any tag can set it; the handler reads it at each Forward Open. */
+    uint16_t max_buffer_size; /* the most to ask for in a Forward Open.  Never changes after create. */
     uint16_t max_payload_guess;
     uint16_t max_payload_size;
 
@@ -281,6 +286,8 @@ extern int32_t session_set_retry_max_delay_ms(cip_conn_p session, int32_t tag_id
 extern int32_t session_set_only_use_old_forward_open(cip_conn_p session, int32_t tag_id, int32_t value);
 /* the setting, or 1 when the PLC type has no Large Forward Open. */
 extern int32_t session_get_only_use_old_forward_open(cip_conn_p session, int32_t *result);
+/* the conn_max_buffer_size of the tag that created the connection, or the default. */
+extern int32_t session_get_max_buffer_size(cip_conn_p session, int32_t *result);
 /* true when an identified connection is connected and the tag asks for unconnected, or the reverse. */
 extern bool session_connected_conflicts(cip_conn_p session, int use_connected_msg);
 /* true when the connection is identified and connected.  An unidentified one is unconnected for now. */

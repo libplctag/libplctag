@@ -242,7 +242,7 @@ int decode_cip_error_code(uint8_t *data, size_t data_size) {
 
 /*
  * Classify a Forward Open reply from its raw status: general status, the count of status words,
- * then the words.  *offered_size is the size a 0x0109 refusal offers, or 0.
+ * then the words.  *offered_size is the size in bytes that a refusal of the size offers, or 0.
  */
 fo_reply_t classify_fo_reply(const uint8_t *status, size_t status_size, uint16_t *offered_size) {
     uint16_t extended = 0;
@@ -265,7 +265,9 @@ fo_reply_t classify_fo_reply(const uint8_t *status, size_t status_size, uint16_t
 
     switch(extended) {
         case 0x0100: return FO_DUP_ID;
-        case 0x0109:
+        case 0x0109: /* connection size */
+        case 0x0127: /* originator to target size */
+        case 0x0128: /* target to originator size */
             if(status_size >= 6 && status[1] >= 2) { *offered_size = (uint16_t)(status[4] | (status[5] << 8)); }
             return FO_SIZE_REFUSED;
         case 0x0113: return FO_NO_CONNECTIONS;

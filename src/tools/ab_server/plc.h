@@ -316,6 +316,9 @@ typedef struct plc_s {
     /* refuse every Large Forward Open (0x5B) with 0x08, service not supported. */
     bool no_large_fo;
 
+    /* --max-conn-size: refuse a Forward Open for more than this, and offer it instead.  0 is no limit. */
+    uint16_t max_conn_size;
+
     /* for this many milliseconds after startup, accept every connection and close it at once. */
     int64_t startup_close_ms;
 

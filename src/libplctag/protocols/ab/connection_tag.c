@@ -67,6 +67,7 @@ static int32_t connection_get_retry_max_delay_ms(plc_tag_p tag, int32_t *result)
 static int32_t connection_set_retry_max_delay_ms(plc_tag_p tag, int32_t value);
 static int32_t connection_get_only_use_old_forward_open(plc_tag_p tag, int32_t *result);
 static int32_t connection_set_only_use_old_forward_open(plc_tag_p tag, int32_t value);
+static int32_t connection_get_max_buffer_size(plc_tag_p tag, int32_t *result);
 static int32_t connection_get_io_events(plc_tag_p tag, int32_t *result);
 static int32_t connection_set_io_events(plc_tag_p tag, int32_t value);
 static int32_t connection_get_forward_open_size(plc_tag_p tag, int32_t *result);
@@ -99,6 +100,11 @@ static const attr_def_t connection_tag_attribs[] = {
      .description = "The session uses the original Forward Open only, never the large one.",
      .get_int = connection_get_only_use_old_forward_open,
      .set_int = connection_set_only_use_old_forward_open},
+
+    {.name = "connmaxbuffersize",
+     .type = ATTR_TYPE_INT,
+     .description = "The largest connection size to ask the PLC for, in bytes.  Set by the tag that creates the session.",
+     .get_int = connection_get_max_buffer_size},
 
     {.name = "ioevents",
      .type = ATTR_TYPE_INT,
@@ -378,6 +384,12 @@ static int32_t connection_set_only_use_old_forward_open(plc_tag_p tag, int32_t v
     ab_connection_tag_t *conn_tag = (ab_connection_tag_t *)tag;
 
     return session_set_only_use_old_forward_open(conn_tag->session, tag->tag_id, value);
+}
+
+static int32_t connection_get_max_buffer_size(plc_tag_p tag, int32_t *result) {
+    ab_connection_tag_t *conn_tag = (ab_connection_tag_t *)tag;
+
+    return session_get_max_buffer_size(conn_tag->session, result);
 }
 
 static int32_t connection_get_io_events(plc_tag_p tag, int32_t *result) {

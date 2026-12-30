@@ -36,7 +36,10 @@
 
 #include <libplctag/protocols/ab/ab_common.h>
 
-/* the structure handle and the UDT ID of the built-in Logix STRING.  A user's UDT has an ID from 0x100 to 0xEFF. */
+/*
+ * The structure handle and the UDT ID of what the Logix IDE calls STRING.  It is a UDT, not the CIP STRING, and the PLC
+ * names it ASCIISTRING82 or STRING, depending on the firmware.  A user's UDT has an ID from 0x100 to 0xEFF.
+ */
 #define LOGIX_STRING_STRUCT_HANDLE ((uint16_t)0x0FCE)
 
 extern struct tag_vtable_t eip_cip_vtable;

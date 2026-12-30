@@ -1417,6 +1417,13 @@ static int32_t ab_get_conn_only_use_old_forward_open(plc_tag_p raw_tag, int32_t 
 }
 
 
+static int32_t ab_get_conn_max_buffer_size(plc_tag_p raw_tag, int32_t *result) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    return session_get_max_buffer_size(tag->session, result);
+}
+
+
 static int32_t ab_set_conn_only_use_old_forward_open(plc_tag_p raw_tag, int32_t value) {
     ab_tag_p tag = (ab_tag_p)raw_tag;
 
@@ -1518,6 +1525,11 @@ const attr_def_t ab_attribs[] = {
      .description = "This tag's session uses the original Forward Open only, never the large one.",
      .get_int = ab_get_conn_only_use_old_forward_open,
      .set_int = ab_set_conn_only_use_old_forward_open},
+
+    {.name = "connmaxbuffersize",
+     .type = ATTR_TYPE_INT,
+     .description = "The largest connection size this tag's session asks the PLC for, in bytes.",
+     .get_int = ab_get_conn_max_buffer_size},
 
     {.name = NULL},
 };

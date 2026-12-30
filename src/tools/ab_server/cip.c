@@ -652,6 +652,16 @@ static byte_slice_t forward_open(cip_request_t *req, byte_slice_t out, plc_s *pl
         return cip_write_reply_header(out, req->service, CIP_ERR_PATH_DEST_UNKNOWN, false, 0);
     }
 
+    client_to_server_params &= conn_size_mask;
+    server_to_client_params &= conn_size_mask;
+
+    if(plc->max_conn_size > 0
+       && (client_to_server_params > plc->max_conn_size || server_to_client_params > plc->max_conn_size)) {
+        log_info("Refusing a connection of %u and %u bytes, --max-conn-size is %u.", (unsigned int)client_to_server_params,
+                 (unsigned int)server_to_client_params, plc->max_conn_size);
+        return refuse_forward_open(req, out, CIP_ERR_EX_INVALID_CONN_SIZE, plc->max_conn_size);
+    }
+
     /*
      * The debugging refusals.  Their counters are shared (via pointer) across every
      * connection's copy of the plc struct, so each is a single atomic op rather than a
@@ -710,10 +720,10 @@ static byte_slice_t forward_open(cip_request_t *req, byte_slice_t out, plc_s *pl
      * Store the allowed packet sizes.  The connection size is the connected data -- the 2-byte
      * sequence count and the CIP message -- but the limit here covers the whole EIP packet, so
      * add the 24-byte EIP header and the 20 bytes of interface handle, timeout and CPF items.
-     * ponytail: sizes are not checked against what a real PLC allows (508 or 4002).
+     * ponytail: sizes are not checked against what a real PLC allows (508 or 4002), only against --max-conn-size.
      */
-    plc->client_to_server_max_packet = CIP_CONNECTED_FRAMING_SIZE + ((uint32_t)client_to_server_params & conn_size_mask);
-    plc->server_to_client_max_packet = CIP_CONNECTED_FRAMING_SIZE + ((uint32_t)server_to_client_params & conn_size_mask);
+    plc->client_to_server_max_packet = CIP_CONNECTED_FRAMING_SIZE + (uint32_t)client_to_server_params;
+    plc->server_to_client_max_packet = CIP_CONNECTED_FRAMING_SIZE + (uint32_t)server_to_client_params;
 
     out = cip_write_reply_header(out, req->service, CIP_OK, false, 0);
     out = byte_slice_write_u32_le(out, plc->server_connection_id);

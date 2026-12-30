@@ -6,6 +6,8 @@
 
 - `@udts` reads every UDT definition in a ControlLogix, CompactLogix, Micro800 or Omron NJ/NX PLC, whether a tag uses it or not.  The data is always JSON: an array of what `@udt/N` gives with `data_format=json`.  A Rockwell PLC that does not list its UDTs is asked for each of the 4095 possible UDT IDs, which can take a minute.
 - Each tag and UDT field in the `@tags`, `@udts` and `@udt/N` JSON has a `data_type` that is the same for every PLC type, such as `INT32`, `FLOAT32`, `BOOL_ARRAY`, `STRING` or `UDT`.  The new `plctag_type_t` enum in `libplctag.h` lists them.  `udt_id`, `is_system` and, for a Rockwell BOOL tag, `bit` go with it.
+- `conn_max_buffer_size` in the tag string limits the size, in bytes, of the connection that the library asks a CIP PLC for: 128 to 4000, default 4000.  The tag that creates the connection sets it; another value from a tag that joins is ignored with a warning.  The size that the PLC accepted is `forward_open_size` on an `@connection` tag, as before.
+- `ab_server --max-conn-size=<n>` refuses connections of more than `<n>` bytes and offers that size instead, as a PLC with a smaller limit does.
 - Strings in that JSON have a `string` object with the layout, under the names of the `str_*` tag attributes.  On ControlLogix and CompactLogix a UDT with the two members `LEN` and `DATA` is a string too, and its `tag_string` has the `str_*` attributes it needs.  To find those, a JSON read of `@tags` or `@udt/N` also reads the definitions of the UDTs that the tags or fields use, so it takes longer than before.
 
 ### Deprecated
@@ -33,6 +35,12 @@
 ### Fixed
 
 - 2.7.4 failed Omron NJ/NX reads that 2.7.3 did with `PLCTAG_ERR_BAD_REPLY`: a whole array read by name with `elem_count=1`, one element of a BOOL array, and strings of more than 82 characters.
+- 2.7.4 could not read some large UDTs, such as `AXIS_CIP_DRIVE`: `@udt/N` failed with `PLCTAG_ERR_BAD_REPLY`.  This was seen on a ControlLogix L81 with firmware v31.
+- The library did not connect to a CIP PLC that offers a connection of less than 500 bytes.  It now accepts an offer of 128 bytes or more.
+- The library did not try a smaller connection if a CIP PLC refused the size with the error codes that replace 0x0109 in the current CIP specification, 0x0127 and 0x0128.
+- A request too large for the connection that the PLC gave, such as a long `@raw` request sent while the connection opens, kept the connection busy until the request timed out.  It now fails with `PLCTAG_ERR_TOO_LARGE`.
+- A PLC could keep the library busy while a connection opened or closed, and `plc_tag_shutdown()` waiting, by sending connected messages without end.  The library now gives up after ten.
+- The library gives up on opening a connection after ten refusals of any kind that ask it to try again, and waits before it starts again with a new count.  Dropping the network connection early does not start the count over.  Before, there was a limit of 20 for one kind of refusal, and it started over with each attempt.
 - `@tags` on Omron NJ/NX listed some variables more than once on PLCs with more variables than fit in one reply.
 - An Omron NJ/NX array too large for one packet, read by name with `elem_count=1`, came back as its first element only.
 - In the `@tags` JSON of an Omron NJ/NX, element sizes above 65535 bytes and UDT numbers above 4095 were wrong, and the types ENUM, DATE, TIME, DATE_AND_TIME, TIME_OF_DAY, UNION and the BCD types had no name.

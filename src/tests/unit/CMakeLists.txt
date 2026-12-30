@@ -399,6 +399,20 @@ if(NOT WIN32)
 
     set(EXTRA_UNIT_TESTS ${EXTRA_UNIT_TESTS} test_eip_forward_open_peer_close)
 
+    # test_fo_try_limit: a PLC cannot keep the library busy at the Forward Open. POSIX
+    # sockets again, so likewise skipped on Windows.
+    add_executable(test_fo_try_limit test_fo_try_limit.c)
+
+    target_include_directories(test_fo_try_limit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
+    )
+
+    target_link_libraries(test_fo_try_limit PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
+
+    add_test(NAME unit_test_fo_try_limit COMMAND test_fo_try_limit)
+
+    set(EXTRA_UNIT_TESTS ${EXTRA_UNIT_TESTS} test_fo_try_limit)
+
     # test_socket_high_fd: checks that the socket shim still works when every descriptor it
     # opens is above FD_SETSIZE. It calls the shim directly, which is internal to the
     # library, and the descriptor limit it manipulates is POSIX, so it is skipped on Windows.

@@ -47,6 +47,8 @@ class Test:
     log_file: str
     #: the error the test must fail with; None means it must succeed.
     expect_error: Optional[str] = None
+    #: text that must not be in the log.
+    forbid: Optional[str] = None
     group: str = "functional"
     #: (device, tag, exclusive) locks; tag None locks the whole device.
     resources: frozenset = frozenset()
@@ -161,13 +163,13 @@ def conflicts(a: frozenset, b: frozenset) -> bool:
     return False
 
 
-def test(name: str, cmd: list[str], *, expect_error: Optional[str] = None, group: str = "functional",
-         resources: Optional[frozenset] = None) -> Test:
+def test(name: str, cmd: list[str], *, expect_error: Optional[str] = None, forbid: Optional[str] = None,
+         group: str = "functional", resources: Optional[frozenset] = None) -> Test:
     tid = _next_id[0]
     _next_id[0] += 1
     slug = re.sub(r"[^a-zA-Z0-9]+", "_", name).strip("_").lower()
     log_file = str(LOG_DIR / f"{tid}_{slug}.log")
-    return Test(id=tid, name=name, cmd=cmd, log_file=log_file, expect_error=expect_error, group=group,
+    return Test(id=tid, name=name, cmd=cmd, log_file=log_file, expect_error=expect_error, forbid=forbid, group=group,
                 resources=resources if resources is not None else resources_of(cmd, group))
 
 
@@ -178,7 +180,7 @@ REQUIRED_EXECUTABLES = [
     "test_write_before_read", "thread_stress", "test_bit_write", "test_callback_destroy", "test_request_churn",
     "test_cip_ops", "test_timeout_next", "test_parallel_write", "test_auto_destroy", "test_find_or_create_tag",
     "test_tag_listing_reread", "test_create_fail_callback", "perf_benchmark", "test_reconnect_cycles",
-    "test_conn_stats", "test_data_format",
+    "test_conn_stats", "test_data_format", "test_small_connection",
 ]
 
 
@@ -780,7 +782,12 @@ def build_logix_matrix() -> list[Test]:
         # data_format=json: two reads agree, the JSON has no zero byte, one entry per elem_count.
         tests.append(test(f"{target.label}: tag listing as JSON",
                           [exe("test_data_format"), f"--tag={base}&name=@tags&data_format=json"]))
-        tests.append(test(f"{target.label}: all UDTs as JSON", [exe("test_data_format"), f"--tag={base}&name=@udts"]))
+        # debug=2: the library leaves out a UDT that it cannot use, with only a warning.
+        tests.append(test(f"{target.label}: all UDTs as JSON", [exe("test_data_format"), f"--tag={base}&name=@udts&debug=2"],
+                          forbid="Skipping UDT"))
+        # AXIS_SERVO_DRIVE has a definition of 5 to 11 kB, so it comes in many pieces.
+        tests.append(test(f"{target.label}: long UDT definition over a 128-byte connection",
+                          [exe("test_small_connection"), f"--tag={base}", "--udt=4039", "--conn-size=128"]))
         tests.append(test(f"{target.label}: tag listing as JSON, PLC type from Identity",
                           [exe("test_data_format"),
                            f"--tag=protocol=ab-eip&gateway={gw}&path={path}&name=@tags&data_format=json"]))
@@ -844,6 +851,8 @@ def run_test(t: Test) -> Result:
     else:
         ok = proc.returncode != 0 and re.search(rf"^ERROR.*\b{t.expect_error}\b",
                                                  Path(t.log_file).read_text(errors="replace"), re.M) is not None
+    if t.forbid is not None and t.forbid in Path(t.log_file).read_text(errors="replace"):
+        ok = False
     end = time.monotonic()
     return Result(test=t, ok=ok, start=start, end=end)
 

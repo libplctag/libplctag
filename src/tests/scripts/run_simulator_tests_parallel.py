@@ -921,6 +921,15 @@ def build_manifest() -> Manifest:
               [exe("test_conn_settings"),
                f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray",
                f"--conn-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=@connection"], F)
+    sec.test("conn_max_buffer_size limits the connection, first tag's value counts (AB ControlLogix)",
+              [exe("test_conn_settings"), "--mode=max-size",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray",
+               f"--conn-tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&name=@connection"], F)
+    # without a Forward Open the PLC does not know the limit, and fills its replies to the normal size.
+    sec.test("conn_max_buffer_size does not break unconnected reads (AB ControlLogix)",
+              [exe("tag_rw2"), "--type=sint32",
+               f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&use_connected_msg=0&elem_count=1000"
+               "&name=TestBigArray&conn_max_buffer_size=128"], F)
     sec.test("a joining tag's idle timeout disconnects the connection (AB ControlLogix)",
               [exe("test_conn_settings"), "--mode=idle-join",
                f"--tag=protocol=ab-eip&gateway={gw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray"], T)
@@ -1203,11 +1212,11 @@ def build_manifest() -> Manifest:
               check=CheckSpec(log_file=dup_conn_id_test.log_file,
                                pattern=r"Forward Open failed:", expected=1))
     # The recovery has to be the in-session retry and not the outer reconnect: one rejection
-    # spends exactly one of the five duplicate-ID retries, and the socket is never dropped.
+    # spends exactly one of the ten tries, and the socket is never dropped.
     sec.test("check the duplicate connection ID was retried in-session",
               None, T, depends_on=dup_conn_id_test.id, ports_needed=0,
               check=CheckSpec(log_file=dup_conn_id_test.log_file,
-                               pattern=r"Duplicate connection ID, retry 1 of 20", expected=1))
+                               pattern=r"Duplicate connection ID, refusal 1 of 10", expected=1))
 
     # A PLC that refuses every connection ID is not going to be talked round, so the retries
     # are budgeted.  Without the budget this is an unbounded loop at full speed: each refusal
@@ -1226,21 +1235,21 @@ def build_manifest() -> Manifest:
               [exe("tag_rw2"), "--type=sint32",
                f"--tag=protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray",
                "--debug=4"], F, server=dup_forever_server, expect_failure=True)
-    # The whole budget is spent before giving up -- retry 20 of 20 is the last one attempted.
+    # The whole budget is spent before giving up -- refusal 10 of 10 is the last one.
     # The session then backs off and starts over, so this can appear more than once.
     sec.test("check every duplicate ID retry in the budget was used",
               None, T, depends_on=dup_forever_test.id, ports_needed=0,
               check=CheckSpec(log_file=dup_forever_test.log_file,
-                               pattern=r"Duplicate connection ID, retry 20 of 20", expected=1, at_least=True))
+                               pattern=r"Duplicate connection ID, refusal 10 of 10", expected=1, at_least=True))
     sec.test("check the duplicate ID retry budget was enforced",
               None, T, depends_on=dup_forever_test.id, ports_needed=0,
               check=CheckSpec(log_file=dup_forever_test.log_file,
-                               pattern=r"it has no connection to give us", expected=1, at_least=True))
+                               pattern=r"refused 10 Forward Opens without a connection in between, giving up", expected=1, at_least=True))
     # Past the budget it must stop asking, not keep going.
     sec.test("check the duplicate ID retries stopped at the budget",
               None, T, depends_on=dup_forever_test.id, ports_needed=0,
               check=CheckSpec(log_file=dup_forever_test.log_file,
-                               pattern=r"Duplicate connection ID, retry 21 of 20", expected=0))
+                               pattern=r"Duplicate connection ID, refusal 11 of 10", expected=0))
     # The backoff between give-ups has to grow.  It restarts only on reaching SESSION_IDLE, so a
     # session that registers and then fails its ForwardOpen every time still backs off; resetting
     # it any earlier pins the reconnect at the initial delay and spins the handler thread.
@@ -1317,6 +1326,40 @@ def build_manifest() -> Manifest:
               [exe("tag_rw2"), "--type=sint32",
                f"--tag=protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray",
                "--debug=2"], T, server=reject_size_server)
+
+    # --max-conn-size refuses every larger Forward Open, and the client takes the size it is offered, down to 128.
+    def max_conn_size_server(size):
+        return ServerSpec(
+            exe_path=exe("ab_server"),
+            args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
+                           "--tag=TestBigArray:DINT[2000]", f"--max-conn-size={size}"],
+            startup_wait_s=1,
+        )
+
+    for size, attr, refusals in ((1000, "", 1), (256, "", 1), (128, "", 1), (256, "&conn_max_buffer_size=300", 1),
+                                 (256, "&conn_max_buffer_size=256", 0)):
+        conn_size_test = sec.test(f"a PLC that takes connections of up to {size} bytes{attr.replace('&', ', ')}",
+                  [exe("tag_rw2"), "--type=sint32", "--debug=3",
+                   f"--tag=protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix&elem_count=2000&name=TestBigArray{attr}"],
+                  F, server=max_conn_size_server(size))
+        sec.test(f"check: the last Forward Open was for {size} bytes", None, F, depends_on=conn_size_test.id, ports_needed=0,
+                 check=CheckSpec(log_file=conn_size_test.log_file, pattern=rf"Forward Open for {size} bytes", expected=1))
+        sec.test(f"check: {refusals} larger Forward Opens refused at {size} bytes", None, F, depends_on=conn_size_test.id,
+                 ports_needed=0, check=CheckSpec(log_file=conn_size_test.server_log_file,
+                                                 pattern=r"Refusing a connection of", expected=refusals))
+
+    sec.test("an offer of less than 128 bytes is refused",
+              [exe("tag_rw2"), "--type=sint32", "--debug=2",
+               f"--tag=protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix&elem_count=1&name=TestBigArray"],
+              T, server=max_conn_size_server(127), expect_failure=True)
+
+    # The request is built while the connection opens, for the usual 504 bytes.
+    big_raw_test = sec.test("a raw request too large for the connection fails at once",
+              [exe("tag_rw2"), "--type=raw", "--debug=2",
+               f"--tag=protocol=ab-eip&gateway={egw}&path=1,0&plc=ControlLogix&name=@raw",
+               "--write=0x4c" + ",0" * 300], F, server=max_conn_size_server(128), expect_failure=True)
+    sec.test("check: the raw request failed with PLCTAG_ERR_TOO_LARGE", None, F, depends_on=big_raw_test.id, ports_needed=0,
+             check=CheckSpec(log_file=big_raw_test.log_file, pattern=r"write tag PLCTAG_ERR_TOO_LARGE", expected=1))
 
     # A PLC without the Large Forward Open refuses it with 0x08: the client drops to the plain
     # Forward Open at 504 bytes and connects.
@@ -1874,6 +1917,10 @@ def build_manifest() -> Manifest:
     sec.test("connection settings set at create, on join and at runtime (Omron)",
               [exe("test_conn_settings"),
                f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray",
+               f"--conn-tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=@connection"], F)
+    sec.test("conn_max_buffer_size limits the connection, first tag's value counts (Omron)",
+              [exe("test_conn_settings"), "--mode=max-size",
+               f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&elem_count=1&name=TestDINTArray",
                f"--conn-tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=@connection"], F)
     sec.test("@connection tag connection state transitions (Omron)",
               [exe("test_connection_tag"), f"--tag=protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&connection_inactivity_timeout_ms=5000&name=@connection"], T)

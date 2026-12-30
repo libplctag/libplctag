@@ -301,6 +301,9 @@ void usage(void) {
                     "                               0x0109, \"connection size not supported\", offering a smaller\n"
                     "                               size for the client to retry with.\n"
                     "        --supported_size=<n>   the size offered by --reject_size.  Defaults to 508.\n"
+                    "        --max-conn-size=<n>    refuse every ForwardOpen for a connection of more than <n>\n"
+                    "                               bytes with extended status 0x0109, offering <n>.  1 to\n"
+                    "                               4002; 0, the default, is no limit.\n"
                     "        --no_large_fo          refuse every Large Forward Open with 0x08, service not\n"
                     "                               supported.\n");
     /* NOLINTNEXTLINE */
@@ -426,6 +429,13 @@ static const args_flag_def_t arg_flags[] = {
      ARGS_ONCE,
      "startup-close-ms",
      "For <ms> milliseconds after startup, accept every connection and close it at once",
+     {.has_default = true, .value.int_val = 0}},
+    {"max-conn-size",
+     ARGS_TYPE_INT,
+     ARGS_OPTIONAL,
+     ARGS_ONCE,
+     "max-conn-size",
+     "Refuse ForwardOpen requests for a larger connection with extended status 0x0109; 0 is no limit",
      {.has_default = true, .value.int_val = 0}},
     {"no_large_fo",
      ARGS_TYPE_BOOL,
@@ -630,6 +640,12 @@ void process_args(int32_t argc, const char **argv, plc_s *plc) {
         atomic_store_int32(plc->out_of_conn_count, (int32_t)args_get_int(&args, "out_of_connections"));
     }
 
+    if(args_get_int(&args, "max-conn-size") < 0 || args_get_int(&args, "max-conn-size") > 4002) {
+        log_error("The largest connection size must be from 0 to 4002 bytes.");
+        usage();
+    }
+
+    plc->max_conn_size = (uint16_t)args_get_int(&args, "max-conn-size");
     plc->no_large_fo = args_get_bool(&args, "no_large_fo");
     plc->startup_close_ms = args_get_int(&args, "startup-close-ms");
     plc->close_every = (int32_t)args_get_int(&args, "close-every");

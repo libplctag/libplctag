@@ -216,6 +216,42 @@ static void test_definition_names_are_at_most_255_bytes(void **state) {
 }
 
 
+/* the UDT's own name ends at the first ';'.  1756-PM020 allows any number of characters between that and the nul. */
+static void test_definition_name_ends_at_semicolon(void **state) {
+    uint8_t p[2048] = {0};
+    char long_name[1400] = {0};
+    const char *names[] = {long_name, "x"};
+    int32_t size = 0;
+
+    (void)state;
+
+    memset(long_name, 'a', 1312);
+    long_name[12] = ';';
+    size = make_definition(p, names, 2, 1);
+    assert_int_equal(check_udt_definition(1, p, size, 1), PLCTAG_STATUS_OK);
+
+    /* all of it must be terminated. */
+    assert_int_equal(check_udt_definition(1, p, UDT_MEMBER_SIZE + 1000, 1), PLCTAG_ERR_BAD_REPLY);
+
+    long_name[12] = 'a';
+    long_name[255] = ';';
+    size = make_definition(p, names, 2, 1);
+    assert_int_equal(check_udt_definition(1, p, size, 1), PLCTAG_STATUS_OK);
+
+    long_name[255] = 'a';
+    long_name[256] = ';';
+    size = make_definition(p, names, 2, 1);
+    assert_int_equal(check_udt_definition(1, p, size, 1), PLCTAG_ERR_BAD_REPLY);
+
+    /* a ';' does not end a member's name. */
+    long_name[12] = ';';
+    names[0] = "Thing;n";
+    names[1] = long_name;
+    size = make_definition(p, names, 2, 1);
+    assert_int_equal(check_udt_definition(1, p, size, 1), PLCTAG_ERR_BAD_REPLY);
+}
+
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_too_few_words_is_refused),
@@ -225,6 +261,7 @@ int main(void) {
         cmocka_unit_test(test_metadata_members_must_fit_the_definition),
         cmocka_unit_test(test_definition_is_checked),
         cmocka_unit_test(test_definition_names_are_at_most_255_bytes),
+        cmocka_unit_test(test_definition_name_ends_at_semicolon),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

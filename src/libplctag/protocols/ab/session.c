@@ -72,8 +72,11 @@ static uint8_t cip_router_path[] = {0x20, 0x02, 0x24, 0x01};
 #define CONN_RETRY_MAX_DELAY_MIN_MS (100)
 #define CONN_RETRY_MAX_DELAY_LIMIT_MS (300000)
 
-/* duplicate connection IDs refused in a row before giving up on the Forward Open. */
-#define CIP_FO_MAX_DUP_RETRIES (20)
+/* a PLC can refuse this many Forward Opens for a reason to ask again at once, whatever the reasons. */
+#define CIP_FO_MAX_TRIES (10)
+
+/* connected replies to read past while waiting for the reply to an unconnected request. */
+#define MAX_DRAINED_REPLIES (10)
 
 /* the largest connection the plain Forward Open can ask for. */
 #define CIP_FO_PLAIN_MAX_SIZE (504)
@@ -84,13 +87,9 @@ static uint8_t cip_router_path[] = {0x20, 0x02, 0x24, 0x01};
 #define SESSION_IDLE_WAIT_TIME (100)
 
 /*
- * Smallest connection payload we can actually use, by protocol family.
- *
- * A ForwardOpen error can offer a smaller size than we asked for and we accept it, but there
- * is a floor: below the fixed per-request overhead there is no room left for a request, and
- * the "space minus overhead" arithmetic downstream goes negative.  PCCC needs about 92 bytes
- * for its command header and addressing; CIP needs 500 for a minimal fragmented transfer.
- * Both are payload only -- the EIP and CPF encapsulation is accounted for separately.
+ * Smallest connection payload to step down to by ourselves, by protocol family.  PCCC needs about 92 bytes
+ * for its command header and addressing.  CIP works with less than 500, but only a PLC that offers less gets
+ * it: see MIN_OFFERED_SIZE.  Both are payload only -- the EIP and CPF encapsulation is accounted for separately.
  */
 #define MIN_PAYLOAD_SIZE_PCCC (92)
 #define MIN_PAYLOAD_SIZE_CIP (500)
@@ -100,6 +99,12 @@ static uint8_t cip_router_path[] = {0x20, 0x02, 0x24, 0x01};
       || (session)->plc_type == AB_PLC_LGX_PCCC) ?                                                                  \
          MIN_PAYLOAD_SIZE_PCCC :                                                                                    \
          MIN_PAYLOAD_SIZE_CIP)
+
+/*
+ * The smallest size to accept when a refused Forward Open offers one.  Below the fixed per-request overhead there
+ * is no room left for a request, and the "space minus overhead" arithmetic downstream goes negative.
+ */
+#define MIN_OFFERED_SIZE(session) min_u16(MIN_PAYLOAD_SIZE(session), CONN_MAX_BUFFER_SIZE_MIN)
 
 
 
@@ -118,19 +123,20 @@ typedef struct {
     int64_t deadline;
     bool want_reply;
     int32_t rc; /* why it failed */
+    uint32_t drained; /* connected replies read past */
     bool net_error; /* it failed on the wire: the socket is no good any more. */
     int64_t start_us; /* when it was started, for the response time. */
 } exchange_t;
 
 
-/* the Forward Open sub-machine's state; reset when the phase ends, either way. */
+/* the Forward Open sub-machine's state; all but tries starts over with each Forward Open phase. */
 typedef enum { FO_START = 0, FO_BUILD, FO_EXCHANGE } fo_state_t;
 
 typedef struct {
     fo_state_t state;
     uint16_t size;       /* the connection size being asked for */
     bool offered_tried;  /* a size the PLC offered has been tried */
-    uint32_t dup_tries;  /* duplicate connection IDs refused in a row */
+    uint32_t tries;      /* Forward Opens refused for a reason to ask again, since a connection last opened */
 } fo_neg_t;
 
 
@@ -206,6 +212,8 @@ static void connected_step(cip_conn_p session, struct session_sm_s *sm);
 static void unconnected_step(cip_conn_p session, struct session_sm_s *sm);
 static int32_t session_clamp(int32_t tag_id, const char *name, int32_t value, int32_t min_value, int32_t max_value,
                              int32_t *result);
+static uint16_t min_u16(uint16_t a, uint16_t b);
+static void fail_request_unsafe(ab_request_p request, int32_t rc);
 static uint32_t next_connection_id(void);
 
 
@@ -399,6 +407,15 @@ extern int32_t session_get_only_use_old_forward_open(cip_conn_p session, int32_t
 }
 
 
+extern int32_t session_get_max_buffer_size(cip_conn_p session, int32_t *result) {
+    if(!session) { return PLCTAG_ERR_NOT_FOUND; }
+
+    *result = (int32_t)session->max_buffer_size;
+
+    return PLCTAG_STATUS_OK;
+}
+
+
 int session_find_or_create(cip_conn_p *tag_session, attr attribs, int *is_new_session) {
     /*int debug = attr_get_int(attribs,"debug",0);*/
     const char *session_gw = attr_get_str(attribs, "gateway", "");
@@ -411,6 +428,7 @@ int session_find_or_create(cip_conn_p *tag_session, attr attribs, int *is_new_se
     int shared_session = attr_get_int(attribs, "share_session", 1); /* share the session by default. */
     int rc = PLCTAG_STATUS_OK;
     int connection_group_id = attr_get_int(attribs, "connection_group_id", 0);
+    int32_t max_buffer_size = CONN_MAX_BUFFER_SIZE_LIMIT;
 
     pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_DETAIL, 0, "Starting");
 
@@ -419,6 +437,9 @@ int session_find_or_create(cip_conn_p *tag_session, attr attribs, int *is_new_se
         pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, 0,
                "The attribute \"share_session\" is deprecated and will be removed.  Use \"connection_group_id\" instead.");
     }
+
+    session_clamp(0, "conn_max_buffer_size", attr_get_int(attribs, "conn_max_buffer_size", CONN_MAX_BUFFER_SIZE_LIMIT),
+                  CONN_MAX_BUFFER_SIZE_MIN, CONN_MAX_BUFFER_SIZE_LIMIT, &max_buffer_size);
 
     critical_block(&session_mutex) {
         /* if we are to share sessions, then look for an existing one. */
@@ -446,7 +467,11 @@ int session_find_or_create(cip_conn_p *tag_session, attr attribs, int *is_new_se
                                                 &use_connected_msg, connection_group_id);
             }
 
-            if(session != CIP_CONN_NULL && plc) { session_apply_plc_type(session, plc); }
+            if(session != CIP_CONN_NULL) {
+                session->max_buffer_size = (uint16_t)max_buffer_size;
+
+                if(plc) { session_apply_plc_type(session, plc); }
+            }
 
             if(session == CIP_CONN_NULL) {
                 pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, 0, "unable to create or find a session!");
@@ -460,6 +485,13 @@ int session_find_or_create(cip_conn_p *tag_session, attr attribs, int *is_new_se
             }
         } else {
             pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_DETAIL, 0, "Reusing existing session.");
+
+            /* requests are already built for the size in use, so the first tag's value stays. */
+            if(attr_get_str(attribs, "conn_max_buffer_size", NULL) && session->max_buffer_size != max_buffer_size) {
+                pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, 0,
+                       "Ignoring conn_max_buffer_size %" PRId32 ": this connection was created with %" PRIu16 ".",
+                       max_buffer_size, session->max_buffer_size);
+            }
         }
 
         /*
@@ -1290,12 +1322,19 @@ static int requests_step(cip_conn_p session, session_sm_t *sm);
 static void requeue_batch(cip_conn_p session, req_batch_t *b);
 
 
-/* copy what the PLC type sets on its connection. */
+static uint16_t min_u16(uint16_t a, uint16_t b) { return a < b ? a : b; }
+
+
+/*
+ * Copy what the PLC type sets on its connection.  use_connected_msg must be set: the PLC learns of max_buffer_size
+ * from the Forward Open alone, and without one it fills its replies to the normal size.
+ */
 static void session_apply_plc_type(cip_conn_p session, const cip_plc_type_t *plc) {
     session->plc_type = plc->id;
     /* the attribute can only add the restriction, never lift it from a type without the Large FO. */
     if(plc->fo_ex_conn_size == 0) { atomic_set_bool(&session->only_use_old_forward_open, true); }
     session->max_payload_size = (uint16_t)plc->fo_conn_size;
+    if(session->use_connected_msg) { session->max_payload_size = min_u16(session->max_payload_size, session->max_buffer_size); }
 }
 
 
@@ -1375,14 +1414,7 @@ static void fail_queued_requests(cip_conn_p session) {
 
             if(!request) { continue; }
 
-            spin_block(&request->lock) {
-                request->status = refused_rc;
-                request->request_size = 0;
-                request->resp_received = 1;
-            }
-
-            atomic_set_bool(&request->in_session, false);
-            rc_dec(request);
+            fail_request_unsafe(request, refused_rc);
             failed++;
         }
     }
@@ -1393,6 +1425,19 @@ static void fail_queued_requests(cip_conn_p session) {
         pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_DETAIL, 0, "Failed %d request(s) with %s.", failed, plc_tag_decode_error(refused_rc));
         plc_tag_tickler_wake();
     }
+}
+
+
+/* finish a request that was taken off the queue without sending it.  Under session_mutex. */
+static void fail_request_unsafe(ab_request_p request, int32_t rc) {
+    spin_block(&request->lock) {
+        request->status = rc;
+        request->request_size = 0;
+        request->resp_received = 1;
+    }
+
+    atomic_set_bool(&request->in_session, false);
+    rc_dec(request);
 }
 
 
@@ -1450,9 +1495,8 @@ static int fo_step(cip_conn_p session, session_sm_t *sm) {
                                                                                           plc->fo_ex_conn_size;
             }
 
-            fo->size = (uint16_t)size;
+            fo->size = min_u16((uint16_t)size, session->max_buffer_size);
             fo->offered_tried = false;
-            fo->dup_tries = 0;
             fo->state = FO_BUILD;
         }
             /* fall through */
@@ -1531,25 +1575,20 @@ static int fo_step(cip_conn_p session, session_sm_t *sm) {
             atomic_set_int64(&session->fo_conn_id_to, (int64_t)session->orig_connection_id);
 
             fo->state = FO_START;
+            fo->tries = 0;
             atomic_set_int32(&session->connection_status_reason, PLCTAG_STATUS_OK);
             return PLCTAG_STATUS_OK;
 
         case FO_DUP_ID:
             /* the serial number changes on every encode, so asking again is enough. */
-            if(++fo->dup_tries <= CIP_FO_MAX_DUP_RETRIES) {
-                pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_INFO, 0, "Duplicate connection ID, retry %" PRIu32 " of %d with a new one.",
-                       fo->dup_tries, CIP_FO_MAX_DUP_RETRIES);
-                fo->state = FO_BUILD;
-                break;
-            }
-
-            pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, 0, "The PLC refused %d connection IDs in a row; it has no connection to give us.", CIP_FO_MAX_DUP_RETRIES);
-            rc = PLCTAG_ERR_NO_RESOURCES;
+            pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_INFO, 0, "Duplicate connection ID, refusal %" PRIu32 " of %d.", fo->tries + 1,
+                   CIP_FO_MAX_TRIES);
+            fo->state = FO_BUILD;
             break;
 
         case FO_SIZE_REFUSED:
             /* an offer is tried once; Logix v32 has offered a size and then refused it. */
-            if(offered >= MIN_PAYLOAD_SIZE(session) && offered < fo->size && !fo->offered_tried) {
+            if(offered >= MIN_OFFERED_SIZE(session) && offered < fo->size && !fo->offered_tried) {
                 pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_DETAIL, 0, "The PLC offered %u bytes.", (unsigned int)offered);
                 fo->offered_tried = true;
                 fo->size = offered;
@@ -1557,7 +1596,7 @@ static int fo_step(cip_conn_p session, session_sm_t *sm) {
                 break;
             }
 
-            /* an offer is still a ceiling: one below the protocol's minimum leaves nothing to try. */
+            /* an offer is still a ceiling: one that is too small to use leaves nothing to try. */
             ceiling = (uint16_t)(((offered > 0 && offered < fo->size) ? offered : fo->size) - 1);
             step_down = true;
             break;
@@ -1606,8 +1645,18 @@ static int fo_step(cip_conn_p session, session_sm_t *sm) {
         }
     }
 
-    /* ask again at once. */
-    if(fo->state == FO_BUILD) { return fo_step(session, sm); }
+    /* ask again at once, unless the PLC has had its tries. */
+    if(fo->state == FO_BUILD) {
+        if(++fo->tries < CIP_FO_MAX_TRIES) { return fo_step(session, sm); }
+
+        pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, 0,
+               "The PLC refused %d Forward Opens without a connection in between, giving up.",
+               CIP_FO_MAX_TRIES);
+        rc = PLCTAG_ERR_NO_RESOURCES;
+
+        /* the next attempt comes after the backoff, and gets all its tries. */
+        fo->tries = 0;
+    }
 
     pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, 0, "Forward Open failed, %s.", plc_tag_decode_error(rc));
 
@@ -2206,8 +2255,12 @@ static void requeue_batch(cip_conn_p session, req_batch_t *b) {
  * Take the next batch off the queue: one request, or for a packed batch as many as fit with the
  * same framing.  The available space already allows for one Multiple Service Packet header on a
  * type that packs.  Returns the number taken.
+ *
+ * A request built before the Forward Open can be too large for the connection the PLC gave.  It fails.
  */
 static int take_batch(cip_conn_p session, req_batch_t *b) {
+    bool failed = false;
+
     critical_block(&session->session_mutex) {
         ab_request_p first = NULL;
         int remaining_space = 0;
@@ -2224,8 +2277,11 @@ static int take_batch(cip_conn_p session, req_batch_t *b) {
 
         if(first_size > remaining_space) {
             pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, first->tag_id,
-                   "First request size %d exceeds remaining space %d, cannot process any requests.", first_size,
+                   "Request of %d bytes is too large for the %d bytes that the connection has for it!", first_size,
                    remaining_space);
+            vector_remove(session->requests, 0);
+            fail_request_unsafe(first, PLCTAG_ERR_TOO_LARGE);
+            failed = true;
             break;
         }
 
@@ -2259,6 +2315,8 @@ static int take_batch(cip_conn_p session, req_batch_t *b) {
             vector_remove(session->requests, 0);
         }
     }
+
+    if(failed) { plc_tag_tickler_wake(); }
 
     return b->count;
 }
@@ -3105,6 +3163,7 @@ void exchange_start(cip_conn_p session, exchange_t *ex, bool want_reply) {
     conn_stats_requests_in_flight(&session->stats, 1);
     ex->rc = send_begin(session);
     ex->net_error = false;
+    ex->drained = 0;
     ex->state = EX_SEND;
 }
 
@@ -3135,9 +3194,12 @@ ex_result_t exchange_step(cip_conn_p session, exchange_t *ex) {
         /*
          * A connected reply (0x70) can never answer an unconnected request (0x6f).  It is a reply
          * to a tag request that was in flight when we began to close, so drain it and read on.
+         * There can only be a few: a PLC that keeps sending them gets the error for a wrong reply.
          */
         while(rc == PLCTAG_STATUS_OK && session->req_encap_command == AB_EIP_UNCONNECTED_SEND &&
-              le2h16(((eip_encap *)(session->data))->encap_command) == AB_EIP_CONNECTED_SEND) {
+              le2h16(((eip_encap *)(session->data))->encap_command) == AB_EIP_CONNECTED_SEND
+              && ex->drained < MAX_DRAINED_REPLIES) {
+            ex->drained++;
             pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_DETAIL, 0, "Discarding a connected reply while waiting for an unconnected one.");
             ex->state = EX_DRAIN;
             recv_begin(session);
@@ -3605,8 +3667,8 @@ int session_identify(cip_conn_p session, exchange_t *ex) {
         if(!plc) {
             session->refused_rc = (rc != PLCTAG_STATUS_OK) ? rc : PLCTAG_ERR_BAD_DEVICE;
         } else {
-            session_apply_plc_type(session, plc);
             session->use_connected_msg = (plc->connected != 0);
+            session_apply_plc_type(session, plc);
 
             /* a connected PLC's path ends at its Message Router; it could not be known before. */
             if(session->use_connected_msg) {

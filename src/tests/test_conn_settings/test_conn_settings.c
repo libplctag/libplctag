@@ -56,6 +56,8 @@
  *   --mode=old-fo                Logix: conn_only_use_old_forward_open from a joining tag string and from a set; after an
  *                                idle disconnect the reconnect uses the plain Forward Open.  ab_server's log must show
  *                                exactly one Large and one plain Forward Open.
+ *   --mode=max-size              CIP: conn_max_buffer_size limits the Forward Open.  The tag that creates the connection
+ *                                sets it; a joining tag's other value is ignored with a warning, and a set is refused.
  *   --mode=io-events             io_events set at runtime on the @connection tag turns its read events off and on.
  *
  * The client cannot see how many requests are on the wire, so the server counts them.
@@ -82,6 +84,10 @@
 #define RETRY_RUNTIME_WATCH_MS (15000)
 #define RETRY_RUNTIME_MIN_RETRIES (3)
 #define EVENT_SETTLE_MS (500)
+#define MAX_SIZE_NAME "conn_max_buffer_size"
+#define MAX_SIZE_LIMIT_LOW (128)
+#define MAX_SIZE_LIMIT_HIGH (4000)
+#define MAX_SIZE_TEST (200)
 
 typedef struct {
     const char *name;
@@ -105,6 +111,7 @@ static int32_t setting_count = 2; /* 3 with --max-requests */
 /* filled by the logger callback, which runs on library threads. */
 static compat_mutex_t log_mutex;
 static int32_t warn_count[3];
+static int32_t max_size_warn_count = 0;
 static int32_t retry_count = 0;
 static int32_t retry_max_wait_ms = 0;
 static compat_atomic_int32_t conn_read_events = {0};
@@ -137,6 +144,8 @@ static void read_n(int32_t tag, int32_t count);
 static void check_packing(void);
 static void check_no_packing(void);
 static void check_old_fo(void);
+static void expect_max_size(int32_t tag, int32_t want, int32_t want_warnings, const char *what);
+static void check_max_size(void);
 static void conn_callback(int32_t tag_id, int event, int status, void *userdata);
 static void check_io_events(void);
 
@@ -145,7 +154,7 @@ static void usage(void) {
     // NOLINTNEXTLINE
     fprintf(stderr, "Usage: test_conn_settings --tag=<data tag> [--conn-tag=<@connection tag>] [--max-requests]\n"
                     "                          [--mode=functional|idle-join|retry-runtime|raise-limit|lower-limit|\n"
-                    "                                  packing|no-packing|old-fo|io-events]\n");
+                    "                                  packing|no-packing|old-fo|max-size|io-events]\n");
     exit(1);
 }
 
@@ -168,7 +177,9 @@ static void parse_args(int argc, char **argv) {
     }
 
     if(!tag_string) { usage(); }
-    if(!conn_tag_string && (!strcmp(mode, "functional") || !strcmp(mode, "io-events"))) { usage(); }
+    if(!conn_tag_string && (!strcmp(mode, "functional") || !strcmp(mode, "io-events") || !strcmp(mode, "max-size"))) {
+        usage();
+    }
 }
 
 
@@ -178,7 +189,6 @@ static void logger(int32_t tag_id, int debug_level, const char *message) {
     long long wait_ms = 0;
 
     (void)tag_id;
-    (void)debug_level;
 
     compat_mutex_lock(&log_mutex);
 
@@ -187,6 +197,8 @@ static void logger(int32_t tag_id, int debug_level, const char *message) {
             if(strstr(message, settings[i].name)) { warn_count[i]++; }
         }
     }
+
+    if(debug_level == PLCTAG_DEBUG_WARN && strstr(message, MAX_SIZE_NAME)) { max_size_warn_count++; }
 
     p = strstr(message, ", waiting ");
     if(watch_retries && p && strstr(message, "before reconnecting") && sscanf(p, ", waiting %lldms", &wait_ms) == 1) {
@@ -202,6 +214,7 @@ static void logger(int32_t tag_id, int debug_level, const char *message) {
 static void reset_log_state(void) {
     compat_mutex_lock(&log_mutex);
     memset(warn_count, 0, sizeof(warn_count));
+    max_size_warn_count = 0;
     retry_count = 0;
     retry_max_wait_ms = 0;
     compat_mutex_unlock(&log_mutex);
@@ -725,6 +738,80 @@ static void check_old_fo(void) {
 }
 
 
+/* the connection's maximum as this tag sees it, and the warnings logged since the last reset_log_state(). */
+static void expect_max_size(int32_t tag, int32_t want, int32_t want_warnings, const char *what) {
+    int32_t got = plc_tag_get_int_attribute(tag, MAX_SIZE_NAME, GET_FAILED);
+    int32_t warnings = 0;
+
+    compat_mutex_lock(&log_mutex);
+    warnings = max_size_warn_count;
+    compat_mutex_unlock(&log_mutex);
+
+    if(got != want || warnings != want_warnings) {
+        // NOLINTNEXTLINE
+        fprintf(stderr, "ERROR: %s: the maximum is %d with %d warnings, expected %d with %d.\n", what, (int)got, (int)warnings,
+                (int)want, (int)want_warnings);
+        exit(1);
+    }
+}
+
+
+static void check_max_size(void) {
+    char extra[128];
+    int32_t conn = 0;
+    int32_t same = 0;
+    int32_t other = 0;
+    int32_t none = 0;
+    int32_t size = 0;
+
+    reset_log_state();
+    conn = create_tag(conn_tag_string, 213, "");
+    expect_max_size(conn, MAX_SIZE_LIMIT_HIGH, 0, "the default");
+    plc_tag_destroy(conn);
+
+    // NOLINTNEXTLINE
+    snprintf(extra, sizeof(extra), "&" MAX_SIZE_NAME "=%d", MAX_SIZE_TEST);
+    conn = create_tag(conn_tag_string, 214, extra);
+    same = create_tag(tag_string, 214, extra);
+    none = create_tag(tag_string, 214, "");
+    expect_max_size(conn, MAX_SIZE_TEST, 0, "the tag that creates the connection");
+    expect_max_size(same, MAX_SIZE_TEST, 0, "a joining tag with the same value");
+    expect_max_size(none, MAX_SIZE_TEST, 0, "a joining tag without a value");
+
+    other = create_tag(tag_string, 214, "&" MAX_SIZE_NAME "=1000");
+    expect_max_size(other, MAX_SIZE_TEST, 1, "a joining tag with another value");
+
+    if(plc_tag_set_int_attribute(other, MAX_SIZE_NAME, 1000) != PLCTAG_ERR_UNSUPPORTED) {
+        fail(MAX_SIZE_NAME " can be set after the create.");
+    }
+    expect_max_size(conn, MAX_SIZE_TEST, 1, "after a refused set");
+
+    read_n(other, 1);
+    size = plc_tag_get_int_attribute(conn, "forward_open_size", GET_FAILED);
+    if(size != MAX_SIZE_TEST) {
+        // NOLINTNEXTLINE
+        fprintf(stderr, "ERROR: the connection has %d bytes, expected %d.\n", (int)size, MAX_SIZE_TEST);
+        exit(1);
+    }
+
+    plc_tag_destroy(none);
+    plc_tag_destroy(other);
+    plc_tag_destroy(same);
+    plc_tag_destroy(conn);
+
+    reset_log_state();
+    conn = create_tag(conn_tag_string, 215, "&" MAX_SIZE_NAME "=127");
+    expect_max_size(conn, MAX_SIZE_LIMIT_LOW, 1, "a value that is too small");
+    other = create_tag(conn_tag_string, 216, "&" MAX_SIZE_NAME "=4001");
+    expect_max_size(other, MAX_SIZE_LIMIT_HIGH, 2, "a value that is too large");
+    plc_tag_destroy(other);
+    plc_tag_destroy(conn);
+
+    // NOLINTNEXTLINE
+    fprintf(stderr, "PASS: " MAX_SIZE_NAME " limits the connection, and the first tag's value counts.\n");
+}
+
+
 static void conn_callback(int32_t tag_id, int event, int status, void *userdata) {
     (void)tag_id;
     (void)status;
@@ -812,6 +899,8 @@ int main(int argc, char **argv) {
         check_no_packing();
     } else if(!strcmp(mode, "old-fo")) {
         check_old_fo();
+    } else if(!strcmp(mode, "max-size")) {
+        check_max_size();
     } else if(!strcmp(mode, "io-events")) {
         check_io_events();
     } else {
