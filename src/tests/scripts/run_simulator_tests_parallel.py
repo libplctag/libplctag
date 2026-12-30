@@ -702,6 +702,15 @@ def build_manifest() -> Manifest:
     sec.test("a LEN and DATA string is written and read (AB ControlLogix)",
              [exe("tag_rw2"), "--type=string",
               f"--tag={lgx_base}&plc=ControlLogix&{text10}&elem_count=1&name=Texts[2]", "--write=abcdefghij"], F, server=listing_server)
+    # No string fits in these.  tag_rw2 must say so and stop, not add the error to its offset and go on.
+    for label, attrs, error in (("a bit", "name=Bits[1].5", "PLCTAG_ERR_UNSUPPORTED"),
+                                ("4 bytes of data", "elem_count=1&name=Bits", "PLCTAG_ERR_OUT_OF_BOUNDS")):
+        no_str = sec.test(f"tag_rw2 stops when {label} is read as a string (AB ControlLogix)",
+                          [exe("tag_rw2"), "--type=string", f"--tag={lgx_base}&plc=ControlLogix&{attrs}"], F,
+                          server=listing_server, expect_failure=True)
+        sec.test(f"check: tag_rw2 gave the error for {label}", None, F, depends_on=no_str.id, ports_needed=0,
+                 check=CheckSpec(log_file=no_str.log_file, expected=1,
+                                 pattern=rf"^ERROR: error {error} getting the string at offset 0!$"))
     # @udts asks the PLC for its UDT IDs: 81 of them need two replies unconnected, then one definition each.
     many_udts = ServerSpec(
         exe_path=exe("ab_server"),
@@ -1610,6 +1619,15 @@ def build_manifest() -> Manifest:
                "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&plc=micro800&elem_count=4"
                "&allow_field_resize=1&name=VarShort",
                "--debug=4", "--write=w0,ww1,www2,wwww3"], F)
+    # Four shorter strings leave no data where the fifth would go.  The capacity there is an error, not a length.
+    extra_str = sec.test("tag_rw2 refuses one string more than a Micro800 packed array has",
+              [exe("tag_rw2"), "--type=string",
+               "--tag=protocol=ab-eip&gateway=127.0.0.1:{PORT}&plc=micro800&elem_count=4"
+               "&allow_field_resize=1&name=VarShort",
+               "--write=w,w,w,w,w"], F, expect_failure=True)
+    sec.test("check: tag_rw2 gave the error for the string too many", None, F, depends_on=extra_str.id, ports_needed=0,
+              check=CheckSpec(log_file=extra_str.log_file, expected=1,
+                              pattern=r"^ERROR: error PLCTAG_ERR_OUT_OF_BOUNDS getting the capacity of string 4!$"))
     # One tag writes strings that grow, shrink and empty the packed array; a second tag reads it
     # back.  The reader's size must follow each change, and its strings and bytes must match.
     sec.test("Micro800 packed SHORT_STRING size change seen by a second tag",

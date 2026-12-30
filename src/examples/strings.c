@@ -144,12 +144,19 @@ int32_t print_strings(int32_t tag) {
     for(int32_t num = 0; offset < size; num++) {
         /* +1 for the C string's nul, which the PLC's string does not have. */
         int32_t buf_size = plc_tag_get_string_length(tag, offset) + 1;
+        /* the count word, the characters and any padding: where the next string starts. */
+        int32_t total_length = plc_tag_get_string_total_length(tag, offset);
         char *buf = NULL;
         int32_t rc = PLCTAG_STATUS_OK;
 
         if(buf_size < 1) {
             fprintf(stderr, "ERROR %s: could not get the length of string %d!\n", plc_tag_decode_error(buf_size - 1), (int)num);
             return buf_size - 1;
+        }
+
+        if(total_length < 0) {
+            fprintf(stderr, "ERROR %s: could not get the size of string %d!\n", plc_tag_decode_error(total_length), (int)num);
+            return total_length;
         }
 
         if(!(buf = (char *)malloc((size_t)buf_size))) {
@@ -169,8 +176,7 @@ int32_t print_strings(int32_t tag) {
 
         if(rc != PLCTAG_STATUS_OK) { return rc; }
 
-        /* the count word, the characters and any padding: where the next string starts. */
-        offset += plc_tag_get_string_total_length(tag, offset);
+        offset += total_length;
     }
 
     return PLCTAG_STATUS_OK;
@@ -186,6 +192,7 @@ int32_t set_strings(int32_t tag) {
     for(int32_t num = 0; offset < plc_tag_get_size(tag); num++) {
         char text[MAX_TEXT] = {0};
         int32_t capacity = plc_tag_get_string_capacity(tag, offset);
+        int32_t total_length = 0;
         int32_t rc = PLCTAG_STATUS_OK;
 
         if(capacity < 0) {
@@ -207,7 +214,13 @@ int32_t set_strings(int32_t tag) {
             return rc;
         }
 
-        offset += plc_tag_get_string_total_length(tag, offset);
+        total_length = plc_tag_get_string_total_length(tag, offset);
+        if(total_length < 0) {
+            fprintf(stderr, "ERROR %s: could not get the size of string %d!\n", plc_tag_decode_error(total_length), (int)num);
+            return total_length;
+        }
+
+        offset += total_length;
     }
 
     return PLCTAG_STATUS_OK;

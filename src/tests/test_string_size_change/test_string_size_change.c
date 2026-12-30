@@ -98,7 +98,7 @@ static void expected_string(int round, int index, char *buf) {
 /* wait for the reader's read to end, then compare its data with the writer's. */
 static void check_reader(int32_t writer, int32_t reader, int elems, int round) {
     char want[MAX_STR + 1];
-    char got[MAX_STR + 1];
+    char got[MAX_STR + 1] = {0};
     uint8_t writer_bytes[MAX_TAG_BYTES];
     uint8_t reader_bytes[MAX_TAG_BYTES];
     int64_t end_time = compat_time_ms() + DATA_TIMEOUT_MS;

@@ -110,8 +110,11 @@ extern const attr_def_t *attr_find(plc_tag_p tag, const char *name);
  * accessors take a NULL tag. */
 extern const attr_def_t *attr_find_lib(const char *name);
 
-/* Resize the tag's data buffer.  The caller holds tag->api_mutex.  PLCTAG_ERR_BAD_PARAM for a
- * negative size, PLCTAG_ERR_BUSY while a read or write is in flight. */
+/* The most data the application or a PLC can put in a tag. */
+#define MAX_TAG_DATA_SIZE (8 * 1024 * 1024)
+
+/* Resize the tag's data buffer.  The caller holds tag->api_mutex.  PLCTAG_ERR_BAD_PARAM for a negative size,
+ * PLCTAG_ERR_TOO_LARGE above MAX_TAG_DATA_SIZE, PLCTAG_ERR_BUSY while a read or write is in flight. */
 extern int32_t tag_set_size_unsafe(plc_tag_p tag, int32_t new_size);
 
 /* Turn off automatic reads or writes on a tag that does not support them: one with no read or write function,

@@ -299,6 +299,20 @@ target_link_libraries(test_tag_size_changes PRIVATE plctag_static ${EXTRA_LINKER
 
 add_test(NAME unit_test_tag_size_changes COMMAND test_tag_size_changes)
 
+# test_string_safety: the string calls and the size calls with hostile offsets, lengths and strings.
+add_executable(test_string_safety test_string_safety.c)
+
+target_include_directories(test_string_safety PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag/modules
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
+    ${PLATFORM_SHIM_PATH}
+)
+
+target_link_libraries(test_string_safety PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
+
+add_test(NAME unit_test_string_safety COMMAND test_string_safety)
+
 # test_lib_safety: API safety in lib.c (review C1, C4, C6, C7, C8).  Compiles lib.c in to hook
 # rc_dec() and mem_free().
 add_executable(test_lib_safety test_lib_safety.c)

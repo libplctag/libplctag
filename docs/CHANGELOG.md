@@ -25,6 +25,10 @@
 - `tag_rw2 --check` fails, and writes nothing, if a string is too long for the tag.  Before, it wrote the text cut short and reported success.
 - `ab_server` packs a ControlLogix or Micro800 BOOL array as the PLCs do, 32 BOOLs in each 32-bit word, and `BOOL[64]` is two words.  It had one word for each BOOL, and the 2.7.3 notes, the wiki and the `bits` example said the same.  The library has not changed: element counts and indexes of a BOOL array are in words, so BOOL 37 is `MyBOOLArray[1].5`.
 
+- `plc_tag_get_string()` returns `PLCTAG_ERR_TOO_SMALL` if the buffer has no room for the string and its zero byte.  Before, it returned `PLCTAG_STATUS_OK` with the characters that fit and no zero byte.  **A program that passes exactly the string's length must now pass one more.**
+- `plc_tag_get_string_capacity()` and `plc_tag_get_string_total_length()` return `PLCTAG_ERR_OUT_OF_BOUNDS` if there is no whole string at the offset.  Before, they accepted any offset for a fixed-size string.
+- `plc_tag_set_size()` and the `size` attribute return `PLCTAG_ERR_TOO_LARGE` for more than 8 MB, the most data a tag can hold.
+
 ### Fixed
 
 - 2.7.4 failed Omron NJ/NX reads that 2.7.3 did with `PLCTAG_ERR_BAD_REPLY`: a whole array read by name with `elem_count=1`, one element of a BOOL array, and strings of more than 82 characters.
@@ -37,6 +41,9 @@
 - Memory added to a tag's buffer, for example by `plc_tag_set_size()`, is now always zero.
 - Errors that Omron NJ/NX PLCs return, such as a variable that cannot be accessed or an element count they do not allow, now have their own error codes and log messages.  The log also shows the extended status of a failed CIP request.
 - The release had Alpine `.apk` packages for only one CPU, because the x86_64 and aarch64 files had the same names.  The names now include the CPU, for example `libplctag-2.7.5-r0_x86_64_EXP.apk`.
+- The string functions check the offset and the length of the string before they use them.  Before, `plc_tag_set_string()` with a negative offset could change memory outside the tag, and it read past the end of a string that had no zero byte.
+- A call to `plc_tag_get_string()` or `plc_tag_set_string()` that fails no longer changes the buffer or the tag's data.
+- `tag_rw2 --type=string` stops with an error if the tag's data cannot hold a string.  On a single bit, it printed errors without end.
 
 ## 2.7.4 (changes since 2.7.3)
 

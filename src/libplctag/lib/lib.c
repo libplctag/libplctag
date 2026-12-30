@@ -46,6 +46,7 @@
 #include <limits.h>
 #include <platform.h>
 #include <stdlib.h>
+#include <string.h>
 #include <utils/atomic_utils.h>
 #include <utils/attr.h>
 #include <utils/debug.h>
@@ -137,7 +138,7 @@ static int32_t refuse_operation(plc_tag_p tag, int event, int32_t rc);
 static int inherit_byte_order(plc_tag_p tag, plc_tag_p src_tag);
 static int set_tag_byte_order(plc_tag_p tag, attr attribs);
 static int check_byte_order_str(const char *byte_order, int length, int32_t tag_id);
-static int32_t check_string_access_unsafe(plc_tag_p tag);
+static int32_t check_string_access_unsafe(plc_tag_p tag, int string_start_offset);
 static int32_t check_raw_bytes_access_unsafe(plc_tag_p tag, int offset, int count);
 /*
  * Upper bound on the string size attributes (str_max_capacity, str_total_length,
@@ -158,7 +159,7 @@ static int get_string_total_length_unsafe(plc_tag_p tag, int string_start_offset
 static int get_string_length_unsafe(plc_tag_p tag, int offset);
 static int resize_tag_buffer_at_offset_unsafe(plc_tag_p tag, int old_split_index, int new_split_index);
 static int resize_tag_buffer_unsafe(plc_tag_p tag, int new_size);
-static int get_new_string_total_length_unsafe(plc_tag_p tag, const char *string_val);
+static int get_new_string_total_length_unsafe(plc_tag_p tag, unsigned int string_length);
 static int32_t plc_tag_create_impl(const char *attrib_str,
                                    void (*tag_callback_func)(int32_t tag_id, int event, int status, void *userdata),
                                    void *userdata, int timeout, plc_tag_p src_tag);
@@ -4307,10 +4308,10 @@ LIB_EXPORT int plc_tag_set_float32(int32_t id, int offset, float fval) {
 
 
 /*
- * Can the tag's buffer hold strings right now?  Caller holds api_mutex.  Sets tag->status on
- * failure.
+ * Can the tag's buffer hold strings right now, and is the offset inside it?  Caller holds
+ * api_mutex.  Sets tag->status on failure.
  */
-int32_t check_string_access_unsafe(plc_tag_p tag) {
+int32_t check_string_access_unsafe(plc_tag_p tag, int string_start_offset) {
     int32_t rc = PLCTAG_STATUS_OK;
 
     if(!tag->byte_order || !tag->byte_order->str_is_defined) {
@@ -4322,6 +4323,10 @@ int32_t check_string_access_unsafe(plc_tag_p tag) {
     } else if(tag->is_bit) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Strings are not supported on a bit tag!");
         rc = PLCTAG_ERR_UNSUPPORTED;
+    } else if(!tag_range_is_valid(tag, string_start_offset, 0)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "String start offset %d is outside the tag data of %d bytes!",
+               string_start_offset, tag->size);
+        rc = PLCTAG_ERR_OUT_OF_BOUNDS;
     }
 
     if(rc != PLCTAG_STATUS_OK) { tag->status = (int8_t)rc; }
@@ -4357,7 +4362,6 @@ int32_t check_raw_bytes_access_unsafe(plc_tag_p tag, int offset, int count) {
 LIB_EXPORT int plc_tag_get_string(int32_t tag_id, int string_start_offset, char *buffer, int buffer_length) {
     int rc = PLCTAG_STATUS_OK;
     plc_tag_p tag = lookup_tag(tag_id);
-    int max_len = 0;
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, tag_id, "Starting.");
 
@@ -4367,7 +4371,7 @@ LIB_EXPORT int plc_tag_get_string(int32_t tag_id, int string_start_offset, char 
     }
 
     critical_block(&tag->api_mutex) {
-        if((rc = check_string_access_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+        if((rc = check_string_access_unsafe(tag, string_start_offset)) != PLCTAG_STATUS_OK) { break; }
 
         if(!buffer || buffer_length < 0) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "Buffer is null or has a negative length!");
@@ -4375,9 +4379,6 @@ LIB_EXPORT int plc_tag_get_string(int32_t tag_id, int string_start_offset, char 
             tag->status = (int8_t)rc;
             break;
         }
-
-        /* set all buffer bytes to zero. */
-        mem_set(buffer, 0, buffer_length);
 
         int string_length = get_string_length_unsafe(tag, string_start_offset);
 
@@ -4390,40 +4391,34 @@ LIB_EXPORT int plc_tag_get_string(int32_t tag_id, int string_start_offset, char 
             break;
         }
 
-        /* determine the maximum number of characters/bytes to copy. */
-        if(buffer_length < string_length) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "Buffer length, %d, is less than the string length, %d!", buffer_length,
-                   string_length);
-            max_len = buffer_length;
-        } else {
-            max_len = string_length;
+        /* the string and its nul must both fit.  Nothing is wrong with the tag, so its status stays as it is. */
+        if(buffer_length <= string_length) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "A buffer of %d bytes cannot hold a string of %d bytes and its nul!",
+                   buffer_length, string_length);
+            rc = PLCTAG_ERR_TOO_SMALL;
+            break;
         }
 
-        /* check the amount of space. */
-        if(string_start_offset + (int)tag->byte_order->str_count_word_bytes + max_len <= tag->size) {
-            for(int i = 0; i < max_len && i < tag->size; i++) {
-                size_t char_index =
-                    (((size_t)(unsigned int)i) ^ (tag->byte_order->str_is_byte_swapped)) /* byte swap if necessary */
-                    + (size_t)(unsigned int)string_start_offset + (size_t)(unsigned int)(tag->byte_order->str_count_word_bytes);
-
-                if(char_index < (size_t)tag->size) {
-                    buffer[i] = (char)tag->data[char_index];
-                } else {
-                    pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "Out of bounds index, %zu, generated!", char_index);
-                    rc = PLCTAG_ERR_OUT_OF_BOUNDS;
-                    break;
-                }
-            }
-
-            if(rc != PLCTAG_STATUS_OK) { break; }
-
-            tag->status = PLCTAG_STATUS_OK;
-            rc = PLCTAG_STATUS_OK;
-        } else {
+        /* the bytes of a swapped string come in pairs, so an odd length uses one more byte. */
+        if(!tag_range_is_valid(tag, string_start_offset + (int)tag->byte_order->str_count_word_bytes,
+                               string_length + (tag->byte_order->str_is_byte_swapped ? (string_length & 0x01) : 0))) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "Data offset out of bounds!");
             tag->status = PLCTAG_ERR_OUT_OF_BOUNDS;
             rc = PLCTAG_ERR_OUT_OF_BOUNDS;
+            break;
         }
+
+        mem_set(buffer, 0, buffer_length);
+
+        for(int i = 0; i < string_length; i++) {
+            size_t char_index =
+                (((size_t)(unsigned int)i) ^ (tag->byte_order->str_is_byte_swapped)) /* byte swap if necessary */
+                + (size_t)(unsigned int)string_start_offset + (size_t)(unsigned int)(tag->byte_order->str_count_word_bytes);
+
+            buffer[i] = (char)tag->data[char_index];
+        }
+
+        tag->status = PLCTAG_STATUS_OK;
     }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "rc_dec: Releasing reference to tag %" PRId32 ".", tag->tag_id);
@@ -4439,9 +4434,11 @@ LIB_EXPORT int plc_tag_set_string(int32_t tag_id, int string_start_offset, const
     int rc = PLCTAG_STATUS_OK;
     plc_tag_p tag = lookup_tag(tag_id);
     unsigned int string_length = 0;
+    unsigned int max_string_length = 0;
     unsigned int string_data_start_offset = (unsigned int)string_start_offset;
 
-    pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "Starting with string %s.", string_val);
+    /* the string is not checked yet, so do not log it: it may have no nul. */
+    pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag_id, "Starting.");
 
     if(!tag) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "Tag not found.");
@@ -4453,7 +4450,7 @@ LIB_EXPORT int plc_tag_set_string(int32_t tag_id, int string_start_offset, const
         int old_string_size_in_buffer = 0;
         int new_string_size_in_buffer = 0;
 
-        if((rc = check_string_access_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+        if((rc = check_string_access_unsafe(tag, string_start_offset)) != PLCTAG_STATUS_OK) { break; }
 
         /* note that passing a zero-length string is valid. */
         if(!string_val) {
@@ -4463,12 +4460,13 @@ LIB_EXPORT int plc_tag_set_string(int32_t tag_id, int string_start_offset, const
             break;
         }
 
-        string_length = (unsigned int)str_length(string_val);
+        /* the application's string may have no nul, so never look further than the longest string that fits. */
+        max_string_length = tag->byte_order->str_max_capacity ? tag->byte_order->str_max_capacity : MAX_TAG_DATA_SIZE;
+        string_length = (unsigned int)strnlen(string_val, (size_t)max_string_length + 1);
 
-        /* will the string fit in the space on the PLC?  If we have a max capacity we check. */
-        if(tag->byte_order->str_max_capacity && string_length > tag->byte_order->str_max_capacity) {
-            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "String is longer, %u bytes, than the maximum capacity, %u!",
-                   string_length, tag->byte_order->str_max_capacity);
+        if(string_length > max_string_length) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "String is longer than the maximum of %u bytes, or has no nul!",
+                   max_string_length);
             rc = PLCTAG_ERR_TOO_LARGE;
             tag->status = (int8_t)rc;
             break;
@@ -4481,7 +4479,7 @@ LIB_EXPORT int plc_tag_set_string(int32_t tag_id, int string_start_offset, const
             break;
         }
 
-        new_string_size_in_buffer = get_new_string_total_length_unsafe(tag, string_val);
+        new_string_size_in_buffer = get_new_string_total_length_unsafe(tag, string_length);
         if(new_string_size_in_buffer < 0) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "Error getting new string size!");
             rc = new_string_size_in_buffer;
@@ -4502,6 +4500,35 @@ LIB_EXPORT int plc_tag_set_string(int32_t tag_id, int string_start_offset, const
         if(new_string_size_in_buffer != old_string_size_in_buffer && (tag->read_in_flight || tag->write_in_flight)) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "Cannot resize the string while an operation is in flight!");
             rc = PLCTAG_ERR_BUSY;
+            break;
+        }
+
+        if(new_string_size_in_buffer != old_string_size_in_buffer && tag->data_is_fixed) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "This tag's data buffer cannot be resized!");
+            rc = PLCTAG_ERR_UNSUPPORTED;
+            tag->status = (int8_t)rc;
+            break;
+        }
+
+        /* refuse what does not fit before anything changes.  A byte-swapped string uses whole pairs. */
+        if((tag->byte_order->str_count_word_bytes == 1 && string_length > UINT8_MAX)
+           || (tag->byte_order->str_count_word_bytes == 2 && string_length > UINT16_MAX)
+           || tag->byte_order->str_count_word_bytes + string_length
+                      + (tag->byte_order->str_is_byte_swapped ? (string_length & 0x01) : 0)
+                      + (tag->byte_order->str_is_zero_terminated ? 1 : 0)
+                  > (unsigned int)new_string_size_in_buffer) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "A string of %u bytes does not fit!", string_length);
+            rc = PLCTAG_ERR_TOO_LARGE;
+            tag->status = (int8_t)rc;
+            break;
+        }
+
+        /* the old string is inside the tag, so after this check the sums below cannot overflow. */
+        if(new_string_size_in_buffer > old_string_size_in_buffer
+           && new_string_size_in_buffer - old_string_size_in_buffer > MAX_TAG_DATA_SIZE - tag->size) {
+            pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag_id, "The new string makes the tag larger than %d bytes!", MAX_TAG_DATA_SIZE);
+            rc = PLCTAG_ERR_TOO_LARGE;
+            tag->status = (int8_t)rc;
             break;
         }
 
@@ -4670,7 +4697,10 @@ LIB_EXPORT int plc_tag_get_string_capacity(int32_t id, int string_start_offset) 
     }
 
     critical_block(&tag->api_mutex) {
-        if((string_capacity = check_string_access_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+        if((string_capacity = check_string_access_unsafe(tag, string_start_offset)) != PLCTAG_STATUS_OK) { break; }
+
+        /* the capacity can be a constant, so make sure that there is a whole string at the offset. */
+        if((string_capacity = get_string_total_length_unsafe(tag, string_start_offset)) < 0) { break; }
 
         /* FIXME - there is no capacity that is valid if it str_max_capacity is not set.  Should return 0 or an error. */
         string_capacity = (tag->byte_order->str_max_capacity ? (int)(tag->byte_order->str_max_capacity) :
@@ -4698,7 +4728,7 @@ LIB_EXPORT int plc_tag_get_string_length(int32_t id, int string_start_offset) {
     }
 
     critical_block(&tag->api_mutex) {
-        if((string_length = check_string_access_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+        if((string_length = check_string_access_unsafe(tag, string_start_offset)) != PLCTAG_STATUS_OK) { break; }
 
         string_length = get_string_length_unsafe(tag, string_start_offset);
     }
@@ -4724,7 +4754,7 @@ LIB_EXPORT int plc_tag_get_string_total_length(int32_t id, int string_start_offs
     }
 
     critical_block(&tag->api_mutex) {
-        if((total_length = check_string_access_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+        if((total_length = check_string_access_unsafe(tag, string_start_offset)) != PLCTAG_STATUS_OK) { break; }
 
         /* FIXME - what about byte swapping?  If the string length is not even, what happens? */
         total_length = get_string_total_length_unsafe(tag, string_start_offset);
@@ -5435,6 +5465,14 @@ int get_string_total_length_unsafe(plc_tag_p tag, int string_start_offset) {
     total_length += (int)(tag->byte_order->str_count_word_bytes) + (tag->byte_order->str_is_zero_terminated ? (int)1 : (int)0)
                     + (int)(tag->byte_order->str_pad_bytes);
 
+    /* a fixed length says nothing about the offset. */
+    if(!tag_range_is_valid(tag, string_start_offset, total_length)) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id,
+               "A string of %d bytes at offset %d is out of bounds for a tag of %d bytes!", total_length, string_start_offset,
+               tag->size);
+        return PLCTAG_ERR_OUT_OF_BOUNDS;
+    }
+
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Done with length %d.", total_length);
 
     return total_length;
@@ -5569,15 +5607,13 @@ int get_string_length_unsafe(plc_tag_p tag, int offset) {
 }
 
 
-int get_new_string_total_length_unsafe(plc_tag_p tag, const char *string_val) {
+int get_new_string_total_length_unsafe(plc_tag_p tag, unsigned int string_length) {
     int rc = PLCTAG_STATUS_OK;
     unsigned int string_size_in_buffer = 0;
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Starting.");
 
     do {
-        int string_length = str_length(string_val);
-
         /* if this is a fixed-size string, use that data. */
         if(tag->byte_order->str_is_fixed_length) {
             if(tag->byte_order->str_total_length) {
@@ -5596,7 +5632,7 @@ int get_new_string_total_length_unsafe(plc_tag_p tag, const char *string_val) {
         }
 
         /* add the incoming string size. */
-        string_size_in_buffer = (unsigned int)string_length;
+        string_size_in_buffer = string_length;
         pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id,
                "String size in buffer is at least %u after the incoming string length %u.", string_size_in_buffer, string_length);
 
@@ -5652,6 +5688,12 @@ extern int32_t tag_set_size_unsafe(plc_tag_p tag, int32_t new_size) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Illegal new size %" PRId32 " bytes.  Tag size must be positive.",
                new_size);
         return PLCTAG_ERR_BAD_PARAM;
+    }
+
+    if(new_size > MAX_TAG_DATA_SIZE) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "New size %" PRId32 " is over the maximum tag size of %d bytes!",
+               new_size, MAX_TAG_DATA_SIZE);
+        return PLCTAG_ERR_TOO_LARGE;
     }
 
     /* the I/O thread uses the buffer while an op is in flight. */

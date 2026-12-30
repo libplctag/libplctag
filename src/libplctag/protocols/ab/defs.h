@@ -33,6 +33,7 @@
 
 #pragma once
 
+#include <libplctag/lib/tag.h>
 #include <utils/byteorder.h>
 
 
@@ -68,7 +69,7 @@
  */
 #define MAX_FRAGMENT_RETRIES (100)
 
-#define AB_MAX_TAG_DATA_SIZE (8 * 1024 * 1024)
+#define AB_MAX_TAG_DATA_SIZE MAX_TAG_DATA_SIZE
 
 
 /* AB Constants*/

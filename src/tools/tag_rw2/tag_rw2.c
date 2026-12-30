@@ -903,8 +903,16 @@ void dump_values(struct run_args *args) {
 
                 case TYPE_STRING: {
                     int str_len = plc_tag_get_string_length(tag, offset);
+                    int total_len = plc_tag_get_string_total_length(tag, offset);
                     char *str = NULL;
                     int rc = PLCTAG_STATUS_OK;
+
+                    if(str_len < 0 || total_len <= 0) {
+                        printf("ERROR: error %s getting the string at offset %d!\n",
+                               plc_tag_decode_error(str_len < 0 ? str_len : total_len), offset);
+                        cleanup(args);
+                        exit(1);
+                    }
 
                     if(str_len > 0) {
                         str = calloc((size_t)(unsigned int)(str_len + 1), sizeof(char));
@@ -914,7 +922,7 @@ void dump_values(struct run_args *args) {
                             exit(1);
                         }
 
-                        rc = plc_tag_get_string(tag, offset, str, str_len);
+                        rc = plc_tag_get_string(tag, offset, str, str_len + 1);
                         if(rc != PLCTAG_STATUS_OK) {
                             printf("ERROR: Unable to get string %d, error: %s!\n", item_index, plc_tag_decode_error(rc));
                             cleanup(args);
@@ -924,17 +932,12 @@ void dump_values(struct run_args *args) {
                         printf("data[%d]=\"%s\"\n", item_index, str);
 
                         free(str);
-                    } else if(str_len == 0) {
-                        printf("data[%d]=\"\"\n", item_index);
                     } else {
-                        printf("Error getting string length for item %d!  Got error value %s!", item_index,
-                               plc_tag_decode_error(str_len));
+                        printf("data[%d]=\"\"\n", item_index);
                     }
-                }
 
-                    offset += plc_tag_get_string_total_length(tag, offset);
-
-                    break;
+                    offset += total_len;
+                } break;
 
                 case TYPE_META: {
                     int element_size = plc_tag_get_int_attribute(tag, "elem_size", 0);
@@ -1138,7 +1141,7 @@ void dump_text(struct run_args *args) {
             exit(1);
         }
 
-        rc = plc_tag_get_string(tag, offset, text, str_len);
+        rc = plc_tag_get_string(tag, offset, text, str_len + 1);
         if(rc != PLCTAG_STATUS_OK) {
             printf("ERROR: error %s getting the string at offset %d!\n", plc_tag_decode_error(rc), offset);
             free(text);
@@ -1306,6 +1309,14 @@ void update_values(struct run_args *args) {
                 case TYPE_STRING: {
                     int str_len = (int)(unsigned int)strlen(args->write_vals.string[item_index]);
                     int str_capacity = plc_tag_get_string_capacity(tag, offset);
+                    int total_len = 0;
+
+                    if(str_capacity < 0) {
+                        printf("ERROR: error %s getting the capacity of string %d!\n", plc_tag_decode_error(str_capacity),
+                               item_index);
+                        cleanup(args);
+                        exit(1);
+                    }
 
                     /* clamp the length. */
                     if(str_len > str_capacity) {
@@ -1332,11 +1343,16 @@ void update_values(struct run_args *args) {
                         cleanup(args);
                         exit(1);
                     }
-                }
 
-                    offset += plc_tag_get_string_total_length(tag, offset);
+                    total_len = plc_tag_get_string_total_length(tag, offset);
+                    if(total_len <= 0) {
+                        printf("ERROR: error %s getting the size of string %d!\n", plc_tag_decode_error(total_len), item_index);
+                        cleanup(args);
+                        exit(1);
+                    }
 
-                    break;
+                    offset += total_len;
+                } break;
 
                 case TYPE_META:
                     printf("ERROR: Metadata cannot be written!\n");
@@ -1521,14 +1537,22 @@ int verify_values(struct run_args *args) {
 
             case TYPE_STRING: {
                 int str_len = plc_tag_get_string_length(tag, offset);
-                char *actual = calloc((size_t)(unsigned int)(str_len + 1), sizeof(char));
+                int total_len = plc_tag_get_string_total_length(tag, offset);
+                char *actual = NULL;
 
+                if(str_len < 0 || total_len <= 0) {
+                    printf("ERROR: element %d: error %s reading back the string!\n", item_index,
+                           plc_tag_decode_error(str_len < 0 ? str_len : total_len));
+                    return 1;
+                }
+
+                actual = calloc((size_t)(unsigned int)(str_len + 1), sizeof(char));
                 if(!actual) {
                     printf("ERROR: Unable to allocate temporary buffer to check string!\n");
                     return 1;
                 }
 
-                if(str_len > 0 && plc_tag_get_string(tag, offset, actual, str_len) != PLCTAG_STATUS_OK) {
+                if(str_len > 0 && plc_tag_get_string(tag, offset, actual, str_len + 1) != PLCTAG_STATUS_OK) {
                     printf("ERROR: element %d: unable to read back the string!\n", item_index);
                     mismatches++;
                 } else if(strcmp(actual, args->write_vals.string[item_index]) != 0) {
@@ -1539,7 +1563,7 @@ int verify_values(struct run_args *args) {
 
                 free(actual);
 
-                offset += plc_tag_get_string_total_length(tag, offset);
+                offset += total_len;
             } break;
 
             default:
