@@ -35,8 +35,9 @@
  * The string calls and the calls that set a tag's size take offsets, lengths and strings from the
  * application, which can be hostile.  A call that is refused must change nothing: not the tag's
  * data, not its size and not the application's buffer.  The tag's data sits between guard bytes,
- * so a write in front of it or behind it shows up without a sanitizer.  Strings without a nul fill
- * their whole allocation, so ASan catches a read past them.  lib.c is compiled in to reach the tag
+ * so a write in front of it or behind it shows up without a sanitizer.  Tag strings and attribute
+ * names have a longest length.  Strings without a nul fill their whole allocation, so ASan catches a
+ * read past them.  lib.c is compiled in to reach the tag
  * behind the handle.
  */
 
@@ -54,6 +55,8 @@
 
 #define SYSTEM_TAG "protocol=system&name=version"
 #define TAG_LIMIT (8 * 1024 * 1024)
+#define TAG_STRING_LIMIT (65536)
+#define ATTRIB_NAME_LIMIT (256)
 #define GUARD_SIZE (128)
 #define GUARD_BYTE (0xA5)
 #define FILL_BYTE (5)
@@ -89,6 +92,9 @@ static void test_set_string_without_nul(void);
 static void test_set_string_refused_changes_nothing(void);
 static void test_set_string_on_fixed_data(void);
 static void test_size_limit(void);
+static void check_attrib_name_refused(const char *name, int32_t expected);
+static void test_attrib_name_limit(void);
+static void test_tag_string_limit(void);
 
 static int32_t failures = 0;
 static const char *case_name = "";
@@ -159,8 +165,10 @@ int main(void) {
     test_set_string_on_fixed_data();
     test_size_limit();
 
-    /* last: without the length check ASan ends the run here. */
+    /* last: without the length checks ASan ends the run here. */
     test_set_string_without_nul();
+    test_attrib_name_limit();
+    test_tag_string_limit();
 
     critical_block(&tag->api_mutex) {
         tag->data = old_data;
@@ -546,5 +554,61 @@ void test_size_limit(void) {
     check(plc_tag_get_string_length(id, 0) == 0, "the old string is still there");
 
     drop_heap_data();
+}
+
+
+/* every attribute call, on the library and on a tag. */
+void check_attrib_name_refused(const char *name, int32_t expected) {
+    int32_t ids[] = {0, id};
+    uint8_t buffer[4] = {0};
+
+    for(size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        check(plc_tag_get_int_attribute(ids[i], name, -42) == -42, "get_int_attribute");
+        check(plc_tag_get_int64_attribute(ids[i], name, -42) == -42, "get_int64_attribute");
+        check(plc_tag_set_int_attribute(ids[i], name, 1) == expected, "set_int_attribute");
+        check(plc_tag_get_byte_array_attribute(ids[i], name, buffer, (int)sizeof(buffer)) == expected, "get_byte_array_attribute");
+        check(plc_tag_get_attribute_size(ids[i], name) == expected, "get_attribute_size");
+    }
+}
+
+
+void test_attrib_name_limit(void) {
+    char *name = make_string(ATTRIB_NAME_LIMIT - 1);
+
+    case_name = "the longest attribute name";
+    check_attrib_name_refused(name, PLCTAG_ERR_UNSUPPORTED);
+
+    case_name = "an attribute name without a nul";
+    name[ATTRIB_NAME_LIMIT - 1] = 'x';
+    check_attrib_name_refused(name, PLCTAG_ERR_TOO_LARGE);
+
+    case_name = "an empty attribute name";
+    check_attrib_name_refused("", PLCTAG_ERR_BAD_PARAM);
+
+    case_name = "no attribute name";
+    check_attrib_name_refused(NULL, PLCTAG_ERR_BAD_PARAM);
+
+    free(name);
+}
+
+
+void test_tag_string_limit(void) {
+    const char *start = SYSTEM_TAG "&unknown=";
+    char *text = make_string(TAG_STRING_LIMIT - 1);
+    int32_t new_id = 0;
+
+    memcpy(text, start, strlen(start));
+
+    case_name = "the longest tag string";
+    new_id = plc_tag_create(text, 0);
+    check(new_id > 0, "create");
+    plc_tag_destroy(new_id);
+
+    case_name = "a tag string without a nul";
+    text[TAG_STRING_LIMIT - 1] = 'x';
+    check(plc_tag_create(text, 0) == PLCTAG_ERR_TOO_LARGE, "create");
+    check(plc_tag_create_ex(text, NULL, NULL, 0) == PLCTAG_ERR_TOO_LARGE, "create_ex");
+
+    free(text);
 }
 

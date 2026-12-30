@@ -287,7 +287,8 @@ LIB_EXPORT int plc_tag_check_lib_version(int req_major, int req_minor, int req_p
  * handle, and the callback (plc_tag_create_ex()) is never called.  A timed create that succeeds
  * delivers PLCTAG_EVENT_CREATED before it returns.
  *
- * @param attrib_str Protocol-specific attribute string (must include "protocol=XXX").
+ * @param attrib_str Protocol-specific attribute string (must include "protocol=XXX").  It ends in a
+ *                   zero byte and has at most 65535 characters; a longer one is PLCTAG_ERR_TOO_LARGE.
  * @param timeout Milliseconds to wait for creation: <0 error, 0 return at once, >0 wait.
  * @return Opaque tag handle (>0 on success, <0 on error with PLCTAG_ERR_xyz code).
  */
@@ -304,7 +305,7 @@ LIB_EXPORT int32_t plc_tag_create(const char *attrib_str, int timeout);
  * The callback will be set as early as possible in the creation process,
  * allowing early creation-time events to be sent to user code.
  *
- * @param attrib_str Protocol-specific attribute string (must include "protocol=XXX").
+ * @param attrib_str Protocol-specific attribute string, as for plc_tag_create().
  * @param tag_callback_func Callback function for tag events.
  * @param userdata User-supplied data pointer passed to callback.
  * @param timeout Milliseconds to wait for creation: <0 error, 0 return at once, >0 wait.
@@ -328,6 +329,7 @@ LIB_EXPORT int32_t plc_tag_create_ex(const char *attrib_str,
  *
  * @param src_tag_id Source tag ID to copy attributes from.
  * @param attrib_str additional attributes for a tag based on the protocol and device of the source tag.
+ *                   The same length limit applies as for plc_tag_create().
  * @param tag_callback_func Callback function for tag events.
  * @param userdata User-supplied data pointer passed to callback.
  * @param timeout Milliseconds to wait for creation: <0 error, 0 return at once, >0 wait.
@@ -674,7 +676,12 @@ LIB_EXPORT int plc_tag_write(int32_t tag, int timeout);
  * Tag data accessors.
  */
 
-/* attributes */
+/*
+ * attributes
+ *
+ * An attribute name ends in a zero byte and has at most 255 characters.  For a longer one these calls
+ * return PLCTAG_ERR_TOO_LARGE, or default_value if they take one.
+ */
 LIB_EXPORT int plc_tag_get_int_attribute(int32_t tag, const char *attrib_name, int default_value);
 LIB_EXPORT int plc_tag_set_int_attribute(int32_t tag, const char *attrib_name, int new_value);
 

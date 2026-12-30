@@ -28,6 +28,7 @@
 - `plc_tag_get_string()` returns `PLCTAG_ERR_TOO_SMALL` if the buffer has no room for the string and its zero byte.  Before, it returned `PLCTAG_STATUS_OK` with the characters that fit and no zero byte.  **A program that passes exactly the string's length must now pass one more.**
 - `plc_tag_get_string_capacity()` and `plc_tag_get_string_total_length()` return `PLCTAG_ERR_OUT_OF_BOUNDS` if there is no whole string at the offset.  Before, they accepted any offset for a fixed-size string.
 - `plc_tag_set_size()` and the `size` attribute return `PLCTAG_ERR_TOO_LARGE` for more than 8 MB, the most data a tag can hold.
+- A tag string can have at most 65535 characters and an attribute name at most 255.  A longer one returns `PLCTAG_ERR_TOO_LARGE`; `plc_tag_get_int_attribute()` and `plc_tag_get_int64_attribute()` return the default value.  Before, the library read until it found a zero byte, however far that was.
 
 ### Fixed
 

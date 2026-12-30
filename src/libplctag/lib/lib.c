@@ -138,6 +138,7 @@ static int32_t refuse_operation(plc_tag_p tag, int event, int32_t rc);
 static int inherit_byte_order(plc_tag_p tag, plc_tag_p src_tag);
 static int set_tag_byte_order(plc_tag_p tag, attr attribs);
 static int check_byte_order_str(const char *byte_order, int length, int32_t tag_id);
+static plctag_error_code_t check_attrib_name(int32_t id, const char *attrib_name);
 static int32_t check_string_access_unsafe(plc_tag_p tag, int string_start_offset);
 static int32_t check_raw_bytes_access_unsafe(plc_tag_p tag, int offset, int count);
 /*
@@ -151,6 +152,10 @@ static int32_t check_raw_bytes_access_unsafe(plc_tag_p tag, int offset, int coun
  * so this cap is far above anything legitimate while keeping the sum from overflowing.
  */
 #define MAX_STR_SIZE_PARAM (65536)
+
+/* the most bytes, with the nul, that the library reads of a string from the application.  See libplctag.h. */
+#define MAX_TAG_STRING_SIZE (65536)
+#define MAX_ATTRIB_NAME_SIZE (256)
 
 /* how often a create waiting on a shared tag's create checks it. */
 #define REUSE_WAIT_POLL_MS (5)
@@ -1265,9 +1270,14 @@ static int32_t plc_tag_create_impl(const char *attrib_str,
         return PLCTAG_ERR_NULL_PTR;
     }
 
-    if(str_length(attrib_str) == 0) {
+    if(attrib_str[0] == 0) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "Tag attribute string is zero length!");
         return PLCTAG_ERR_TOO_SMALL;
+    }
+
+    if(strnlen(attrib_str, MAX_TAG_STRING_SIZE) == MAX_TAG_STRING_SIZE) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, 0, "Tag attribute string is longer than %d characters!", MAX_TAG_STRING_SIZE - 1);
+        return PLCTAG_ERR_TOO_LARGE;
     }
 
     attribs = attr_create_from_str(attrib_str);
@@ -2765,10 +2775,7 @@ LIB_EXPORT int plc_tag_get_int_attribute(int32_t id, const char *attrib_name, in
     pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "Starting.");
 
     /* FIXME - this should set the tag status if there is a tag. */
-    if(!attrib_name || str_length(attrib_name) == 0) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute name must not be null or zero-length!");
-        return default_value;
-    }
+    if(check_attrib_name(id, attrib_name) != PLCTAG_STATUS_OK) { return default_value; }
 
     /* get library attributes */
     if(id == 0) {
@@ -2832,10 +2839,7 @@ LIB_EXPORT int64_t plc_tag_get_int64_attribute(int32_t id, const char *attrib_na
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "Starting.");
 
-    if(!attrib_name || str_length(attrib_name) == 0) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute name must not be null or zero-length!");
-        return default_value;
-    }
+    if(check_attrib_name(id, attrib_name) != PLCTAG_STATUS_OK) { return default_value; }
 
     /* get library attributes */
     if(id == 0) {
@@ -2892,13 +2896,11 @@ LIB_EXPORT int64_t plc_tag_get_int64_attribute(int32_t id, const char *attrib_na
 
 
 LIB_EXPORT int plc_tag_set_int_attribute(int32_t id, const char *attrib_name, int new_value) {
-    int res = PLCTAG_ERR_NOT_FOUND;
+    int res = PLCTAG_STATUS_OK;
     plc_tag_p tag = NULL;
 
-    if(!attrib_name || str_length(attrib_name) == 0) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute name must not be null or zero-length!");
-        return PLCTAG_ERR_BAD_PARAM;
-    }
+    res = check_attrib_name(id, attrib_name);
+    if(res != PLCTAG_STATUS_OK) { return res; }
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "Starting for int attribute %s.", attrib_name);
 
@@ -2959,10 +2961,8 @@ LIB_EXPORT int plc_tag_get_byte_array_attribute(int32_t id, const char *attrib_n
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "Starting.");
 
-    if(!attrib_name || str_length(attrib_name) == 0) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute name must not be null or zero-length!");
-        return PLCTAG_ERR_BAD_PARAM;
-    }
+    rc = check_attrib_name(id, attrib_name);
+    if(rc != PLCTAG_STATUS_OK) { return rc; }
 
     if(!buffer) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Host data buffer pointer must not be null!");
@@ -3027,10 +3027,8 @@ LIB_EXPORT int plc_tag_get_attribute_size(int32_t id, const char *attrib_name) {
 
     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, id, "Starting.");
 
-    if(!attrib_name || str_length(attrib_name) == 0) {
-        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute name must not be null or zero-length!");
-        return PLCTAG_ERR_BAD_PARAM;
-    }
+    rc = check_attrib_name(id, attrib_name);
+    if(rc != PLCTAG_STATUS_OK) { return rc; }
 
     if(id == 0) {
         const attr_def_t *def = attr_find_lib(attrib_name);
@@ -3080,6 +3078,22 @@ LIB_EXPORT int plc_tag_get_attribute_size(int32_t id, const char *attrib_name) {
     pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, id, "Done.");
 
     return rc;
+}
+
+
+/* every attribute call comes through here before it reads the name. */
+plctag_error_code_t check_attrib_name(int32_t id, const char *attrib_name) {
+    if(!attrib_name || attrib_name[0] == 0) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute name must not be null or zero-length!");
+        return PLCTAG_ERR_BAD_PARAM;
+    }
+
+    if(strnlen(attrib_name, MAX_ATTRIB_NAME_SIZE) == MAX_ATTRIB_NAME_SIZE) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Attribute name is longer than %d characters!", MAX_ATTRIB_NAME_SIZE - 1);
+        return PLCTAG_ERR_TOO_LARGE;
+    }
+
+    return PLCTAG_STATUS_OK;
 }
 
 
