@@ -108,6 +108,8 @@ static void usage(void);
 static void parse_args(int argc, char **argv, struct run_args *args);
 static void parse_type(char *type_str, struct run_args *args);
 static void parse_write_vals(char *write_vals, struct run_args *args);
+static uint64_t read_int(struct run_args *args, const char *str, int32_t bits, bool is_signed);
+static bool parse_int(const char *str, int32_t bits, bool is_signed, uint64_t *val);
 static void dump_values(struct run_args *args);
 static void dump_text(struct run_args *args);
 static void cleanup(struct run_args *args);
@@ -269,6 +271,8 @@ void usage(void) {
         "\n"
         "  <vals>    - The value(s) to write.  Must be formatted appropriately\n"
         "              for the data type.  Multiple values are comma separated. Optional.\n"
+        "              Whole numbers are hexadecimal if they start with 0x, and decimal if not,\n"
+        "              for 'raw' too.\n"
         "\n"
         "  --check   - With no value, assert that every value read back after the write matches\n"
         "              what --write asked for, and exit non-zero if any does not.  Works for\n"
@@ -546,24 +550,7 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
             }
 
             for(elem_index = 0; elem_index < num_vals; elem_index++) {
-
-                if(args->element_type != TYPE_RAW) {
-                    // NOLINTNEXTLINE
-                    if(compat_sscanf(fields[elem_index], "%" SCNu8 "", &(args->write_vals.u8[elem_index])) != 1) {
-                        printf("ERROR: bad format for unsigned 8-bit integer for write value.\n");
-                        cleanup(args);
-                        usage();
-                    }
-                } else {
-                    // NOLINTNEXTLINE
-                    if(compat_sscanf(fields[elem_index], "%" SCNx8 "", &(args->write_vals.u8[elem_index])) != 1) {
-                        printf("ERROR: bad format for unsigned 8-bit integer for write value.\n");
-                        cleanup(args);
-                        usage();
-                    }
-                    // FIXME
-                    printf("Got hex %x\n", args->write_vals.u8[elem_index]);
-                }
+                args->write_vals.u8[elem_index] = (uint8_t)read_int(args, fields[elem_index], 8, false);
             }
 
             break;
@@ -577,13 +564,7 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
             }
 
             for(elem_index = 0; elem_index < num_vals; elem_index++) {
-
-                // NOLINTNEXTLINE
-                if(compat_sscanf(fields[elem_index], "%" SCNd8 "", &(args->write_vals.i8[elem_index])) != 1) {
-                    printf("ERROR: bad format for signed 8-bit integer for write value.\n");
-                    cleanup(args);
-                    usage();
-                }
+                args->write_vals.i8[elem_index] = (int8_t)read_int(args, fields[elem_index], 8, true);
             }
 
             break;
@@ -597,13 +578,7 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
             }
 
             for(elem_index = 0; elem_index < num_vals; elem_index++) {
-
-                // NOLINTNEXTLINE
-                if(compat_sscanf(fields[elem_index], "%" SCNu16 "", &(args->write_vals.u16[elem_index])) != 1) {
-                    printf("ERROR: bad format for unsigned 16-bit integer for write value.\n");
-                    cleanup(args);
-                    usage();
-                }
+                args->write_vals.u16[elem_index] = (uint16_t)read_int(args, fields[elem_index], 16, false);
             }
 
             break;
@@ -617,13 +592,7 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
             }
 
             for(elem_index = 0; elem_index < num_vals; elem_index++) {
-
-                // NOLINTNEXTLINE
-                if(compat_sscanf(fields[elem_index], "%" SCNd16 "", &(args->write_vals.i16[elem_index])) != 1) {
-                    printf("ERROR: bad format for signed 16-bit integer for write value.\n");
-                    cleanup(args);
-                    usage();
-                }
+                args->write_vals.i16[elem_index] = (int16_t)read_int(args, fields[elem_index], 16, true);
             }
 
             break;
@@ -637,13 +606,7 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
             }
 
             for(elem_index = 0; elem_index < num_vals; elem_index++) {
-
-                // NOLINTNEXTLINE
-                if(compat_sscanf(fields[elem_index], "%" SCNu32 "", &(args->write_vals.u32[elem_index])) != 1) {
-                    printf("ERROR: bad format for unsigned 32-bit integer for write value.\n");
-                    cleanup(args);
-                    usage();
-                }
+                args->write_vals.u32[elem_index] = (uint32_t)read_int(args, fields[elem_index], 32, false);
             }
 
             break;
@@ -657,13 +620,7 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
             }
 
             for(elem_index = 0; elem_index < num_vals; elem_index++) {
-
-                // NOLINTNEXTLINE
-                if(compat_sscanf(fields[elem_index], "%" SCNd32 "", &(args->write_vals.i32[elem_index])) != 1) {
-                    printf("ERROR: bad format for signed 32-bit integer for write value.\n");
-                    cleanup(args);
-                    usage();
-                }
+                args->write_vals.i32[elem_index] = (int32_t)read_int(args, fields[elem_index], 32, true);
             }
 
             break;
@@ -677,13 +634,7 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
             }
 
             for(elem_index = 0; elem_index < num_vals; elem_index++) {
-
-                // NOLINTNEXTLINE
-                if(compat_sscanf(fields[elem_index], "%" SCNu64 "", &(args->write_vals.u64[elem_index])) != 1) {
-                    printf("ERROR: bad format for unsigned 64-bit integer for write value.\n");
-                    cleanup(args);
-                    usage();
-                }
+                args->write_vals.u64[elem_index] = read_int(args, fields[elem_index], 64, false);
             }
 
             break;
@@ -697,13 +648,7 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
             }
 
             for(elem_index = 0; elem_index < num_vals; elem_index++) {
-
-                // NOLINTNEXTLINE
-                if(compat_sscanf(fields[elem_index], "%" SCNd64 "", &(args->write_vals.i64[elem_index])) != 1) {
-                    printf("ERROR: bad format for signed 64-bit integer for write value.\n");
-                    cleanup(args);
-                    usage();
-                }
+                args->write_vals.i64[elem_index] = (int64_t)read_int(args, fields[elem_index], 64, true);
             }
 
             break;
@@ -792,6 +737,71 @@ void parse_write_vals(char *write_vals, struct run_args *args) {
     if(fields) { free(fields); }
 
     if(tmp_vals) { free(tmp_vals); }
+}
+
+
+/* one integer from --write.  Exits if it is not one, or if it does not fit. */
+static uint64_t read_int(struct run_args *args, const char *str, int32_t bits, bool is_signed) {
+    uint64_t val = 0;
+
+    if(!parse_int(str, bits, is_signed, &val)) {
+        printf("ERROR: \"%s\" is not a whole number that fits the type!  Hexadecimal numbers start with 0x.\n", str);
+        cleanup(args);
+        exit(1);
+    }
+
+    return val;
+}
+
+
+/*
+ * A whole number, hexadecimal if it starts with 0x and decimal if not.  False if it does not fit in that many bits.
+ * A negative one is stored as its two's complement.
+ */
+static bool parse_int(const char *str, int32_t bits, bool is_signed, uint64_t *val) {
+    uint64_t max = UINT64_MAX >> (64 - bits + (is_signed ? 1 : 0));
+    uint64_t result = 0;
+    uint64_t base = 10;
+    bool negative = false;
+    bool has_digit = false;
+
+    while(*str == ' ') { str++; }
+
+    if(*str == '-' || *str == '+') {
+        negative = (*str == '-');
+        str++;
+    }
+
+    if(str[0] == '0' && (str[1] == 'x' || str[1] == 'X')) {
+        base = 16;
+        str += 2;
+    }
+
+    for(; isxdigit((unsigned char)*str); str++) {
+        uint64_t digit = 0;
+
+        if(isdigit((unsigned char)*str)) {
+            digit = (uint64_t)(*str - '0');
+        } else {
+            digit = (uint64_t)(tolower((unsigned char)*str) - 'a') + 10;
+        }
+
+        if(digit >= base || result > (UINT64_MAX - digit) / base) { return false; }
+
+        result = (result * base) + digit;
+        has_digit = true;
+    }
+
+    while(*str == ' ') { str++; }
+
+    if(!has_digit || *str != '\0') { return false; }
+
+    if(negative) { max = is_signed ? max + 1 : 0; }
+    if(result > max) { return false; }
+
+    *val = negative ? (0 - result) : result;
+
+    return true;
 }
 
 
