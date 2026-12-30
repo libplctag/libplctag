@@ -1113,12 +1113,13 @@ static byte_slice_t write_tag(cip_request_t *req, byte_slice_t out, plc_s *plc) 
             return cip_write_reply_header(out, req->service, CIP_ERR_INVALID_PARAM, false, 0);
         }
 
-        start += fragment_offset;
-
-        if(start + (size_t)data_len > end) {
+        /* subtract, as a sum with the client's offset can wrap where size_t is 32 bits. */
+        if(fragment_offset > end - start || (size_t)data_len > end - start - fragment_offset) {
             log_info("Too much data in the write request!");
             return cip_write_reply_header(out, req->service, CIP_ERR_INVALID_PARAM, false, 0);
         }
+
+        start += fragment_offset;
     }
 
     /* resize and copy under one lock, so no reader sees the new size with the old data. */

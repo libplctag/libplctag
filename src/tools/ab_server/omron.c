@@ -506,7 +506,8 @@ static byte_slice_t segment_read(uint8_t service, tag_def_s *tag, uint32_t offse
     byte_slice_t rest = {0};
     byte_slice_t dest = {0};
 
-    if((size_t)offset + size > extent) {
+    /* subtract, as the sum can wrap where size_t is 32 bits. */
+    if(offset > extent || size > extent - offset) {
         log_info("Segment read of %u bytes at %u runs past the %zu bytes of %s!", size, offset, extent, tag->name);
         return cip_write_reply_header(out, service, CIP_ERR_INVALID_PARAM, false, 0);
     }
@@ -578,7 +579,8 @@ static byte_slice_t segment_write(uint8_t service, tag_def_s *tag, uint32_t offs
         return cip_write_reply_header(out, service, CIP_ERR_INVALID_PARAM, false, 0);
     }
 
-    if((size_t)offset + size > extent) {
+    /* subtract, as the sum can wrap where size_t is 32 bits. */
+    if(offset > extent || size > extent - offset) {
         log_info("Segment write of %u bytes at %u runs past the %zu bytes of %s!", size, offset, extent, tag->name);
         return cip_write_reply_header(out, service, CIP_ERR_INVALID_PARAM, false, 0);
     }

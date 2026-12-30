@@ -44,6 +44,7 @@
 - The string functions check the offset and the length of the string before they use them.  Before, `plc_tag_set_string()` with a negative offset could change memory outside the tag, and it read past the end of a string that had no zero byte.
 - A call to `plc_tag_get_string()` or `plc_tag_set_string()` that fails no longer changes the buffer or the tag's data.
 - `tag_rw2 --type=string` stops with an error if the tag's data cannot hold a string.  On a single bit, it printed errors without end.
+- 32-bit builds of `ab_server` check the byte offset in a request correctly.  Before, a request could read or change memory outside a tag's data.
 
 ## 2.7.4 (changes since 2.7.3)
 

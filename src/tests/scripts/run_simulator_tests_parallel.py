@@ -1502,6 +1502,26 @@ def build_manifest() -> Manifest:
     # plc_tag_lock() and another waits: the waiter returns NOT_FOUND.  Needs no server.
     sec.test("plc_tag_lock() waiter returns when the locked tag is destroyed",
               [exe("test_lock_destroy")], F, server=None, ports_needed=0)
+    # Offset 0xFFFFFFF0 plus the length wraps to a small number where size_t is 32 bits.  Status 3 is a refusal.
+    past_end = "0xf0,0xff,0xff,0xff"
+    logix_name = "0x05,0x91,0x08,0x54,0x65,0x73,0x74,0x44,0x49,0x4e,0x54"
+    omron_name = f"0x08,0x91,0x05,0x74,0x44,0x69,0x6e,0x74,0x00,0x80,0x03,{past_end}"
+    for what, server_plc, attrs, server_tag, request in (
+            ("ControlLogix fragmented write", "ControlLogix", "path=1,0&plc=ControlLogix", "TestDINT:DINT[4]",
+             f"0x53,{logix_name},0xc4,0x00,0x04,0x00,{past_end}" + ",0xaa" * 16),
+            ("Omron segment read", "Omron", "path=18,127.0.0.1&plc=omron-njnx", "tDint:DINT[10]",
+             f"0x4c,{omron_name},0x20,0x00,0x01,0x00"),
+            ("Omron segment write", "Omron", "path=18,127.0.0.1&plc=omron-njnx", "tDint:DINT[10]",
+             f"0x4d,{omron_name},0x20,0x00,0xc4,0x00,0x01,0x00" + ",0xaa" * 32)):
+        wrap = sec.test(f"ab_server gets an offset that wraps: {what}",
+                        [exe("tag_rw2"), "--type=raw", f"--tag=protocol=ab-eip&gateway=127.0.0.1:{{PORT}}&{attrs}&name=@raw",
+                         f"--write={request}"], F,
+                        server=ServerSpec(exe_path=exe("ab_server"),
+                                          args_template=["--debug", f"--plc={server_plc}", "--port={PORT}", f"--tag={server_tag}",
+                                                         *(["--path=1,0"] if server_plc == "ControlLogix" else [])],
+                                          startup_wait_s=1))
+        sec.test(f"check: ab_server refused it: {what}", None, F, depends_on=wrap.id, ports_needed=0,
+                 check=CheckSpec(log_file=wrap.log_file, pattern=r"^data\[2\]=3 ", expected=1))
     # The system tags: version and debug, auto-destroy ignored and other names refused.
     sec.test("system tags, and their refusals",
               [exe("test_special")], F, server=None, ports_needed=0)
