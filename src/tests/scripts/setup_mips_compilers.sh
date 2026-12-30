@@ -22,7 +22,13 @@ for t in $TRIPLES; do
     PACKAGES="$PACKAGES,gcc-$t,g++-$t"
 done
 
-mmdebstrap --mode=chrootless --variant=extract --include="${PACKAGES#,}" bookworm "$ROOT"
+# mmdebstrap refuses chrootless mode as root.  "extract" only unpacks, so no package script runs either way.
+MODE=chrootless
+if [ "$(id -u)" -eq 0 ]; then
+    MODE=root
+fi
+
+mmdebstrap --mode=$MODE --variant=extract --include="${PACKAGES#,}" bookworm "$ROOT"
 mkdir -p "$ROOT/dev" "$ROOT/proc" "$ROOT/home" "$ROOT/tmp" "$BIN"
 
 for t in $TRIPLES; do
