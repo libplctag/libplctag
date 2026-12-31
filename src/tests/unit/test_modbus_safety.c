@@ -32,13 +32,15 @@
  ***************************************************************************/
 
 /*
- * Modbus create and destroy safety (review M1, M2, plan step 1.8).  modbus.c is compiled in so the test can
- * fail vector_create() on demand and call the static destructors.
+ * Modbus create and destroy safety (review M1, M2, plan step 1.8), and the size of read replies.  modbus.c is
+ * compiled in so the test can fail vector_create() on demand and call the static functions.
  */
 
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <utils/vector.h>
 
 static bool fail_vector_create = false;
@@ -91,6 +93,104 @@ static void test_destructors_null(void) {
 }
 
 
+/* one read reply: the byte count it claims, the data bytes that follow, and what the read has to do then. */
+typedef struct {
+    int32_t claimed;
+    int32_t sent;
+    int32_t expected_rc;
+} read_reply_t;
+
+
+/* reads elem_count registers or coils with the replies given; a tag that ends OK has every byte from the server. */
+static void check_read_replies(const char *what, modbus_reg_type_t reg_type, int32_t elem_count, int32_t elem_bits,
+                               read_reply_t *replies, size_t num_replies) {
+    const int32_t spare = 300; /* more than one reply holds */
+    modbus_plc_p plc = (modbus_plc_p)calloc(1, sizeof(struct modbus_plc_t));
+    modbus_tag_p tag = (modbus_tag_p)calloc(1, sizeof(struct modbus_tag_t));
+    int32_t rc = PLCTAG_STATUS_PENDING;
+
+    printf("read reply: %s.\n", what);
+
+    if(!plc || !tag) {
+        check(false, "out of memory");
+        free(plc);
+        free(tag);
+        return;
+    }
+
+    tag->reg_type = reg_type;
+    tag->elem_count = elem_count;
+    tag->elem_size = elem_bits;
+    tag->size = ((elem_count * elem_bits) + 7) / 8;
+    tag->data = (uint8_t *)malloc((size_t)(tag->size + spare));
+
+    if(tag->data) {
+        /* the replies hold 0x55, so 0xAA is a byte that nobody sent. */
+        memset(tag->data, 0xAA, (size_t)(tag->size + spare));
+
+        for(size_t i = 0; i < num_replies; i++) {
+            check(rc == PLCTAG_STATUS_PENDING, what);
+            check(create_read_request(plc, tag) == PLCTAG_STATUS_OK, what);
+
+            memset(plc->read_data, 0x55, sizeof(plc->read_data));
+            plc->read_data[0] = (uint8_t)(tag->seq_id >> 8);
+            plc->read_data[1] = (uint8_t)(tag->seq_id & 0xFF);
+            plc->read_data[7] = tag->req_fn_code;
+            plc->read_data[8] = (uint8_t)replies[i].claimed;
+            plc->read_data_len = MODBUS_MIN_RESPONSE_SIZE + replies[i].sent;
+
+            rc = check_read_response(plc, tag);
+            check(rc == replies[i].expected_rc, what);
+        }
+
+        if(rc == PLCTAG_STATUS_OK) { check(memchr(tag->data, 0xAA, (size_t)tag->size) == NULL, what); }
+
+        if(rc != PLCTAG_STATUS_PENDING) {
+            check(tag->read_complete == 1, what);
+            check(tag->request_num == 0, what);
+        }
+
+        for(int32_t i = 0; i < spare; i++) { check(tag->data[tag->size + i] == 0xAA, "written past the tag's data"); }
+    } else {
+        check(false, "out of memory");
+    }
+
+    free(tag->data);
+    free(tag);
+    free(plc);
+}
+
+
+/* a reply with less than was asked for is an error, not a good read with old data in it. */
+static void test_read_reply_size(void) {
+    read_reply_t split_ok[] = {{250, 250, PLCTAG_STATUS_PENDING}, {150, 150, PLCTAG_STATUS_OK}};
+    read_reply_t split_first_short[] = {{2, 2, PLCTAG_ERR_BAD_DATA}};
+    read_reply_t split_last_short[] = {{250, 250, PLCTAG_STATUS_PENDING}, {148, 148, PLCTAG_ERR_BAD_DATA}};
+    read_reply_t whole[] = {{20, 20, PLCTAG_STATUS_OK}};
+    read_reply_t one_register_short[] = {{18, 18, PLCTAG_ERR_BAD_DATA}};
+    read_reply_t empty[] = {{0, 0, PLCTAG_ERR_BAD_DATA}};
+    read_reply_t cut_off[] = {{20, 18, PLCTAG_ERR_BAD_DATA}};
+    read_reply_t claims_less[] = {{18, 20, PLCTAG_ERR_BAD_DATA}};
+    read_reply_t too_long[] = {{22, 22, PLCTAG_STATUS_OK}};
+    read_reply_t coils_ok[] = {{2, 2, PLCTAG_STATUS_OK}};
+    read_reply_t coils_short[] = {{1, 1, PLCTAG_ERR_BAD_DATA}};
+    read_reply_t coils_split[] = {{250, 250, PLCTAG_STATUS_PENDING}, {1, 1, PLCTAG_STATUS_OK}};
+
+    check_read_replies("200 registers in two replies", MB_REG_HOLDING_REGISTER, 200, 16, split_ok, 2);
+    check_read_replies("200 registers, first reply short", MB_REG_HOLDING_REGISTER, 200, 16, split_first_short, 1);
+    check_read_replies("200 registers, last reply short", MB_REG_HOLDING_REGISTER, 200, 16, split_last_short, 2);
+    check_read_replies("10 registers", MB_REG_INPUT_REGISTER, 10, 16, whole, 1);
+    check_read_replies("10 registers, 9 sent", MB_REG_INPUT_REGISTER, 10, 16, one_register_short, 1);
+    check_read_replies("10 registers, none sent", MB_REG_HOLDING_REGISTER, 10, 16, empty, 1);
+    check_read_replies("10 registers, reply cut off", MB_REG_HOLDING_REGISTER, 10, 16, cut_off, 1);
+    check_read_replies("10 registers, byte count says 9", MB_REG_HOLDING_REGISTER, 10, 16, claims_less, 1);
+    check_read_replies("10 registers, 11 sent", MB_REG_HOLDING_REGISTER, 10, 16, too_long, 1);
+    check_read_replies("13 coils", MB_REG_COIL, 13, 1, coils_ok, 1);
+    check_read_replies("13 coils, one byte sent", MB_REG_DISCRETE_INPUT, 13, 1, coils_short, 1);
+    check_read_replies("2001 coils in two replies", MB_REG_COIL, 2001, 1, coils_split, 2);
+}
+
+
 int main(void) {
     int32_t id = 0;
 
@@ -102,6 +202,7 @@ int main(void) {
 
     test_create_fails_on_no_mem();
     test_destructors_null();
+    test_read_reply_size();
 
     plc_tag_destroy(id);
     plc_tag_shutdown();

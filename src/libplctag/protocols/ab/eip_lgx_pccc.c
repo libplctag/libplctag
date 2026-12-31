@@ -334,8 +334,10 @@ static int check_read_status(ab_tag_p tag) {
 
         type_end = data;
 
-        /* copy data into the tag. */
-        if((intptr_t)data > (intptr_t)data_end || (data_end - data) > (ptrdiff_t)tag->size) {
+        /* there are no fragments, so one reply has all of the tag's data. */
+        if((data_end - data) != (ptrdiff_t)tag->size) {
+            pdebug(DEBUG_MODULE_AB_EIP_LGX_PCCC, DEBUG_WARN, tag->tag_id, "Expected %d bytes of data but got %d bytes!",
+                   tag->size, (int32_t)(data_end - data));
             rc = PLCTAG_ERR_BAD_DATA;
             break;
         }

@@ -37,6 +37,9 @@
  * Without that, a PLC can answer every read with status 0x06 and a byte or two more, for millions
  * of requests, until the 8 MB cap.  An Omron NJ/NX sends no such fragments and has no limit here.
  *
+ * The same type gives the least data that an atomic tag can have.  Less, with status OK, would leave old data in
+ * the tag, or make it smaller, and look like a good read.
+ *
  * check_read_status() is static, so eip_cip.c is compiled in here, with no session.
  */
 
@@ -518,8 +521,170 @@ static void test_omron_statuses(void **state) {
 }
 
 
+/* status OK says that this is all of the data, so a reply without any is wrong for every type and PLC. */
+static void test_reply_without_data(void **state) {
+    (void)state;
+
+    for(int32_t size = -2; size <= 0; size += 2) { /* only the CIP header, then the header and the type */
+        ab_tag_p tag = make_tag();
+
+        /* the first read. */
+        set_reply(tag, AB_CIP_DATA_DINT, size);
+        assert_int_equal(check_read_status(tag), PLCTAG_ERR_BAD_REPLY);
+
+        /* and one after a good read, which would leave the old data in the tag. */
+        set_reply(tag, AB_CIP_DATA_DINT, 4);
+        assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+        set_reply(tag, AB_CIP_DATA_DINT, size);
+        assert_int_equal(check_read_status(tag), PLCTAG_ERR_BAD_REPLY);
+        assert_int_equal(tag->size, 4);
+        free_tag(tag);
+
+        tag = make_tag();
+        set_reply(tag, AB_CIP_DATA_SHORT_STRING, size);
+        assert_int_equal(check_read_status(tag), PLCTAG_ERR_BAD_REPLY);
+        free_tag(tag);
+
+        tag = make_omron_tag("Count", false);
+        set_reply(tag, AB_CIP_DATA_DINT, size);
+        assert_int_equal(check_read_status(tag), PLCTAG_ERR_BAD_REPLY);
+        free_omron_tag(tag);
+    }
+}
+
+
+/* 1756-PM020: data that does not all fit comes with status 0x06, so status OK means every element. */
+static void test_atomic_reply_cannot_be_short(void **state) {
+    const struct {
+        uint8_t type;
+        int32_t size;
+    } cases[] = {
+        {AB_CIP_DATA_SINT, 1},  {AB_CIP_DATA_INT, 2},  {AB_CIP_DATA_DINT, 4},  {AB_CIP_DATA_LINT, 8},
+        {AB_CIP_DATA_USINT, 1}, {AB_CIP_DATA_UINT, 2}, {AB_CIP_DATA_UDINT, 4}, {AB_CIP_DATA_ULINT, 8},
+        {AB_CIP_DATA_BYTE, 1},  {AB_CIP_DATA_WORD, 2}, {AB_CIP_DATA_DWORD, 4}, {AB_CIP_DATA_LWORD, 8},
+        {AB_CIP_DATA_REAL, 4},  {AB_CIP_DATA_LREAL, 8}, {AB_CIP_DATA_STIME, 8},
+    };
+    const plc_type_t plc_types[] = {AB_PLC_LGX, AB_PLC_MICRO800};
+
+    (void)state;
+
+    for(size_t p = 0; p < sizeof(plc_types) / sizeof(plc_types[0]); p++) {
+        for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            ab_tag_p tag = make_tag();
+            int32_t whole = 10 * cases[i].size;
+
+            tag->plc_type = plc_types[p];
+            tag->elem_count = 10;
+
+            set_reply(tag, cases[i].type, whole);
+            assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+            assert_int_equal(tag->size, whole);
+
+            set_reply(tag, cases[i].type, whole - 1);
+            assert_int_equal(check_read_status(tag), PLCTAG_ERR_BAD_REPLY);
+            set_reply(tag, cases[i].type, cases[i].size);
+            assert_int_equal(check_read_status(tag), PLCTAG_ERR_BAD_REPLY);
+
+            /* the tag keeps its size, and the next good reply is read as before. */
+            assert_int_equal(tag->size, whole);
+            assert_int_equal(tag->elem_size, cases[i].size);
+            set_reply(tag, cases[i].type, whole);
+            assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+
+            free_tag(tag);
+        }
+    }
+}
+
+
+/* the last of several replies: what counts is all of the data, not what is in this reply. */
+static void test_last_fragment_completes_the_data(void **state) {
+    const struct {
+        int32_t offset;
+        int32_t size;
+        int32_t expected;
+    } cases[] = {
+        {36, 4, PLCTAG_STATUS_OK},      {36, 3, PLCTAG_ERR_BAD_REPLY}, {36, 0, PLCTAG_ERR_BAD_REPLY},
+        {36, -2, PLCTAG_ERR_BAD_REPLY}, {40, 0, PLCTAG_STATUS_OK},     {40, -2, PLCTAG_STATUS_OK},
+    };
+
+    (void)state;
+
+    for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ab_tag_p tag = make_tag();
+
+        tag->elem_count = 10;
+        set_reply(tag, AB_CIP_DATA_DINT, 40);
+        assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+
+        tag->offset = cases[i].offset;
+        set_reply(tag, AB_CIP_DATA_DINT, cases[i].size);
+        assert_int_equal(check_read_status(tag), cases[i].expected);
+        assert_int_equal(tag->size, 40);
+        assert_int_equal(tag->offset, 0);
+
+        free_tag(tag);
+    }
+}
+
+
+/* types that do not say how much data there has to be. */
+static void test_replies_that_may_be_smaller(void **state) {
+    ab_tag_p tag = make_tag();
+
+    (void)state;
+
+    /* a structure, 300 bytes and then 100. */
+    set_reply(tag, AB_CIP_DATA_ABREV_STRUCT, 2 + 300);
+    assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+    set_reply(tag, AB_CIP_DATA_ABREV_STRUCT, 2 + 100);
+    assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+    assert_int_equal(tag->size, 100);
+    free_tag(tag);
+
+    /* 6 bytes: 4 for the time and 2 for the date. */
+    tag = make_tag();
+    tag->size = 0;
+    set_reply(tag, AB_CIP_DATA_DATE_AND_TIME, 6);
+    assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+    assert_int_equal(tag->size, 6);
+    free_tag(tag);
+
+    /* 16 BOOLs, if they are packed. */
+    tag = make_tag();
+    tag->elem_count = 16;
+    set_reply(tag, AB_CIP_DATA_BIT, 2);
+    assert_int_equal(check_read_status(tag), PLCTAG_STATUS_OK);
+    free_tag(tag);
+}
+
+
+/* the read before a first write only wants the type, so the first fragment is enough. */
+static void test_read_before_write_may_be_partial(void **state) {
+    ab_tag_p tag = make_omron_tag("Counts", false);
+
+    (void)state;
+
+    tag->plc_type = AB_PLC_LGX;
+    tag->elem_count = 1000;
+    tag->pre_write_read = 1;
+    set_reply(tag, AB_CIP_DATA_DINT, 40);
+    ((cip_header *)tag->req->data)->status = AB_CIP_STATUS_FRAG;
+    assert_true(check_read_status(tag) != PLCTAG_ERR_BAD_REPLY);
+    assert_int_equal(tag->pre_write_read, 0);
+
+    if(tag->req) { tag->req = rc_dec(tag->req); }
+    free_omron_tag(tag);
+}
+
+
 int main(void) {
     const struct CMUnitTest tests[] = {
+        cmocka_unit_test(test_reply_without_data),
+        cmocka_unit_test(test_atomic_reply_cannot_be_short),
+        cmocka_unit_test(test_last_fragment_completes_the_data),
+        cmocka_unit_test(test_replies_that_may_be_smaller),
+        cmocka_unit_test(test_read_before_write_may_be_partial),
         cmocka_unit_test(test_atomic_reply_cannot_be_larger_than_its_type),
         cmocka_unit_test(test_short_string_may_grow_up_to_256_bytes),
         cmocka_unit_test(test_cip_string_is_at_most_85_bytes),

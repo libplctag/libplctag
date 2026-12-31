@@ -2774,14 +2774,16 @@ int check_read_response(modbus_plc_p plc, modbus_tag_p tag) {
             int registers_per_request = (MAX_MODBUS_RESPONSE_PAYLOAD * 8) / tag->elem_size;
             int register_offset = (tag->request_num * registers_per_request);
             int byte_offset = (register_offset * tag->elem_size) / 8;
+            int32_t register_count = tag->elem_count - register_offset;
+            int32_t expected_size = 0;
             uint8_t payload_size = plc->read_data[8];
             /* payload_size is wire-supplied; do not trust it past what we actually received. */
             int payload_available = plc->read_data_len - MODBUS_MIN_RESPONSE_SIZE;
-            int copy_size = ((tag->size - byte_offset) < payload_size ? (tag->size - byte_offset) : payload_size);
 
-            if(copy_size > payload_available) { copy_size = payload_available; }
+            /* what create_read_request() asked for. */
+            if(register_count > registers_per_request) { register_count = registers_per_request; }
 
-            if(copy_size < 0) { copy_size = 0; }
+            expected_size = ((register_count * tag->elem_size) + 7) / 8;
 
             /* no error. So copy the data. */
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Got read response %u of length %d with payload of size %d.",
@@ -2789,21 +2791,27 @@ int check_read_response(modbus_plc_p plc, modbus_tag_p tag) {
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "registers_per_request = %d", registers_per_request);
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "register_offset = %d", register_offset);
             pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "byte_offset = %d", byte_offset);
-            pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "copy_size = %d", copy_size);
+            pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "expected_size = %d", expected_size);
 
             /*
-             * byte_offset comes from our own request numbering, but forming tag->data + byte_offset
-             * past the end of the buffer is UB even when copy_size has been clamped to zero.
+             * byte_offset and expected_size come from our own request numbering, but the copy below must
+             * stay in the tag's data whatever they are.
              */
-            if(byte_offset < 0 || byte_offset > tag->size) {
-                pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "Byte offset %d is outside a tag of %d bytes!", byte_offset,
-                       tag->size);
+            if(byte_offset < 0 || expected_size < 0 || byte_offset > tag->size - expected_size) {
+                pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id, "%d bytes at offset %d are outside a tag of %d bytes!",
+                       expected_size, byte_offset, tag->size);
                 rc = PLCTAG_ERR_OUT_OF_BOUNDS;
+            } else if(payload_size < expected_size || payload_available < expected_size) {
+                /* not asked for again: a server that always sends too little would keep the read going for ever. */
+                pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id,
+                       "Expected %d bytes of data but got %d bytes, with a byte count of %u!", expected_size, payload_available,
+                       (unsigned int)payload_size);
+                rc = PLCTAG_ERR_BAD_DATA;
             } else {
-                mem_copy(tag->data + byte_offset, &plc->read_data[9], copy_size);
+                mem_copy(tag->data + byte_offset, &plc->read_data[9], expected_size);
 
                 /* are we done? */
-                if(tag->size > (byte_offset + copy_size)) {
+                if(tag->size > (byte_offset + expected_size)) {
                     /* Not yet. */
                     pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Not done reading entire tag.");
                     partial_read = 1;

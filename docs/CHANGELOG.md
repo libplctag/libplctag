@@ -36,10 +36,12 @@
 
 - 2.7.4 failed Omron NJ/NX reads that 2.7.3 did with `PLCTAG_ERR_BAD_REPLY`: a whole array read by name with `elem_count=1`, one element of a BOOL array, and strings of more than 82 characters.
 - 2.7.4 could not read some large UDTs, such as `AXIS_CIP_DRIVE`: `@udt/N` failed with `PLCTAG_ERR_BAD_REPLY`.  This was seen on a ControlLogix L81 with firmware v31.
+- 2.7.4 could not read a tag of CIP type 0xCC, `LDT` on ControlLogix and CompactLogix: the read failed with `PLCTAG_ERR_BAD_REPLY`.
 - The library did not connect to a CIP PLC that offers a connection of less than 500 bytes.  It now accepts an offer of 128 bytes or more.
 - The library did not try a smaller connection if a CIP PLC refused the size with the error codes that replace 0x0109 in the current CIP specification, 0x0127 and 0x0128.
 - A request too large for the connection that the PLC gave, such as a long `@raw` request sent while the connection opens, kept the connection busy until the request timed out.  It now fails with `PLCTAG_ERR_TOO_LARGE`.
 - A CIP PLC that reconnected with a larger connection size just as the library built a write could make that write go past the end of its buffer.  So could a DH+ bridge that reconnected with a smaller size during a write to a PLC/5, SLC or MicroLogix.
+- A read ended with `PLCTAG_STATUS_OK` if a PLC sent less data than the library asked for.  The tag then held old data or zeros, or got smaller.  The read now fails: with `PLCTAG_ERR_BAD_REPLY` on CIP PLCs, and with `PLCTAG_ERR_BAD_DATA` on Modbus and on ControlLogix with `plc=lgx-pccc`.  Strings and structures on CIP PLCs can still get smaller.  An Omron NJ/NX reply is only refused if it has no data at all.
 - A write of a single bit, such as `MyDINT.31` or `B3:0/15` on a PLC/5, after `plc_tag_set_size()` had made the tag too small to hold that bit, read past the end of the tag's data and sent what it found there to the PLC.  It now fails with `PLCTAG_ERR_OUT_OF_BOUNDS`.
 - A PLC could keep the library busy while a connection opened or closed, and `plc_tag_shutdown()` waiting, by sending connected messages without end.  The library now gives up after ten.
 - The library gives up on opening a connection after ten refusals of any kind that ask it to try again, and waits before it starts again with a new count.  Dropping the network connection early does not start the count over.  Before, there was a limit of 20 for one kind of refusal, and it started over with each attempt.

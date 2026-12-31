@@ -44,7 +44,8 @@
  * It also checks that no builder writes past its request's buffer: in the first two for every length
  * of tag name on every size of connection, and in the PCCC writes, whose names are short, for every
  * size of connection and of buffer.  The PLC chooses the connection's size.  And that a bit write
- * never uses a byte past the tag's data, which can be smaller than the bit's element.
+ * never uses a byte past the tag's data, which can be smaller than the bit's element.  The PCCC build also checks the
+ * size of a Logix PCCC read reply, which needs the same files.
  */
 
 #include "mini_mock.h"
@@ -447,11 +448,74 @@ static void test_lgx_pccc_write(void **state) {
 }
 
 
+/* N7:0, 10 elements: a read reply holds exactly the tag's data.  Less, with status OK, would leave old data in the tag. */
+static void test_lgx_pccc_read_size(void **state) {
+    struct cip_conn_t *session = (struct cip_conn_t *)calloc(1, sizeof(struct cip_conn_t));
+
+    (void)state;
+
+    assert_non_null(session);
+    mutex_init(&session->session_mutex);
+
+    for(int32_t size = 0; size <= 22; size++) {
+        ab_tag_p tag = make_tag();
+        ab_request_p req = NULL;
+        pccc_resp *reply = NULL;
+
+        tag->session = session;
+        tag->plc_type = AB_PLC_LGX_PCCC;
+        tag->elem_count = 10;
+        tag->elem_size = 2;
+        tag->size = 20;
+        tag->req_pccc_seq_num = 0x1234;
+        tag->read_in_progress = 1;
+        memset(tag_data, 0xAA, sizeof(tag_data));
+
+        assert_int_equal(test_reuse_request(session, NULL, 1, &req), PLCTAG_STATUS_OK);
+        reply = (pccc_resp *)req->data;
+        mem_set(reply, 0, (int32_t)sizeof(*reply));
+        reply->reply_code = AB_EIP_CMD_PCCC_EXECUTE | AB_EIP_CMD_CIP_OK;
+        reply->request_id_size = 7;
+        reply->vendor_id = h2le16(AB_EIP_VENDOR_ID);
+        reply->vendor_serial_number = h2le32(AB_EIP_VENDOR_SN);
+        reply->pccc_seq_num = h2le16(0x1234);
+
+        /* an array, its size in the next byte, of 2-byte integers. */
+        req->data[sizeof(*reply)] = 0x99;
+        req->data[sizeof(*reply) + 1] = 0x09;
+        req->data[sizeof(*reply) + 2] = (uint8_t)(1 + size);
+        req->data[sizeof(*reply) + 3] = (AB_PCCC_DATA_INT << 4) | 2;
+        memset(req->data + sizeof(*reply) + 4, 0x55, (size_t)size);
+        req->request_size = (int32_t)sizeof(*reply) + 4 + size;
+        tag->req = req;
+
+        assert_int_equal(check_read_status(tag), (size == 20) ? PLCTAG_STATUS_OK : PLCTAG_ERR_BAD_DATA);
+        assert_int_equal(tag->read_in_progress, 0);
+
+        /* a refused reply changes nothing. */
+        assert_int_equal(tag_data[0], (size == 20) ? 0x55 : 0xAA);
+        assert_int_equal(tag_data[19], (size == 20) ? 0x55 : 0xAA);
+        assert_int_equal(tag_data[20], 0xAA);
+
+        /* the tag keeps the request for its next one. */
+        assert_non_null(tag->spare_req);
+        REQUEST_SPARE_UNPOISON(tag->spare_req);
+        tag->spare_req = rc_dec(tag->spare_req);
+        mutex_destroy(&tag->api_mutex);
+        free(tag);
+    }
+
+    assert_int_equal(requests_freed, requests_made);
+    mutex_destroy(&session->session_mutex);
+    free(session);
+}
+
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_plc5_bit_past_the_data), cmocka_unit_test(test_plc5_write),
         cmocka_unit_test(test_slc_write),              cmocka_unit_test(test_pccc_bit_writes),
-        cmocka_unit_test(test_lgx_pccc_write),
+        cmocka_unit_test(test_lgx_pccc_write),         cmocka_unit_test(test_lgx_pccc_read_size),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

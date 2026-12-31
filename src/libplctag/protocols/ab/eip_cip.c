@@ -152,6 +152,7 @@ static bool reads_in_segments(ab_tag_p tag);
 static int encode_segment_path(ab_tag_p tag, uint8_t *dest, int byte_offset, int size);
 static plctag_error_code_t check_attributes_status(ab_tag_p tag);
 static int64_t max_reply_data_size(ab_tag_p tag);
+static bool is_atomic_data_short(ab_tag_p tag);
 
 static int tag_read_start_unsafe(plc_tag_p tag_arg);
 static int tag_tickler_unsafe(plc_tag_p tag_arg);
@@ -1069,6 +1070,14 @@ static int check_read_status(ab_tag_p tag) {
             if(segmented) { partial_data = 1; }
         }
 
+        /* the PLC says that this was the last of the data, so it has to be all of it. */
+        if(!partial_data && (tag->offset == 0 || is_atomic_data_short(tag))) {
+            pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "The PLC ended the read of %d elements after only %d bytes!",
+                   tag->elem_count, tag->offset);
+            rc = PLCTAG_ERR_BAD_REPLY;
+            break;
+        }
+
         /* set the return code */
         rc = PLCTAG_STATUS_OK;
     } while(0);
@@ -1444,7 +1453,6 @@ static int64_t max_reply_data_size(ab_tag_p tag) {
         case AB_CIP_DATA_UDINT:
         case AB_CIP_DATA_DWORD:
         case AB_CIP_DATA_REAL:
-        case AB_CIP_DATA_STIME:
         case AB_CIP_DATA_TIME_OF_DAY:
         case AB_CIP_DATA_FTIME:
         case AB_CIP_DATA_TIME: elem_max = 4; break;
@@ -1453,6 +1461,7 @@ static int64_t max_reply_data_size(ab_tag_p tag) {
         case AB_CIP_DATA_ULINT:
         case AB_CIP_DATA_LWORD:
         case AB_CIP_DATA_LREAL:
+        case AB_CIP_DATA_STIME:
         case AB_CIP_DATA_DATE_AND_TIME:
         case AB_CIP_DATA_LTIME: elem_max = 8; break;
 
@@ -1474,6 +1483,24 @@ static int64_t max_reply_data_size(ab_tag_p tag) {
     }
 
     return elem_max * (tag->elem_count > 0 ? tag->elem_count : 1);
+}
+
+
+/*
+ * True if the data read is less than the elements take.  Only the types with one exact size say how much that is:
+ * strings and structures can get smaller, several BOOLs could be packed, and a DATE_AND_TIME has 6 bytes, not the 8 of
+ * its limit.  An Omron sends a whole variable whatever the element count is, so there the count says nothing.
+ */
+static bool is_atomic_data_short(ab_tag_p tag) {
+    int64_t exact_size = max_reply_data_size(tag);
+
+    if(!ab_plc_type_get(tag->plc_type)->fragmented) { return false; }
+
+    if(exact_size > (int64_t)CIP_MAX_ATOMIC_SIZE * tag->elem_count) { return false; }
+
+    if(tag->encoded_type_info[0] == AB_CIP_DATA_BIT || tag->encoded_type_info[0] == AB_CIP_DATA_DATE_AND_TIME) { return false; }
+
+    return tag->offset < exact_size;
 }
 
 
