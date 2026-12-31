@@ -38,12 +38,13 @@
  * file is compiled in with the three session calls they make replaced, so no session is needed.
  * eip_cip.c, the special tag files and pccc.c cannot share a translation unit, so this file builds
  * three times: test_cip_build_leak for eip_cip.c, test_cip_special_build_leak, with SPECIAL_BUILDERS
- * defined, for special_tags.c and special_udt.c, and test_pccc_bit_write, with PCCC_BUILDERS defined,
- * for the PLC/5 bit write in pccc.c.
+ * defined, for special_tags.c and special_udt.c, and test_pccc_write, with PCCC_BUILDERS defined, for
+ * the writes in pccc.c and eip_lgx_pccc.c.
  *
- * It also checks that no builder in the first two writes past its request's buffer, for every length
- * of tag name on every size of connection.  The PLC chooses the connection's size.  And that a bit
- * write never uses a byte past the tag's data, which can be smaller than the bit's element.
+ * It also checks that no builder writes past its request's buffer: in the first two for every length
+ * of tag name on every size of connection, and in the PCCC writes, whose names are short, for every
+ * size of connection and of buffer.  The PLC chooses the connection's size.  And that a bit write
+ * never uses a byte past the tag's data, which can be smaller than the bit's element.
  */
 
 #include "mini_mock.h"
@@ -55,6 +56,7 @@
 #define GUARD_SIZE (1024) /* more than any builder can write past the end here */
 #define GUARD_BYTE (0xA5)
 
+static int32_t requests_made = 0;
 static int32_t requests_freed = 0;
 static int32_t request_capacity = REQUEST_CAPACITY;
 static bool guard_changed = false;
@@ -82,6 +84,7 @@ static int test_reuse_request(cip_conn_p session, ab_request_p spare, int tag_id
     (*req)->data = (uint8_t *)(*req + 1);
     (*req)->request_capacity = request_capacity;
     memset((*req)->data + request_capacity, GUARD_BYTE, GUARD_SIZE);
+    requests_made++;
 
     return PLCTAG_STATUS_OK;
 }
@@ -106,6 +109,7 @@ static int test_available_payload(cip_conn_p session) {
 #    include "../../libplctag/protocols/ab/special_udt.c"
 #elif defined(PCCC_BUILDERS)
 #    include "../../libplctag/protocols/ab/pccc.c"
+#    include "../../libplctag/protocols/ab/eip_lgx_pccc.c"
 #else
 #    include "../../libplctag/protocols/ab/eip_cip.c"
 #endif
@@ -142,6 +146,9 @@ static ab_tag_p make_tag(void) {
 }
 
 
+#define REQUEST_PREFIX_SIZE (44) /* what session_create_request() adds to the payload */
+
+
 #if !defined(PCCC_BUILDERS)
 
 /* runs one builder on a fresh tag and checks it failed with want_rc and freed its request. */
@@ -172,7 +179,6 @@ static void tiny_payload(ab_tag_p tag) { (void)tag; available_payload = 4; }
 static void add_fails(ab_tag_p tag) { (void)tag; add_request_rc = PLCTAG_ERR_BAD_STATUS; }
 
 
-#define REQUEST_PREFIX_SIZE (44) /* what session_create_request() adds to the payload */
 #define MAX_TEST_PAYLOAD (400)
 #define MAX_NAME_SIZE (MAX_TAG_NAME - 1) /* the word count and whole words */
 
@@ -346,8 +352,107 @@ static void test_plc5_bit_past_the_data(void **state) {
 }
 
 
+#define PCCC_MAX_PAYLOAD (244)
+#define PCCC_ROOM_FOR_DATA (92) /* the smallest size a PCCC connection steps down to */
+
+/*
+ * Builds a write for every payload and every buffer.  They differ if a new Forward Open changes the payload between
+ * the two.  The data does not fit in one request, except for a bit.
+ */
+static void check_pccc_write(const char *what, plc_type_t plc_type, bool is_dhp, bool is_bit) {
+    struct cip_conn_t *session = (struct cip_conn_t *)calloc(1, sizeof(struct cip_conn_t));
+
+    printf("%s\n", what);
+
+    assert_non_null(session);
+    mutex_init(&session->session_mutex);
+    session->is_dhp = is_dhp;
+
+    for(int payload = 0; payload <= PCCC_MAX_PAYLOAD; payload++) {
+        for(int buffer_payload = 0; buffer_payload <= PCCC_MAX_PAYLOAD; buffer_payload++) {
+            ab_tag_p tag = make_tag();
+            pccc_addr_t address = {.file_type = PCCC_FILE_INT, .file = 1000, .element = 1000, .sub_element = -1};
+            int rc = PLCTAG_STATUS_OK;
+
+            tag->session = session;
+            tag->plc_type = plc_type;
+            tag->pccc_addr = address; /* the longest name: every number takes three bytes */
+            tag->elem_size = is_bit ? 4 : 2;
+            tag->size = is_bit ? tag->elem_size : (int)sizeof(tag_data);
+
+            available_payload = payload;
+            request_capacity = buffer_payload + REQUEST_PREFIX_SIZE;
+
+            if(plc_type == AB_PLC_LGX_PCCC) {
+                tag->size = 100; /* it cannot split */
+                assert_int_equal(plc5_encode_address(tag->encoded_name, &tag->encoded_name_size, MAX_TAG_NAME, &address), 0);
+                rc = tag_write_start_unsafe((plc_tag_p)tag);
+            } else {
+                tag->is_bit = is_bit;
+                if(is_bit && plc_type == AB_PLC_SLC) { tag->size = tag->elem_size = 2; }
+                assert_int_equal(pccc_encode_fragment_name(tag, tag->encoded_name, &tag->encoded_name_size), PLCTAG_STATUS_OK);
+                rc = pccc_tag_write_start_unsafe((plc_tag_p)tag);
+            }
+
+            if(tag->req) {
+                assert_int_equal(rc, PLCTAG_STATUS_PENDING);
+                assert_true(is_bit || tag->req->request_size <= payload);
+                tag->req = rc_dec(tag->req);
+            } else {
+                assert_int_equal(rc, PLCTAG_ERR_TOO_LARGE);
+                assert_int_equal(tag->write_in_progress, 0);
+
+                /* a smaller buffer makes a smaller request, not an error. */
+                assert_true(plc_type == AB_PLC_LGX_PCCC || payload < PCCC_ROOM_FOR_DATA);
+            }
+
+            if(guard_changed) {
+                printf("  written past the buffer: payload of %d bytes, buffer for %d bytes\n", payload, buffer_payload);
+            }
+            assert_true(!guard_changed);
+            assert_int_equal(requests_freed, requests_made);
+
+            mutex_destroy(&tag->api_mutex);
+            free(tag);
+        }
+    }
+
+    available_payload = REQUEST_CAPACITY;
+    request_capacity = REQUEST_CAPACITY;
+    mutex_destroy(&session->session_mutex);
+    free(session);
+}
+
+static void test_plc5_write(void **state) {
+    (void)state;
+    check_pccc_write("PLC/5 write", AB_PLC_PLC5, false, false);
+    check_pccc_write("PLC/5 write through DH+", AB_PLC_PLC5, true, false);
+}
+
+static void test_slc_write(void **state) {
+    (void)state;
+    check_pccc_write("SLC write", AB_PLC_SLC, false, false);
+    check_pccc_write("SLC write through DH+", AB_PLC_SLC, true, false);
+}
+
+static void test_pccc_bit_writes(void **state) {
+    (void)state;
+    check_pccc_write("PLC/5 bit write", AB_PLC_PLC5, false, true);
+    check_pccc_write("SLC bit write", AB_PLC_SLC, false, true);
+}
+
+static void test_lgx_pccc_write(void **state) {
+    (void)state;
+    check_pccc_write("Logix PCCC write", AB_PLC_LGX_PCCC, false, false);
+}
+
+
 int main(void) {
-    const struct CMUnitTest tests[] = {cmocka_unit_test(test_plc5_bit_past_the_data)};
+    const struct CMUnitTest tests[] = {
+        cmocka_unit_test(test_plc5_bit_past_the_data), cmocka_unit_test(test_plc5_write),
+        cmocka_unit_test(test_slc_write),              cmocka_unit_test(test_pccc_bit_writes),
+        cmocka_unit_test(test_lgx_pccc_write),
+    };
 
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

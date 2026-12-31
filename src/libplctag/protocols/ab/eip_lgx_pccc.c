@@ -391,7 +391,6 @@ int tag_write_start_unsafe(plc_tag_p tag_arg) {
     uint16_t conn_seq_id = session_get_new_seq_id(tag->session);
     uint8_t *data = NULL;
     uint8_t *embed_start = NULL;
-    int session_payload_space = session_get_available_cip_payload_space(tag->session);
 
     /* remember the TNS so pccc_check_response_header() can match the reply to this request. */
     tag->req_pccc_seq_num = conn_seq_id;
@@ -416,6 +415,18 @@ int tag_write_start_unsafe(plc_tag_p tag_arg) {
             break;
         }
 
+        rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
+        if(rc != PLCTAG_STATUS_OK) {
+            tag->write_in_progress = 0;
+            pdebug(DEBUG_MODULE_AB_EIP_LGX_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request. rc=%d", rc);
+            break;
+        }
+
+        int session_payload_space = session_get_available_cip_payload_space(tag->session);
+
+        /* a new Forward Open can change the payload after this request's buffer was made. */
+        if(session_payload_space > req->request_capacity) { session_payload_space = req->request_capacity; }
+
         int request_overhead = CIP_UC_SEND_WRAPPER_SIZE + (int)sizeof(embedded_pccc) + tag->encoded_name_size
                                + tag->encoded_type_info_size;
 
@@ -426,14 +437,8 @@ int tag_write_start_unsafe(plc_tag_p tag_arg) {
                    "Request overhead (%d bytes) exceeds session payload space (%d bytes) or tag size too large.",
                    request_overhead, session_payload_space);
             tag->write_in_progress = 0;
+            req = rc_dec(req);
             rc = PLCTAG_ERR_TOO_LARGE;
-            break;
-        }
-
-        rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
-        if(rc != PLCTAG_STATUS_OK) {
-            tag->write_in_progress = 0;
-            pdebug(DEBUG_MODULE_AB_EIP_LGX_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request. rc=%d", rc);
             break;
         }
 

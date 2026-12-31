@@ -1853,7 +1853,18 @@ int pccc_tag_write_start_unsafe(plc_tag_p tag_arg) {
                    + (tag->plc_type == AB_PLC_PLC5 ? sizeof(plc5_pccc_write_cmd_req) : sizeof(slc_pccc_write_cmd_req))
                    + (size_t)(unsigned int)name_size + 1;
 
+        /* get a request buffer */
+        rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
+        if(rc != PLCTAG_STATUS_OK) {
+            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request.  rc=%d", rc);
+            tag->write_in_progress = 0;
+            break;
+        }
+
         int session_payload_space = session_get_available_cip_payload_space(tag->session);
+
+        /* a new Forward Open can change the payload after this request's buffer was made. */
+        if(session_payload_space > req->request_capacity) { session_payload_space = req->request_capacity; }
 
         if(session_payload_space <= 0) {
             pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id,
@@ -1881,14 +1892,6 @@ int pccc_tag_write_start_unsafe(plc_tag_p tag_arg) {
         /* the part of the tag this request writes. */
         if((rc = pccc_fragment_size(tag, (int32_t)((size_t)session_payload_space - overhead), &data_size))
            != PLCTAG_STATUS_OK) {
-            tag->write_in_progress = 0;
-            break;
-        }
-
-        /* get a request buffer */
-        rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
-        if(rc != PLCTAG_STATUS_OK) {
-            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Unable to get new request.  rc=%d", rc);
             tag->write_in_progress = 0;
             break;
         }

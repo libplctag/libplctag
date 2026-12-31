@@ -39,7 +39,7 @@
 - The library did not connect to a CIP PLC that offers a connection of less than 500 bytes.  It now accepts an offer of 128 bytes or more.
 - The library did not try a smaller connection if a CIP PLC refused the size with the error codes that replace 0x0109 in the current CIP specification, 0x0127 and 0x0128.
 - A request too large for the connection that the PLC gave, such as a long `@raw` request sent while the connection opens, kept the connection busy until the request timed out.  It now fails with `PLCTAG_ERR_TOO_LARGE`.
-- A CIP PLC that reconnected with a larger connection size just as the library built a write could make that write go past the end of its buffer.
+- A CIP PLC that reconnected with a larger connection size just as the library built a write could make that write go past the end of its buffer.  So could a DH+ bridge that reconnected with a smaller size during a write to a PLC/5, SLC or MicroLogix.
 - A write of a single bit, such as `MyDINT.31` or `B3:0/15` on a PLC/5, after `plc_tag_set_size()` had made the tag too small to hold that bit, read past the end of the tag's data and sent what it found there to the PLC.  It now fails with `PLCTAG_ERR_OUT_OF_BOUNDS`.
 - A PLC could keep the library busy while a connection opened or closed, and `plc_tag_shutdown()` waiting, by sending connected messages without end.  The library now gives up after ten.
 - The library gives up on opening a connection after ten refusals of any kind that ask it to try again, and waits before it starts again with a new count.  Dropping the network connection early does not start the count over.  Before, there was a limit of 20 for one kind of refusal, and it started over with each attempt.
