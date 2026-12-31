@@ -998,8 +998,12 @@ extern int special_tags_to_json(ab_tag_p tag) {
     json_buf_t buf = {0};
     int32_t end = (tag->string_udts > 0) ? tag->string_udts : (int32_t)tag->size;
     int32_t offset = 0;
+    const uint8_t **udts = NULL;
 
     if(tag->data_format != AB_DATA_FORMAT_JSON) { return PLCTAG_STATUS_OK; }
+
+    udts = index_udt_records(tag, end);
+    if(!udts) { return PLCTAG_ERR_NO_MEM; }
 
     special_tags_json_start(&buf);
 
@@ -1013,11 +1017,13 @@ extern int special_tags_to_json(ab_tag_p tag) {
             break;
         }
 
-        if(find_string_layout(tag, entry.type, entry.udt_id, entry.elem_size, false, &layout)) { entry.string = &layout; }
+        if(find_string_layout(tag, udts, entry.type, entry.udt_id, entry.elem_size, false, &layout)) { entry.string = &layout; }
 
         special_tags_json_append(&buf, tag, &entry, offset == 0);
         offset = next;
     }
+
+    mem_free(udts);
 
     return special_tags_json_finish(tag, &buf);
 }

@@ -937,7 +937,7 @@ static int listing_to_json(ab_tag_p tag) {
         /* an NJ/NX refuses more than one element of a variable read by name, and sends the whole array for one. */
         entry.read_count = 1;
 
-        if(find_string_layout(tag, entry.type, entry.udt_id, entry.elem_size, false, &layout)) { entry.string = &layout; }
+        if(find_string_layout(tag, NULL, entry.type, entry.udt_id, entry.elem_size, false, &layout)) { entry.string = &layout; }
 
         special_tags_json_append(&buf, tag, &entry, offset == 0);
         offset += LIST_ENTRY_JSON_SIZE + entry.name_len;

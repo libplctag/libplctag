@@ -53,6 +53,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <utils/time_utils.h>
 
 #include "../../libplctag/protocols/ab/special_tags.c"
 #include "../../libplctag/protocols/ab/special_udt.c"
@@ -71,6 +72,7 @@ static void assert_contains(struct ab_tag_t *tag, const char *expected);
 static void set_data(struct ab_tag_t *tag, const uint8_t *data, int32_t size, ab_data_format_t format);
 static int32_t put_long_entry(uint8_t *buf, int32_t offset, const char *name, int32_t name_len, uint16_t claimed_len);
 static void assert_data(struct ab_tag_t *tag, const char *expected);
+static int64_t time_udts_json(int32_t num_udts, uint16_t member_udt_id);
 
 
 static void test_tags_json(void **state) {
@@ -585,6 +587,61 @@ static void test_udt_with_a_string_member(void **state) {
 }
 
 
+/* the time to make the @udts JSON of num_udts UDTs, all of whose members have the type member_udt_id. */
+static int64_t time_udts_json(int32_t num_udts, uint16_t member_udt_id) {
+    const int32_t num_members = 100;
+    const int32_t names = UDT_RECORD_HEADER_SIZE + (num_members * UDT_RECORD_MEMBER_SIZE);
+    const int32_t record_size = names + num_members + 4; /* the names are all empty */
+    struct ab_tag_t tag;
+    int64_t start = 0;
+
+    memset(&tag, 0, sizeof(tag));
+    tag.data = (uint8_t *)mem_alloc(num_udts * record_size);
+    assert_non_null(tag.data);
+    tag.size = num_udts * record_size;
+    tag.data_format = AB_DATA_FORMAT_JSON;
+    tag.plc_type = AB_PLC_LGX;
+    tag.elem_type = AB_TYPE_TAG_UDT;
+    tag.all_udts = true;
+
+    for(int32_t i = 0; i < num_udts; i++) {
+        uint8_t *record = tag.data + (i * record_size);
+
+        /* the last one has an ID that a Logix cannot have. */
+        special_put_u32(record, (uint32_t)record_size);
+        special_put_u32(record + UDT_RECORD_ID_OFFSET, (i < num_udts - 1) ? (uint32_t)(i + 1) : 65535);
+        special_put_u16(record + UDT_RECORD_NUM_MEMBERS_OFFSET, (uint16_t)num_members);
+
+        for(int32_t j = 0; j < num_members; j++) {
+            uint8_t *member = record + UDT_RECORD_HEADER_SIZE + (j * UDT_RECORD_MEMBER_SIZE);
+
+            special_put_u16(member, SPECIAL_TYPE_STRUCT | member_udt_id);
+            special_put_u32(member + UDT_RECORD_MEMBER_UDT_ID_OFFSET, member_udt_id);
+        }
+    }
+
+    start = time_ms();
+    assert_int_equal(udt_records_to_json(&tag), PLCTAG_STATUS_OK);
+    start = time_ms() - start;
+
+    mem_free(tag.data);
+
+    return start;
+}
+
+
+/* no other AB tag gets its replies while the JSON is made: a type the PLC does not have must not take longer to look up. */
+static void test_missing_udts_are_not_slow(void **state) {
+    int64_t first_ms = time_udts_json(2000, 1);
+    int64_t missing_ms = time_udts_json(2000, 4090);
+
+    (void)state;
+
+    printf("type in the first UDT %d ms, type not there %d ms\n", (int32_t)first_ms, (int32_t)missing_ms);
+    assert_true(missing_ms < (5 * first_ms) + 50);
+}
+
+
 /* the PLC's own list of its UDTs, in two replies, and lists that cannot be used. */
 static void test_udt_id_list(void **state) {
     struct ab_tag_t tag;
@@ -676,6 +733,7 @@ int main(void) {
         cmocka_unit_test(test_atomic_string_layouts),
         cmocka_unit_test(test_len_and_data_is_a_string),
         cmocka_unit_test(test_udt_with_a_string_member),
+        cmocka_unit_test(test_missing_udts_are_not_slow),
         cmocka_unit_test(test_udt_id_list),
         cmocka_unit_test(test_udt_too_short_for_its_members),
     };

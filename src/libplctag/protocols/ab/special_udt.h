@@ -104,11 +104,18 @@ extern int find_string_udts(ab_tag_p tag);
 extern int check_udt_reply(ab_tag_p tag);
 
 /*
+ * The UDT records from offset to the end of the tag's data, by UDT ID: NULL where there is none.  An ID that a Logix cannot
+ * have is left out.  NULL if there is no memory.  The caller frees it, and it is good only until the tag's data changes.
+ */
+extern const uint8_t **index_udt_records(ab_tag_p tag, int32_t offset);
+
+/*
  * How the string with this type is laid out.  False for anything else, and for a string whose layout is not known.
+ * udts is from index_udt_records(), or NULL if no UDTs were read: only a Logix needs them.
  * is_member is for a member of a UDT, where an Omron or Micro800 string may not be laid out as it is on its own.
  */
-extern bool find_string_layout(ab_tag_p tag, uint16_t type, uint32_t udt_id, uint32_t elem_size, bool is_member,
-                               tag_byte_order_t *layout);
+extern bool find_string_layout(ab_tag_p tag, const uint8_t **udts, uint16_t type, uint32_t udt_id, uint32_t elem_size,
+                               bool is_member, tag_byte_order_t *layout);
 
 /* the lower of best and the ID of type's UDT, if that UDT comes after tag->udt_id and might be a string.  0 is none. */
 extern uint32_t lower_string_udt(ab_tag_p tag, uint16_t type, uint32_t best);

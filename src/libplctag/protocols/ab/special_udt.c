@@ -85,7 +85,7 @@ static bool is_udt_scan(ab_tag_p tag);
 static uint32_t next_udt_id(ab_tag_p tag);
 static int end_udt_read(ab_tag_p tag);
 static bool string_record_layout(const uint8_t *record, tag_byte_order_t *layout);
-static void append_udt(json_buf_t *buf, ab_tag_p tag, const uint8_t *record, int32_t size);
+static void append_udt(json_buf_t *buf, ab_tag_p tag, const uint8_t **udts, const uint8_t *record, int32_t size);
 static int32_t append_udt_name(json_buf_t *buf, const uint8_t *data, int32_t size, int32_t offset);
 static void append_field_count(json_buf_t *buf, const uint8_t *member);
 static int32_t next_string(const uint8_t *data, int32_t size, int32_t offset, int32_t *len);
@@ -976,8 +976,26 @@ extern uint32_t lower_string_udt(ab_tag_p tag, uint16_t type, uint32_t best) {
 }
 
 
-extern bool find_string_layout(ab_tag_p tag, uint16_t type, uint32_t udt_id, uint32_t elem_size, bool is_member,
-                               tag_byte_order_t *layout) {
+extern const uint8_t **index_udt_records(ab_tag_p tag, int32_t offset) {
+    const uint8_t **udts = (const uint8_t **)mem_alloc((MAX_TEMPLATE_ID + 1) * (int32_t)sizeof(*udts));
+
+    if(!udts) { return NULL; }
+
+    while(offset < tag->size) {
+        const uint8_t *record = tag->data + offset;
+        uint32_t udt_id = special_get_u32(record + UDT_RECORD_ID_OFFSET);
+
+        if(udt_id <= MAX_TEMPLATE_ID) { udts[udt_id] = record; }
+
+        offset += (int32_t)special_get_u32(record);
+    }
+
+    return udts;
+}
+
+
+extern bool find_string_layout(ab_tag_p tag, const uint8_t **udts, uint16_t type, uint32_t udt_id, uint32_t elem_size,
+                               bool is_member, tag_byte_order_t *layout) {
     uint16_t code = type & SPECIAL_TYPE_ATOMIC_MASK;
     bool is_struct = (type & SPECIAL_TYPE_STRUCT) != 0;
 
@@ -1000,16 +1018,7 @@ extern bool find_string_layout(ab_tag_p tag, uint16_t type, uint32_t udt_id, uin
         return true;
     }
 
-    /* the records of a @tags read come after the listing, those of @udts after the IDs. */
-    for(int32_t offset = (tag->elem_type == AB_TYPE_TAG_ENTRY) ? tag->string_udts : tag->udt_ids_size; offset < tag->size;) {
-        const uint8_t *record = tag->data + offset;
-
-        if(special_get_u32(record + UDT_RECORD_ID_OFFSET) == udt_id) { return string_record_layout(record, layout); }
-
-        offset += (int32_t)special_get_u32(record);
-    }
-
-    return false;
+    return udts && udt_id <= MAX_TEMPLATE_ID && udts[udt_id] && string_record_layout(udts[udt_id], layout);
 }
 
 
@@ -1387,8 +1396,12 @@ int udt_tag_build_read_fields_request(ab_tag_p tag) {
 extern int udt_records_to_json(ab_tag_p tag) {
     json_buf_t buf = {0};
     int32_t end = (tag->string_udts > 0) ? tag->string_udts : (int32_t)tag->size;
+    const uint8_t **udts = NULL;
 
     if(tag->data_format != AB_DATA_FORMAT_JSON) { return PLCTAG_STATUS_OK; }
+
+    udts = index_udt_records(tag, tag->udt_ids_size);
+    if(!udts) { return PLCTAG_ERR_NO_MEM; }
 
     json_append_text(&buf, tag->all_udts ? "{\"format\":\"libplctag.udts\",\"version\":1,\"udts\":[" : "");
 
@@ -1396,11 +1409,12 @@ extern int udt_records_to_json(ab_tag_p tag) {
         int32_t size = (int32_t)special_get_u32(tag->data + offset);
 
         json_append_text(&buf, (offset > tag->udt_ids_size) ? "," : "");
-        append_udt(&buf, tag, tag->data + offset, size);
+        append_udt(&buf, tag, udts, tag->data + offset, size);
         offset += size;
     }
 
     json_append_text(&buf, tag->all_udts ? "]}" : "");
+    mem_free(udts);
 
     if(buf.rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id, "Unable to encode the UDT as JSON, error %s!",
@@ -1411,7 +1425,7 @@ extern int udt_records_to_json(ab_tag_p tag) {
 }
 
 
-static void append_udt(json_buf_t *buf, ab_tag_p tag, const uint8_t *record, int32_t size) {
+static void append_udt(json_buf_t *buf, ab_tag_p tag, const uint8_t **udts, const uint8_t *record, int32_t size) {
     uint16_t num_members = special_get_u16(record + UDT_RECORD_NUM_MEMBERS_OFFSET);
     int32_t names = UDT_RECORD_HEADER_SIZE + ((int32_t)num_members * UDT_RECORD_MEMBER_SIZE);
 
@@ -1428,7 +1442,7 @@ static void append_udt(json_buf_t *buf, ab_tag_p tag, const uint8_t *record, int
         uint16_t type = special_get_u16(member);
         uint32_t udt_id = special_get_u32(member + UDT_RECORD_MEMBER_UDT_ID_OFFSET);
         tag_byte_order_t layout = {0};
-        bool is_string = find_string_layout(tag, type, udt_id, 0, true, &layout);
+        bool is_string = find_string_layout(tag, udts, type, udt_id, 0, true, &layout);
 
         json_append_text(buf, (i > 0) ? ",{\"name\":" : "{\"name\":");
         names = append_udt_name(buf, record, size, names);
