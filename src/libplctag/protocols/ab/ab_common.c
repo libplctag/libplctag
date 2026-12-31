@@ -576,6 +576,9 @@ int finish_tag_create_unsafe(ab_tag_p tag, attr attribs, bool sized) {
 
     if(rc != PLCTAG_STATUS_OK) { return rc; }
 
+    /* JSON is text: a number or a string layout at some offset means nothing. */
+    tag->raw_bytes_only = (tag->data_format == AB_DATA_FORMAT_JSON);
+
     /* pass the connection requirement on, since the PLC type may have set it. */
     attr_set_int(attribs, "use_connected_msg", tag->use_connected_msg);
 
@@ -667,7 +670,7 @@ static int set_data_format(ab_tag_p tag, attr attribs) {
     if(!format) { return PLCTAG_STATUS_OK; }
 
     if(!is_listing) {
-        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Ignoring data_format: only @tags, @udts and @udt/N tags have it.");
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, 0, "Ignoring data_format: only @tags and @udt/N tags have it.");
         return PLCTAG_STATUS_OK;
     }
 
@@ -1488,7 +1491,7 @@ const attr_def_t ab_attribs[] = {
 
     {.name = "dataformat",
      .type = ATTR_TYPE_STRING,
-     .description = "How a @tags, @udts or @udt/N tag lays out its data: json, or raw, which is binary and deprecated.",
+     .description = "How a @tags or @udt/N tag lays out its data: json, or raw, which is binary and deprecated.",
      .get_bytes = ab_get_data_format,
      .get_bytes_size = ab_get_data_format_size},
 

@@ -363,7 +363,7 @@ LIB_EXPORT int32_t plc_tag_shutdown(void);
 /**
  * @brief Data types, the same for every PLC type.
  *
- * The "data_type" of a tag or a UDT field in the JSON of @tags, @udts and @udt/N is one of these names
+ * The "data_type" of a tag or a UDT field in the JSON of @tags and @udt/N is one of these names
  * without the PLCTAG_TYPE_ prefix, such as "INT32".  The numbers do not change; new types go at the end.
  */
 typedef enum {

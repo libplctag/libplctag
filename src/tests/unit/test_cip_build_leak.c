@@ -36,9 +36,14 @@
  * Known issue 12: a request builder that fails after it got its request must free it.  Each
  * builder error path runs once here; the request's destructor counts the frees.  The builders'
  * file is compiled in with the three session calls they make replaced, so no session is needed.
- * eip_cip.c and the special tag files cannot share a translation unit, so this file builds twice:
- * test_cip_build_leak for eip_cip.c, and test_cip_special_build_leak, with SPECIAL_BUILDERS
- * defined, for special_tags.c and special_udt.c.
+ * eip_cip.c, the special tag files and pccc.c cannot share a translation unit, so this file builds
+ * three times: test_cip_build_leak for eip_cip.c, test_cip_special_build_leak, with SPECIAL_BUILDERS
+ * defined, for special_tags.c and special_udt.c, and test_pccc_bit_write, with PCCC_BUILDERS defined,
+ * for the PLC/5 bit write in pccc.c.
+ *
+ * It also checks that no builder in the first two writes past its request's buffer, for every length
+ * of tag name on every size of connection.  The PLC chooses the connection's size.  And that a bit
+ * write never uses a byte past the tag's data, which can be smaller than the bit's element.
  */
 
 #include "mini_mock.h"
@@ -47,13 +52,22 @@
 #include <stdlib.h>
 
 #define REQUEST_CAPACITY (600)
+#define GUARD_SIZE (1024) /* more than any builder can write past the end here */
+#define GUARD_BYTE (0xA5)
 
 static int32_t requests_freed = 0;
+static int32_t request_capacity = REQUEST_CAPACITY;
+static bool guard_changed = false;
 static int32_t available_payload = REQUEST_CAPACITY;
 static int32_t add_request_rc = PLCTAG_STATUS_OK;
 
 static void test_request_destroy(void *arg) {
-    (void)arg;
+    ab_request_p req = (ab_request_p)arg;
+
+    for(int32_t i = 0; i < GUARD_SIZE; i++) {
+        if(req->data[req->request_capacity + i] != GUARD_BYTE) { guard_changed = true; }
+    }
+
     requests_freed++;
 }
 
@@ -61,12 +75,13 @@ static int test_reuse_request(cip_conn_p session, ab_request_p spare, int tag_id
     (void)session;
     (void)spare;
 
-    *req = (ab_request_p)rc_alloc((int)(sizeof(struct ab_request_t) + REQUEST_CAPACITY), test_request_destroy);
+    *req = (ab_request_p)rc_alloc((int)sizeof(struct ab_request_t) + request_capacity + GUARD_SIZE, test_request_destroy);
     if(!*req) { return PLCTAG_ERR_NO_MEM; }
 
     (*req)->tag_id = tag_id;
     (*req)->data = (uint8_t *)(*req + 1);
-    (*req)->request_capacity = REQUEST_CAPACITY;
+    (*req)->request_capacity = request_capacity;
+    memset((*req)->data + request_capacity, GUARD_BYTE, GUARD_SIZE);
 
     return PLCTAG_STATUS_OK;
 }
@@ -89,6 +104,8 @@ static int test_available_payload(cip_conn_p session) {
 #if defined(SPECIAL_BUILDERS)
 #    include "../../libplctag/protocols/ab/special_tags.c"
 #    include "../../libplctag/protocols/ab/special_udt.c"
+#elif defined(PCCC_BUILDERS)
+#    include "../../libplctag/protocols/ab/pccc.c"
 #else
 #    include "../../libplctag/protocols/ab/eip_cip.c"
 #endif
@@ -125,6 +142,8 @@ static ab_tag_p make_tag(void) {
 }
 
 
+#if !defined(PCCC_BUILDERS)
+
 /* runs one builder on a fresh tag and checks it failed with want_rc and freed its request. */
 static void check_freed(const char *what, int (*build)(ab_tag_p tag), void (*setup)(ab_tag_p tag), int want_rc) {
     ab_tag_p tag = make_tag();
@@ -140,6 +159,7 @@ static void check_freed(const char *what, int (*build)(ab_tag_p tag), void (*set
     assert_int_equal(rc, want_rc);
     assert_null(tag->req);
     assert_int_equal(requests_freed, freed_before + 1);
+    assert_true(!guard_changed);
 
     available_payload = REQUEST_CAPACITY;
     add_request_rc = PLCTAG_STATUS_OK;
@@ -150,6 +170,76 @@ static void check_freed(const char *what, int (*build)(ab_tag_p tag), void (*set
 
 static void tiny_payload(ab_tag_p tag) { (void)tag; available_payload = 4; }
 static void add_fails(ab_tag_p tag) { (void)tag; add_request_rc = PLCTAG_ERR_BAD_STATUS; }
+
+
+#define REQUEST_PREFIX_SIZE (44) /* what session_create_request() adds to the payload */
+#define MAX_TEST_PAYLOAD (400)
+#define MAX_NAME_SIZE (MAX_TAG_NAME - 1) /* the word count and whole words */
+
+/* one symbolic segment that makes the encoded name size bytes long, which is always odd. */
+static void set_name(ab_tag_p tag, int size) {
+    int len = (size == MAX_NAME_SIZE) ? size - 4 : size - 3;
+
+    memset(tag->encoded_name, 0, sizeof(tag->encoded_name));
+    tag->encoded_name[0] = (uint8_t)((size - 1) / 2);
+    tag->encoded_name[1] = 0x91; /* ANSI symbolic segment */
+    tag->encoded_name[2] = (uint8_t)len;
+    memset(&tag->encoded_name[3], 'a', (size_t)len);
+    tag->encoded_name_size = size;
+}
+
+static void any_tag(ab_tag_p tag) { (void)tag; }
+
+
+/*
+ * Builds a request for every length of name and every payload.  The buffer is made for buffer_payload, or for the
+ * payload itself if that is 0: a new Forward Open can change the payload after the buffer was made.
+ */
+static void check_stays_in_buffer(const char *what, int (*build)(ab_tag_p tag), void (*setup)(ab_tag_p tag), int buffer_payload) {
+    printf("%s\n", what);
+
+    for(int name_size = 5; name_size <= MAX_NAME_SIZE; name_size += 2) {
+        int built = 0;
+
+        for(int payload = 0; payload <= MAX_TEST_PAYLOAD; payload++) {
+            ab_tag_p tag = make_tag();
+            int rc = PLCTAG_STATUS_OK;
+
+            setup(tag);
+            set_name(tag, name_size);
+
+            available_payload = payload;
+            request_capacity = (buffer_payload ? buffer_payload : payload) + REQUEST_PREFIX_SIZE;
+
+            rc = build(tag);
+
+            if(rc == PLCTAG_STATUS_OK) {
+                assert_non_null(tag->req);
+                assert_true(tag->req->request_size <= payload);
+                built++;
+                tag->req = rc_dec(tag->req);
+            } else {
+                assert_null(tag->req);
+            }
+
+            if(guard_changed) {
+                printf("  written past the buffer: name of %d bytes, payload of %d bytes\n", name_size, payload);
+            }
+            assert_true(!guard_changed);
+
+            mutex_destroy(&tag->api_mutex);
+            free(tag);
+        }
+
+        /* and what fits is still sent: the longest name leaves room for a request here. */
+        if(!buffer_payload) { assert_true(built > 0); }
+    }
+
+    available_payload = REQUEST_CAPACITY;
+    request_capacity = REQUEST_CAPACITY;
+}
+
+#endif
 
 
 #if defined(SPECIAL_BUILDERS)
@@ -177,12 +267,87 @@ static void test_udt_add_fails(void **state) {
     check_freed("UDT metadata: the session refuses the request", build_udt, add_fails, PLCTAG_ERR_BAD_STATUS);
 }
 
+static void test_listing_stays_in_buffer(void **state) {
+    (void)state;
+    check_stays_in_buffer("tag listing of a program, any name on any connection", build_listing, any_tag, 0);
+    check_stays_in_buffer("tag listing of a program, and the connection grows from 100 bytes", build_listing, any_tag, 100);
+    check_stays_in_buffer("UDT metadata, any connection", build_udt, any_tag, 0);
+}
+
+/* the longest program name needs exactly this much: one byte less is refused, and this much is not. */
+static void test_listing_exact_fit(void **state) {
+    const int listing = 2 + (MAX_NAME_SIZE - 1) + 6 + 10; /* service and path size, name, class and instance, attributes */
+
+    (void)state;
+
+    for(int payload = listing - 1; payload <= listing; payload++) {
+        ab_tag_p tag = make_tag();
+
+        set_name(tag, MAX_NAME_SIZE);
+        available_payload = payload;
+        request_capacity = payload + REQUEST_PREFIX_SIZE;
+
+        assert_int_equal(build_listing(tag), (payload < listing) ? PLCTAG_ERR_TOO_LARGE : PLCTAG_STATUS_OK);
+
+        if(tag->req) { tag->req = rc_dec(tag->req); }
+        mutex_destroy(&tag->api_mutex);
+        free(tag);
+    }
+
+    assert_true(!guard_changed);
+    available_payload = REQUEST_CAPACITY;
+    request_capacity = REQUEST_CAPACITY;
+}
+
 
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_listing_too_large), cmocka_unit_test(test_listing_add_fails),
         cmocka_unit_test(test_udt_too_large),     cmocka_unit_test(test_udt_add_fails),
+        cmocka_unit_test(test_listing_stays_in_buffer), cmocka_unit_test(test_listing_exact_fit),
     };
+
+    return cmocka_run_group_tests(tests, NULL, NULL);
+}
+
+#elif defined(PCCC_BUILDERS)
+
+/* bit 15 of a 2-byte element, as in B3:0/15.  The tag's data is one byte short, then whole. */
+static void test_plc5_bit_past_the_data(void **state) {
+    (void)state;
+
+    for(int size = 0; size <= 2; size++) {
+        struct cip_conn_t *session = (struct cip_conn_t *)calloc(1, sizeof(struct cip_conn_t));
+        ab_tag_p tag = make_tag();
+
+        assert_non_null(session);
+        mutex_init(&session->session_mutex);
+
+        tag->session = session;
+        tag->plc_type = AB_PLC_PLC5;
+        tag->is_bit = 1;
+        tag->bit = 15;
+        tag->elem_size = 2;
+        tag->size = size;
+
+        assert_int_equal(plc5_tag_write_bit_start_unsafe(tag), (size < 2) ? PLCTAG_ERR_OUT_OF_BOUNDS : PLCTAG_STATUS_PENDING);
+        assert_true((tag->req != NULL) == (size == 2));
+        assert_int_equal(tag->write_in_progress, (size == 2));
+
+        if(tag->req) { tag->req = rc_dec(tag->req); }
+        mutex_destroy(&session->session_mutex);
+        mutex_destroy(&tag->api_mutex);
+        free(tag);
+        free(session);
+    }
+
+    assert_int_equal(requests_freed, 1);
+    assert_true(!guard_changed);
+}
+
+
+int main(void) {
+    const struct CMUnitTest tests[] = {cmocka_unit_test(test_plc5_bit_past_the_data)};
 
     return cmocka_run_group_tests(tests, NULL, NULL);
 }
@@ -238,12 +403,119 @@ static void test_bit_write_add_fails(void **state) {
 }
 
 
+static void bit_tag(ab_tag_p tag) { tag->is_bit = 1; }
+static void big_tag(ab_tag_p tag) { tag->elem_count = 100; tag->size = 400; }
+static void omron_tag(ab_tag_p tag) { tag->plc_type = AB_PLC_OMRON_NJNX; tag->data_kind = AB_DATA_ATOMIC; }
+static void omron_big_tag(ab_tag_p tag) { omron_tag(tag); big_tag(tag); }
+static void omron_new_tag(ab_tag_p tag) { omron_tag(tag); tag->data_kind = AB_DATA_NOT_ASKED; }
+
+
+static void test_name_stays_in_buffer(void **state) {
+    (void)state;
+    check_stays_in_buffer("read, any name on any connection", build_read, any_tag, 0);
+    check_stays_in_buffer("read of many elements", build_read, big_tag, 0);
+    check_stays_in_buffer("Omron read", build_read, omron_tag, 0);
+    check_stays_in_buffer("Omron read in segments", build_read, omron_big_tag, 0);
+    check_stays_in_buffer("Omron Get Attributes All", build_read, omron_new_tag, 0);
+    check_stays_in_buffer("write", build_write, any_tag, 0);
+    check_stays_in_buffer("write in fragments", build_write, big_tag, 0);
+    check_stays_in_buffer("Omron write in segments", build_write, omron_big_tag, 0);
+    check_stays_in_buffer("bit write", build_write, bit_tag, 0);
+}
+
+
+static void test_payload_grows_after_buffer(void **state) {
+    (void)state;
+    check_stays_in_buffer("read, and the connection grows from 100 bytes", build_read, any_tag, 100);
+    check_stays_in_buffer("Omron read in segments, and it grows", build_read, omron_big_tag, 100);
+    check_stays_in_buffer("write, and it grows", build_write, any_tag, 100);
+    check_stays_in_buffer("write in fragments, and it grows", build_write, big_tag, 100);
+    check_stays_in_buffer("bit write, and it grows", build_write, bit_tag, 100);
+}
+
+
+/* the longest name needs exactly this much: one byte less is refused, and this much is not. */
+static void test_exact_fit(void **state) {
+    const int fragmented_read = 1 + MAX_NAME_SIZE + 2 + 4; /* service, name, element count, offset */
+
+    (void)state;
+
+    for(int payload = fragmented_read - 1; payload <= fragmented_read; payload++) {
+        ab_tag_p tag = make_tag();
+
+        set_name(tag, MAX_NAME_SIZE);
+        available_payload = payload;
+        request_capacity = payload + REQUEST_PREFIX_SIZE;
+
+        assert_int_equal(build_read(tag), (payload < fragmented_read) ? PLCTAG_ERR_TOO_LARGE : PLCTAG_STATUS_OK);
+
+        if(tag->req) { tag->req = rc_dec(tag->req); }
+        mutex_destroy(&tag->api_mutex);
+        free(tag);
+    }
+
+    assert_true(!guard_changed);
+    available_payload = REQUEST_CAPACITY;
+    request_capacity = REQUEST_CAPACITY;
+}
+
+
+/*
+ * Bit 31 of a DINT, and the tag's data made smaller, by plc_tag_set_size() or by a shorter reply.  Only a tag that still has
+ * the bit's byte can be written.
+ */
+static void test_bit_past_the_data(void **state) {
+    (void)state;
+
+    for(int size = 0; size <= 4; size++) {
+        ab_tag_p tag = make_tag();
+
+        tag->is_bit = 1;
+        tag->bit = 31;
+        tag->size = size;
+
+        assert_int_equal(build_write(tag), (size < 4) ? PLCTAG_ERR_OUT_OF_BOUNDS : PLCTAG_STATUS_OK);
+        assert_true((tag->req != NULL) == (size == 4));
+
+        if(tag->req) { tag->req = rc_dec(tag->req); }
+        mutex_destroy(&tag->api_mutex);
+        free(tag);
+    }
+}
+
+
+/* the two masks are as long as the element, whatever the tag's data was made. */
+static void test_bit_masks_stay_in_buffer(void **state) {
+    ab_tag_p tag = make_tag();
+
+    (void)state;
+
+    tag->is_bit = 1;
+    tag->elem_size = 400;
+    tag->size = 1;
+    available_payload = 100;
+    request_capacity = 100 + REQUEST_PREFIX_SIZE;
+
+    assert_int_equal(build_write(tag), PLCTAG_ERR_TOO_SMALL);
+    assert_null(tag->req);
+    assert_true(!guard_changed);
+
+    available_payload = REQUEST_CAPACITY;
+    request_capacity = REQUEST_CAPACITY;
+    mutex_destroy(&tag->api_mutex);
+    free(tag);
+}
+
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_read_too_large),      cmocka_unit_test(test_read_add_fails),
         cmocka_unit_test(test_write_too_large),     cmocka_unit_test(test_write_no_type),
         cmocka_unit_test(test_write_add_fails),     cmocka_unit_test(test_bit_write_too_large),
         cmocka_unit_test(test_bit_write_too_small), cmocka_unit_test(test_bit_write_add_fails),
+        cmocka_unit_test(test_name_stays_in_buffer), cmocka_unit_test(test_payload_grows_after_buffer),
+        cmocka_unit_test(test_exact_fit),           cmocka_unit_test(test_bit_past_the_data),
+        cmocka_unit_test(test_bit_masks_stay_in_buffer),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

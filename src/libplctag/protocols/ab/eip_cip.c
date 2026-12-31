@@ -136,7 +136,7 @@ static int build_write_request(ab_tag_p tag, int byte_offset);
 static int build_write_bit_request(ab_tag_p tag);
 static int check_read_status(ab_tag_p tag);
 static int check_write_status(ab_tag_p tag);
-static int calculate_write_data_per_packet(ab_tag_p tag);
+static int calculate_write_data_per_packet(ab_tag_p tag, ab_request_p req);
 static bool uses_segments(ab_tag_p tag);
 static bool is_counted_string(ab_tag_p tag);
 static int max_read_data_size(ab_tag_p tag);
@@ -445,6 +445,18 @@ int build_read_request(ab_tag_p tag, int byte_offset) {
         return rc;
     }
 
+    /*
+     * Check before writing anything: the PLC chooses the connection's size, and a long name does not fit a small one.
+     * A read adds at most a data segment and the element count to the service and the name.
+     */
+    if(1 + tag->encoded_name_size + CIP_DATA_SEGMENT_SIZE + (int)sizeof(uint16_le) > req->request_capacity) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "Encoded name of %d bytes does not fit a buffer of %d bytes!",
+               tag->encoded_name_size, req->request_capacity);
+        rc_dec(req); /* the new request is still only ours. */
+        ab_tag_abort_request_unsafe(tag);
+        return PLCTAG_ERR_TOO_LARGE;
+    }
+
     /* the session writes the EIP and CPF framing; this is only the CIP request. */
     data = req->data;
 
@@ -549,6 +561,13 @@ int build_write_bit_request(ab_tag_p tag) {
 
     pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_INFO, tag->tag_id, "Starting.");
 
+    /* the data can be smaller than the bit's element, after plc_tag_set_size() or a shorter reply. */
+    if(tag->bit / 8 >= tag->size) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_WARN, tag->tag_id, "Bit %d is past the end of %d bytes of data!", tag->bit,
+               tag->size);
+        return PLCTAG_ERR_OUT_OF_BOUNDS;
+    }
+
     /* get a request buffer */
     rc = session_reuse_request(tag->session, ab_tag_take_spare_request_unsafe(tag), tag->tag_id, &req);
     if(rc != PLCTAG_STATUS_OK) {
@@ -556,7 +575,7 @@ int build_write_bit_request(ab_tag_p tag) {
         return rc;
     }
 
-    rc = calculate_write_data_per_packet(tag);
+    rc = calculate_write_data_per_packet(tag, req);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_ERROR, tag->tag_id, "Unable to calculate valid write data per packet!.  rc=%s",
                plc_tag_decode_error(rc));
@@ -564,7 +583,7 @@ int build_write_bit_request(ab_tag_p tag) {
         return rc;
     }
 
-    if(tag->write_data_per_packet < (tag->size * 2) + 2) { /* 2 masks plus a count word. */
+    if(tag->write_data_per_packet < (tag->elem_size * 2) + 2) { /* 2 masks plus a count word. */
         pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_ERROR, tag->tag_id, "Insufficient space to write bit masks!");
         rc_dec(req); /* the new request is still only ours. */
         return PLCTAG_ERR_TOO_SMALL;
@@ -706,7 +725,7 @@ int build_write_request(ab_tag_p tag, int byte_offset) {
         return rc;
     }
 
-    rc = calculate_write_data_per_packet(tag);
+    rc = calculate_write_data_per_packet(tag, req);
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_ERROR, tag->tag_id, "Unable to calculate valid write data per packet!.  rc=%s",
                plc_tag_decode_error(rc));
@@ -1185,7 +1204,7 @@ static int check_write_status(ab_tag_p tag) {
 
 
 
-int calculate_write_data_per_packet(ab_tag_p tag) {
+int calculate_write_data_per_packet(ab_tag_p tag, ab_request_p req) {
     int overhead = 0;
     int data_per_packet = 0;
     int available_payload = 0;
@@ -1194,6 +1213,9 @@ int calculate_write_data_per_packet(ab_tag_p tag) {
 
     /* if we are here, then we have all the type data etc. */
     available_payload = session_get_available_cip_payload_space(tag->session);
+
+    /* a new Forward Open can raise the payload after this request's buffer was made. */
+    if(available_payload > req->request_capacity) { available_payload = req->request_capacity; }
 
     if(tag->use_connected_msg) {
         pdebug(DEBUG_MODULE_AB_EIP_CIP, DEBUG_DETAIL, tag->tag_id, "Connected tag.");

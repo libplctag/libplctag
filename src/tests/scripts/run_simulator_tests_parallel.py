@@ -312,22 +312,21 @@ POINT_UDT = (r'\{"format":"libplctag\.udt","version":1,"udt_id":1,"name":"Point"
                   r'\{"name":"y","offset":4,"type":\{"kind":"atomic","code":202,"name":"REAL"\},"data_type":"FLOAT32","is_system":false\},'
                   r'\{"name":"z","offset":8,"type":\{"kind":"atomic","code":195,"name":"INT"\},"data_type":"INT16","is_system":false\}\]\}')
 POINT_UDT_JSON = rf"^JSON: (?={POINT_UDT}$)"
-# no tag uses Unused: @udts has every UDT in the PLC.
-ALL_UDTS_JSON = (r'^JSON: (?=\{"format":"libplctag\.udts","version":1,"udts":\[\{"format":"libplctag\.udt",)'
-                 rf'(?=.*[\[,]{POINT_UDT}[,\]])(?=.*"name":"Unused","instance_size":4,"fields":\[)')
 
 
-def data_format_json_tests(sec, label: str, tag_base: str, tags_pattern: str, udt_pattern: str, udts_pattern: str, **kw) -> None:
-    """@tags, @udt/1 and @udts as JSON.  Each JSON line must parse and match its pattern.  @udts has no other format."""
-    sec.test(f"@udts refuses data_format=raw ({label})",
-             [exe("test_data_format"), f"--tag={tag_base}&name=@udts&data_format=raw", "--expect=PLCTAG_ERR_UNSUPPORTED"],
-             Group.FUNCTIONAL, **kw)
-    for name, attrs, pattern in (("@tags", "&data_format=json", tags_pattern), ("@udt/1", "&data_format=json", udt_pattern),
-                                 ("@udts", "", udts_pattern)):
+def data_format_json_tests(sec, label: str, tag_base: str, tags_pattern: str, udt_pattern: str, **kw) -> None:
+    """@tags and @udt/1 as JSON.  Each JSON line must parse and match its pattern."""
+    for name, pattern in (("@tags", tags_pattern), ("@udt/1", udt_pattern)):
         t = sec.test(f"{name} as JSON ({label})",
-                     [exe("test_data_format"), f"--tag={tag_base}&name={name}{attrs}"], Group.FUNCTIONAL, **kw)
+                     [exe("test_data_format"), f"--tag={tag_base}&name={name}&data_format=json"], Group.FUNCTIONAL, **kw)
         sec.test(f"check: the {name} JSON parses and holds what the PLC has ({label})", None, Group.FUNCTIONAL, depends_on=t.id,
                  ports_needed=0, check=CheckSpec(log_file=t.log_file, pattern=pattern, expected=1, json=True))
+        sec.test(f"{name} as JSON cannot be changed, and only plc_tag_get_raw_bytes gets it ({label})",
+                 [exe("test_set_size_fixed"), f"--tag={tag_base}&name={name}&data_format=json", "--access=raw-bytes-only"],
+                 Group.FUNCTIONAL, **kw)
+    for name in ("@tags", "@udt/1"):
+        sec.test(f"raw {name} cannot be changed, and every getter works ({label})",
+                 [exe("test_set_size_fixed"), f"--tag={tag_base}&name={name}", "--access=read-only"], Group.FUNCTIONAL, **kw)
 
 
 def list_tags_cip_tests(sec, label: str, tag: str, content: str, **kw) -> None:
@@ -339,7 +338,7 @@ def list_tags_cip_tests(sec, label: str, tag: str, content: str, **kw) -> None:
 
 
 def data_format_ignored(sec, label: str, tag: str, **kw) -> None:
-    """A tag other than @tags, @udts or @udt/N is created as if data_format were not there."""
+    """A tag other than @tags or @udt/N is created as if data_format were not there."""
     sec.test(f"data_format ignored: {label}", [exe("test_data_format"), f"--tag={tag}", "--expect=PLCTAG_STATUS_OK"],
              Group.FUNCTIONAL, **kw)
 
@@ -619,7 +618,7 @@ def build_manifest() -> Manifest:
     listing_server = ServerSpec(
         exe_path=exe("ab_server"),
         args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
-                       "--udt=Point:x:DINT,y:REAL,z:INT", f"--udt=Big:{big_members}", "--udt=Unused:u:DINT",
+                       "--udt=Point:x:DINT,y:REAL,z:INT", f"--udt=Big:{big_members}",
                        "--udt=Text10:LEN:DINT,DATA:SINT[10]", "--tag=Texts:Text10[4]",
                        "--tag=TestString:STRING[4]", "--tag=P:Point[1]", "--tag=Pts:Point[5]", "--tag=B:Big[1]",
                        "--tag=Grid:INT[2,3]", "--tag=Bits:BOOL[64]"]
@@ -628,7 +627,7 @@ def build_manifest() -> Manifest:
     )
     # no plc: Identity names it, and the tag strings carry it.
     list_tags_cip_tests(sec, "AB ControlLogix", "protocol=ab-eip&gateway=127.0.0.1:{PORT}&path=1,0",
-                        r'(?=.*"name":"Point","instance_size")(?=.*"name":"Big","instance_size")(?=.*"name":"Unused","instance_size")'
+                        r'(?=.*"name":"Point","instance_size")(?=.*"name":"Big","instance_size")'
                         r'(?=.*"name":"STRING","instance_size")(?=.*&path=1,0&plc=ControlLogix&elem_count=6&name=Grid")'
                         r'(?=.*"name":"Bits","instance_id":\d+,"type":\{"kind":"atomic","code":211,"name":"DWORD"\},"data_type":"BOOL_ARRAY","is_system":false,"elem_size":4,"dims":\[2\])',
                         server=listing_server)
@@ -677,7 +676,7 @@ def build_manifest() -> Manifest:
     data_format_json_tests(sec, "AB ControlLogix", f"{lgx_base}&plc=ControlLogix",
                            r'^JSON: (?=.*\{"name":"Grid","instance_id":\d+,"type":\{"kind":"atomic","code":195,"name":"INT"\},"data_type":"INT16","is_system":false,"elem_size":2,"dims":\[2,3\],"dim_starts":\[0,0\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=1,0&plc=ControlLogix&elem_count=6&name=Grid"\})'
                            r'(?=.*\{"name":"P","instance_id":\d+,"type":\{"kind":"udt","udt_id":1\},"data_type":"UDT","udt_id":1,"is_system":false,"elem_size":12,"dims":\[\],"dim_starts":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=1,0&plc=ControlLogix&elem_count=1&name=P"\})',
-                           POINT_UDT_JSON, ALL_UDTS_JSON, server=listing_server)
+                           POINT_UDT_JSON, server=listing_server)
     # Text10 is a string by its members, LEN and DATA.  Its str_* values make a tag string that writes and reads it.
     text10 = "str_max_capacity=10&str_pad_bytes=2&str_total_length=16"
     strings = sec.test("@tags as JSON finds the strings (AB ControlLogix)",
@@ -711,25 +710,6 @@ def build_manifest() -> Manifest:
         sec.test(f"check: tag_rw2 gave the error for {label}", None, F, depends_on=no_str.id, ports_needed=0,
                  check=CheckSpec(log_file=no_str.log_file, expected=1,
                                  pattern=rf"^ERROR: error {error} getting the string at offset 0!$"))
-    # @udts asks the PLC for its UDT IDs: 81 of them need two replies unconnected, then one definition each.
-    many_udts = ServerSpec(
-        exe_path=exe("ab_server"),
-        args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0", "--tag=D:DINT[1]"]
-                      + [f"--udt=Many{i:02d}:u:DINT" for i in range(80)],
-        startup_wait_s=1,
-    )
-    for label, attrs in (("connected", ""), ("unconnected", "&use_connected_msg=0")):
-        many = sec.test(f"@udts reads the PLC's list of 81 UDTs, {label} (AB ControlLogix)",
-                        [exe("test_data_format"), f"--tag={lgx_base}&plc=ControlLogix{attrs}&name=@udts"], F, server=many_udts)
-        sec.test(f"check: @udts has the first and the last of 81 UDTs, {label} (AB ControlLogix)", None, F, depends_on=many.id,
-                 ports_needed=0, check=CheckSpec(log_file=many.log_file, expected=1, json=True,
-                                                 pattern=r'^JSON: (?=.*"name":"Many00")(?=.*"name":"Many79")(?=.*"udt_id":4046,"name":"STRING")'))
-        sec.test(f"check: @udts tried no ID that is not in the list, {label} (AB ControlLogix)", None, F, depends_on=many.id,
-                 ports_needed=0, check=CheckSpec(log_file=many.server_log_file, expected=0, pattern=r"No template \d+!"))
-    # many is now the unconnected one: its replies are small.
-    sec.test("check: the unconnected list of UDTs took more than one reply (AB ControlLogix)", None, F, depends_on=many.id,
-             ports_needed=0, check=CheckSpec(log_file=many.server_log_file, expected=1, at_least=True,
-                                             pattern=r"Template listing from instance \d+: \d+ templates, more 1"))
     sec.test("@tags as JSON, PLC type from Identity, data_format in capitals (AB ControlLogix)",
               [exe("test_data_format"), f"--tag={lgx_base}&name=@tags&data_format=JSON"], F, server=listing_server)
     lgx_raw = sec.test("@tags with data_format=raw (AB ControlLogix)",
@@ -748,6 +728,12 @@ def build_manifest() -> Manifest:
             ("json on @raw", "plc=ControlLogix&name=@raw&data_format=json"),
             ("json on @connection", "plc=ControlLogix&name=@connection&data_format=json")):
         data_format_ignored(sec, f"{label} (AB ControlLogix)", f"{lgx_base}&{attrs}", server=listing_server)
+    sec.test("@identity cannot be changed, and every getter works (AB ControlLogix)",
+             [exe("test_set_size_fixed"), f"--tag={lgx_base}&plc=ControlLogix&name=@identity", "--access=read-only"], F,
+             server=listing_server)
+    sec.test("getters, setters and plc_tag_set_size are refused on an @connection tag (AB ControlLogix)",
+             [exe("test_set_size_fixed"), f"--tag={lgx_base}&plc=ControlLogix&name=@connection", "--access=raw-bytes-only"], F,
+             server=listing_server)
     # Several raw tags at once so the connection bundles their CIP messages into one
     # Multiple Service Packet, which assembles and splits differently from a lone request.
     # Writing a tag the caller never read: the library has to fetch the type itself and
@@ -1628,7 +1614,7 @@ def build_manifest() -> Manifest:
         exe_path=exe("ab_server"),
         args_template=["--debug", "--plc=Micro800", "--port={PORT}", "--tag=TestDINTArray:DINT[10]",
                         "--tag=VarShort:VSHORTSTRING[4]",
-                        "--udt=Point:x:DINT,y:REAL", "--udt=Unused:u:DINT", "--tag=P:Point[1]", "--tag=Flags:BOOL[16]", "--tag=Flag:BOOL[1]"],
+                        "--udt=Point:x:DINT,y:REAL", "--tag=P:Point[1]", "--tag=Flags:BOOL[16]", "--tag=Flag:BOOL[1]"],
         startup_wait_s=1,
     )
 
@@ -1648,8 +1634,7 @@ def build_manifest() -> Manifest:
                            r'(?=.*\{"name":"TestDINTArray","instance_id":\d+,"type":\{"kind":"atomic","code":196,"name":"DINT"\},"data_type":"INT32","is_system":false,"elem_size":4,"dims":\[10\],"dim_starts":\[0\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&plc=micro800&elem_count=10&name=TestDINTArray"\})',
                            r'^JSON: (?=\{"format":"libplctag\.udt","version":1,"udt_id":1,"name":"Point","instance_size":8,"fields":\['
                            r'\{"name":"x","offset":0,"type":\{"kind":"atomic","code":196,"name":"DINT"\},"data_type":"INT32","is_system":false\},'
-                           r'\{"name":"y","offset":4,"type":\{"kind":"atomic","code":202,"name":"REAL"\},"data_type":"FLOAT32","is_system":false\}\]\}$)',
-                           r'^JSON: (?=\{"format":"libplctag\.udts","version":1,)(?=.*"name":"Point",)(?=.*"name":"Unused",)')
+                           r'\{"name":"y","offset":4,"type":\{"kind":"atomic","code":202,"name":"REAL"\},"data_type":"FLOAT32","is_system":false\}\]\}$)')
     sec.test("identity, Micro800, connected",
               [exe("get_identity"), "--tag=protocol=ab_eip&gateway=127.0.0.1:{PORT}&plc=micro800&name=@identity&debug=3"], F)
     sec.test("basic Micro800 read/write",
@@ -1702,7 +1687,7 @@ def build_manifest() -> Manifest:
         exe_path=exe("ab_server"),
         args_template=["--debug", "--plc=Omron", "--port={PORT}", "--tag=TestDINTArray:DINT[10]",
                         "--tag=TestString:STRING[4]",
-                        "--udt=Point:x:DINT,y:REAL,z:INT", "--udt=Unused:u:DINT", "--tag=P1:Point[1]", "--tag=_SysFlag:DINT[1]"],
+                        "--udt=Point:x:DINT,y:REAL,z:INT", "--tag=P1:Point[1]", "--tag=_SysFlag:DINT[1]"],
         startup_wait_s=1,
     )
     ogw = "127.0.0.1:{PORT}"
@@ -1851,7 +1836,7 @@ def build_manifest() -> Manifest:
     data_format_json_tests(sec, "Omron", f"protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx",
                            r'^JSON: (?=.*\{"name":"P1","instance_id":\d+,"type":\{"kind":"udt","udt_id":1\},"data_type":"UDT","udt_id":1,"is_system":false,"elem_size":12,"dims":\[\],"dim_starts":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=18,127\.0\.0\.1&plc=omron-njnx&elem_count=1&name=P1"\})'
                            r'(?=.*\{"name":"_SysFlag","instance_id":\d+,"type":\{"kind":"system","code":196,"name":"DINT"\},"data_type":"INT32","is_system":true,"elem_size":4,"dims":\[\],"dim_starts":\[\],"tag_string":"protocol=ab-eip&gateway=127\.0\.0\.1:\d+&path=18,127\.0\.0\.1&plc=omron-njnx&elem_count=1&name=_SysFlag"\})',
-                           POINT_UDT_JSON, ALL_UDTS_JSON)
+                           POINT_UDT_JSON)
     data_format_ignored(sec, "json on a data tag (Omron)",
                         f"protocol=ab-eip&gateway={ogw}&path=18,127.0.0.1&plc=omron-njnx&name=TestDINTArray&data_format=json")
 
@@ -2348,6 +2333,9 @@ def build_manifest() -> Manifest:
                                 startup_wait_s=1))
     sec.test("plc_tag_set_size is refused on a Modbus tag",
               [exe("test_set_size_fixed"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10"], F)
+    sec.test("getters, setters and plc_tag_set_size are refused on an @connection tag (Modbus)",
+              [exe("test_set_size_fixed"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&name=@connection",
+               "--access=raw-bytes-only"], F)
     sec.test("auto-destroy idle tags (Modbus)",
               [exe("test_auto_destroy"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=2&name=hr10"], T)
     sec.test("find_or_create_tag finds or creates a shared tag (Modbus)",

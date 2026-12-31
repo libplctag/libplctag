@@ -139,6 +139,8 @@ static int inherit_byte_order(plc_tag_p tag, plc_tag_p src_tag);
 static int set_tag_byte_order(plc_tag_p tag, attr attribs);
 static int check_byte_order_str(const char *byte_order, int length, int32_t tag_id);
 static plctag_error_code_t check_attrib_name(int32_t id, const char *attrib_name);
+static plctag_error_code_t check_can_get_unsafe(plc_tag_p tag);
+static plctag_error_code_t check_can_set_unsafe(plc_tag_p tag);
 static int32_t check_string_access_unsafe(plc_tag_p tag, int string_start_offset);
 static int32_t check_raw_bytes_access_unsafe(plc_tag_p tag, int offset, int count);
 /*
@@ -3176,6 +3178,8 @@ static int plc_tag_get_bit_impl(plc_tag_p tag, int offset_bit) {
     pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, tag->tag_id, "Starting.");
 
     do {
+        if((res = check_can_get_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Tag has no data!");
             tag->status = PLCTAG_ERR_NO_DATA;
@@ -3250,6 +3254,8 @@ static int plc_tag_set_bit_impl(plc_tag_p tag, int offset_bit, int val) {
     pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, tag->tag_id, "Starting.");
 
     do {
+        if((res = check_can_set_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Tag has no data!");
             tag->status = PLCTAG_ERR_NO_DATA;
@@ -3324,6 +3330,8 @@ LIB_EXPORT uint64_t plc_tag_get_uint64(int32_t id, int offset) {
     }
 
     critical_block(&tag->api_mutex) {
+        if(check_can_get_unsafe(tag) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3376,6 +3384,8 @@ LIB_EXPORT int plc_tag_set_uint64(int32_t id, int offset, uint64_t val) {
     }
 
     critical_block(&tag->api_mutex) {
+        if((rc = check_can_set_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3432,6 +3442,8 @@ LIB_EXPORT int64_t plc_tag_get_int64(int32_t id, int offset) {
     }
 
     critical_block(&tag->api_mutex) {
+        if(check_can_get_unsafe(tag) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3484,6 +3496,8 @@ LIB_EXPORT int plc_tag_set_int64(int32_t id, int offset, int64_t ival) {
     }
 
     critical_block(&tag->api_mutex) {
+        if((rc = check_can_set_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3538,6 +3552,8 @@ LIB_EXPORT uint32_t plc_tag_get_uint32(int32_t id, int offset) {
     }
 
     critical_block(&tag->api_mutex) {
+        if(check_can_get_unsafe(tag) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3584,6 +3600,8 @@ LIB_EXPORT int plc_tag_set_uint32(int32_t id, int offset, uint32_t val) {
     }
 
     critical_block(&tag->api_mutex) {
+        if((rc = check_can_set_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3635,6 +3653,8 @@ LIB_EXPORT int32_t plc_tag_get_int32(int32_t id, int offset) {
     }
 
     critical_block(&tag->api_mutex) {
+        if(check_can_get_unsafe(tag) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3682,6 +3702,8 @@ LIB_EXPORT int plc_tag_set_int32(int32_t id, int offset, int32_t ival) {
     }
 
     critical_block(&tag->api_mutex) {
+        if((rc = check_can_set_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3733,6 +3755,8 @@ LIB_EXPORT uint16_t plc_tag_get_uint16(int32_t id, int offset) {
     }
 
     critical_block(&tag->api_mutex) {
+        if(check_can_get_unsafe(tag) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3779,6 +3803,8 @@ LIB_EXPORT int plc_tag_set_uint16(int32_t id, int offset, uint16_t val) {
     }
 
     critical_block(&tag->api_mutex) {
+        if((rc = check_can_set_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3829,6 +3855,8 @@ LIB_EXPORT int16_t plc_tag_get_int16(int32_t id, int offset) {
     }
 
     critical_block(&tag->api_mutex) {
+        if(check_can_get_unsafe(tag) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3875,6 +3903,8 @@ LIB_EXPORT int plc_tag_set_int16(int32_t id, int offset, int16_t ival) {
     }
 
     critical_block(&tag->api_mutex) {
+        if((rc = check_can_set_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3925,6 +3955,8 @@ LIB_EXPORT uint8_t plc_tag_get_uint8(int32_t id, int offset) {
     }
 
     critical_block(&tag->api_mutex) {
+        if(check_can_get_unsafe(tag) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -3969,6 +4001,8 @@ LIB_EXPORT int plc_tag_set_uint8(int32_t id, int offset, uint8_t val) {
     }
 
     critical_block(&tag->api_mutex) {
+        if((rc = check_can_set_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -4018,6 +4052,8 @@ LIB_EXPORT int8_t plc_tag_get_int8(int32_t id, int offset) {
     }
 
     critical_block(&tag->api_mutex) {
+        if(check_can_get_unsafe(tag) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -4063,6 +4099,8 @@ LIB_EXPORT int plc_tag_set_int8(int32_t id, int offset, int8_t ival) {
     }
 
     critical_block(&tag->api_mutex) {
+        if((rc = check_can_set_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -4111,6 +4149,8 @@ LIB_EXPORT double plc_tag_get_float64(int32_t id, int offset) {
     }
 
     critical_block(&tag->api_mutex) {
+        if(check_can_get_unsafe(tag) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -4167,6 +4207,8 @@ LIB_EXPORT int plc_tag_set_float64(int32_t id, int offset, double fval) {
     }
 
     critical_block(&tag->api_mutex) {
+        if((rc = check_can_set_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -4226,6 +4268,8 @@ LIB_EXPORT float plc_tag_get_float32(int32_t id, int offset) {
     }
 
     critical_block(&tag->api_mutex) {
+        if(check_can_get_unsafe(tag) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -4278,6 +4322,8 @@ LIB_EXPORT int plc_tag_set_float32(int32_t id, int offset, float fval) {
     }
 
     critical_block(&tag->api_mutex) {
+        if((rc = check_can_set_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+
         /* is there data? */
         if(!tag->data) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, id, "Tag has no data!");
@@ -4321,12 +4367,40 @@ LIB_EXPORT int plc_tag_set_float32(int32_t id, int offset, float fval) {
 }
 
 
+/* Do the getters other than plc_tag_get_raw_bytes() work on this tag?  Caller holds api_mutex.  Sets tag->status on failure. */
+static plctag_error_code_t check_can_get_unsafe(plc_tag_p tag) {
+    if(!tag->raw_bytes_only) { return PLCTAG_STATUS_OK; }
+
+    pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Only plc_tag_get_raw_bytes() can get data from this tag!");
+    tag->status = (int8_t)PLCTAG_ERR_UNSUPPORTED;
+
+    return PLCTAG_ERR_UNSUPPORTED;
+}
+
+
+/*
+ * Can the application change the tag's data or its size?  Not on a tag without writes: only the PLC and the
+ * library fill its data, and the library trusts the lengths it keeps in there between the packets of a read.
+ * Caller holds api_mutex.  Sets tag->status on failure.
+ */
+static plctag_error_code_t check_can_set_unsafe(plc_tag_p tag) {
+    if(tag->vtable && tag->vtable->write) { return PLCTAG_STATUS_OK; }
+
+    pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "The data of a tag without writes cannot be changed!");
+    tag->status = (int8_t)PLCTAG_ERR_UNSUPPORTED;
+
+    return PLCTAG_ERR_UNSUPPORTED;
+}
+
+
 /*
  * Can the tag's buffer hold strings right now, and is the offset inside it?  Caller holds
  * api_mutex.  Sets tag->status on failure.
  */
 int32_t check_string_access_unsafe(plc_tag_p tag, int string_start_offset) {
     int32_t rc = PLCTAG_STATUS_OK;
+
+    if((rc = check_can_get_unsafe(tag)) != PLCTAG_STATUS_OK) { return rc; }
 
     if(!tag->byte_order || !tag->byte_order->str_is_defined) {
         pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Tag has no definitions for strings!");
@@ -4463,6 +4537,8 @@ LIB_EXPORT int plc_tag_set_string(int32_t tag_id, int string_start_offset, const
     critical_block(&tag->api_mutex) {
         int old_string_size_in_buffer = 0;
         int new_string_size_in_buffer = 0;
+
+        if((rc = check_can_set_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
 
         if((rc = check_string_access_unsafe(tag, string_start_offset)) != PLCTAG_STATUS_OK) { break; }
 
@@ -4806,6 +4882,8 @@ LIB_EXPORT int plc_tag_set_raw_bytes(int32_t id, int offset, uint8_t *buffer, in
     }
 
     critical_block(&tag->api_mutex) {
+        if((rc = check_can_set_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
+
         if((rc = check_raw_bytes_access_unsafe(tag, offset, buffer_size)) == PLCTAG_STATUS_OK) {
             if(tag->auto_sync_write_ms > 0) { tag_set_dirty(tag); }
 
@@ -5724,6 +5802,8 @@ int resize_tag_buffer_unsafe(plc_tag_p tag, int new_size) {
 
     do {
         uint8_t *new_data = NULL;
+
+        if((rc = check_can_set_unsafe(tag)) != PLCTAG_STATUS_OK) { break; }
 
         if(tag->data_is_fixed) {
             pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "This tag's data buffer cannot be resized!");

@@ -156,6 +156,7 @@ extern plc_tag_p ab_connection_tag_create(attr attribs,
 
     /* set the vtable to the device tag vtable. */
     tag->vtable = &connection_tag_vtable;
+    tag->raw_bytes_only = true;
 
     /* set up the generic parts. */
     int32_t rc = plc_tag_generic_init_tag((plc_tag_p)tag, attribs, tag_callback_func, userdata);
@@ -167,7 +168,7 @@ extern plc_tag_p ab_connection_tag_create(attr attribs,
     }
 
     if(attr_get_str(attribs, "data_format", NULL)) {
-        pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_WARN, 0, "Ignoring data_format: only @tags, @udts and @udt/N tags have it.");
+        pdebug(DEBUG_MODULE_AB_CONNECTION, DEBUG_WARN, 0, "Ignoring data_format: only @tags and @udt/N tags have it.");
     }
 
     /* get a session */

@@ -782,9 +782,6 @@ def build_logix_matrix() -> list[Test]:
         # data_format=json: two reads agree, the JSON has no zero byte, one entry per elem_count.
         tests.append(test(f"{target.label}: tag listing as JSON",
                           [exe("test_data_format"), f"--tag={base}&name=@tags&data_format=json"]))
-        # debug=2: the library leaves out a UDT that it cannot use, with only a warning.
-        tests.append(test(f"{target.label}: all UDTs as JSON", [exe("test_data_format"), f"--tag={base}&name=@udts&debug=2"],
-                          forbid="Skipping UDT"))
         # AXIS_SERVO_DRIVE has a definition of 5 to 11 kB, so it comes in many pieces.
         tests.append(test(f"{target.label}: long UDT definition over a 128-byte connection",
                           [exe("test_small_connection"), f"--tag={base}", "--udt=4039", "--conn-size=128"]))

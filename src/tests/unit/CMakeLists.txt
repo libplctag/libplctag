@@ -141,6 +141,20 @@ target_include_directories(test_cip_special_build_leak PRIVATE
 
 target_link_libraries(test_cip_special_build_leak PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
 
+# the same source for the PLC/5 bit write in pccc.c.
+add_executable(test_pccc_bit_write test_cip_build_leak.c)
+
+target_compile_definitions(test_pccc_bit_write PRIVATE PCCC_BUILDERS)
+
+target_include_directories(test_pccc_bit_write PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag/modules
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
+    ${PLATFORM_SHIM_PATH}
+)
+
+target_link_libraries(test_pccc_bit_write PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
+
 # test_bounded_copy: the structural bounds on mem_copy_bounded() and the PCCC encode_data().
 # Pure computation over small heap buffers, so the sanitizer build is the real check -- no PLC.
 add_executable(test_bounded_copy test_bounded_copy.c)
@@ -494,6 +508,7 @@ add_test(NAME unit_test_bounded_copy COMMAND test_bounded_copy)
 add_test(NAME unit_test_conn_path_fc COMMAND test_conn_path_fc)
 add_test(NAME unit_test_cip_build_leak COMMAND test_cip_build_leak)
 add_test(NAME unit_test_cip_special_build_leak COMMAND test_cip_special_build_leak)
+add_test(NAME unit_test_pccc_bit_write COMMAND test_pccc_bit_write)
 add_test(NAME unit_test_backoff COMMAND test_backoff)
 add_test(NAME unit_test_byte_slice COMMAND test_byte_slice)
 add_test(NAME unit_test_byte_buffer COMMAND test_byte_buffer)

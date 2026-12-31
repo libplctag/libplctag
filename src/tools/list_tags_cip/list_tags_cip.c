@@ -38,12 +38,12 @@
  *     list_tags_cip --tag="protocol=ab-eip&gateway=10.1.2.3&path=1,0"
  *
  * The tag string needs only the gateway and path; the library identifies the PLC.  The tool reads
- * @tags and then @udts, every UDT in the PLC whether a tag uses it or not, both with data_format=json,
- * and prints
+ * @tags and then @udt/N for every UDT the tags and other UDTs use, all with data_format=json, and
+ * prints
  *
  *     {"format":"libplctag.listing","version":1,"tags":{...@tags...},"udts":[{...@udt/N...},...]}
  *
- * If the UDTs cannot be read, "udts" is empty and a warning goes to stderr; some Micro800s cannot list them.
+ * A UDT that cannot be read is left out with a warning on stderr; some Micro800s cannot list them.
  */
 
 #include "compat_utils.h"
@@ -54,31 +54,37 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define REQUIRED_VERSION 2, 7, 5
+#define REQUIRED_VERSION 2, 7, 3
 #define CREATE_TIMEOUT_MS (20000)
 
-/* a Rockwell PLC that does not list its UDTs is asked about each of 4095 possible ones. */
+/* a listing as JSON also reads the UDTs that can be strings. */
 #define READ_TIMEOUT_MS (300000)
 #define TAG_STRING_SIZE (512)
 
-/* the member of the @udts JSON that has the UDTs, up to the end of the document. */
-#define UDTS_MARKER "\"udts\":"
+/* UDT ids are 12 bits on Logix and 16 on Omron. */
+#define MAX_UDTS (65536)
+
+/* how the library writes a non-system structure type; see special_common.c. */
+#define UDT_ID_MARKER "\"kind\":\"udt\",\"udt_id\":"
 
 static void usage(void);
 static const char *tag_arg(int argc, char **argv);
 static bool has_attribute(const char *tag_string, const char *name);
 static char *read_json(const char *base, const char *name, int32_t *rc_out);
+static void queue_udt_ids(const char *json, bool *seen, uint16_t *queue, int32_t *queue_len);
 
 
 int main(int argc, char **argv) {
+    static bool seen[MAX_UDTS];
+    static uint16_t queue[MAX_UDTS];
+    int32_t queue_len = 0;
+    int32_t printed = 0;
     int32_t rc = PLCTAG_STATUS_OK;
     const char *base = tag_arg(argc, argv);
     char *tags_json = NULL;
-    char *udts_json = NULL;
-    const char *udts = NULL;
 
     if(plc_tag_check_lib_version(REQUIRED_VERSION) != PLCTAG_STATUS_OK) {
-        fprintf(stderr, "ERROR: library version 2.7.5 or later is required!\n");
+        fprintf(stderr, "ERROR: library version 2.7.3 or later is required!\n");
         return 1;
     }
 
@@ -95,19 +101,32 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    udts_json = read_json(base, "@udts", &rc);
-    if(udts_json) { udts = strstr(udts_json, UDTS_MARKER); }
+    queue_udt_ids(tags_json, seen, queue, &queue_len);
 
-    if(!udts) {
-        fprintf(stderr, "WARN: unable to read @udts, error %s; the UDTs are left out.\n", plc_tag_decode_error(rc));
-        udts = UDTS_MARKER "[]}";
+    printf("{\"format\":\"libplctag.listing\",\"version\":1,\"tags\":%s,\"udts\":[", tags_json);
+    free(tags_json);
+
+    /* reading a UDT can queue the UDTs it holds. */
+    for(int32_t i = 0; i < queue_len; i++) {
+        char name[32];
+        char *udt_json = NULL;
+
+        compat_snprintf(name, sizeof(name), "@udt/%u", (unsigned int)queue[i]);
+
+        udt_json = read_json(base, name, &rc);
+        if(!udt_json) {
+            fprintf(stderr, "WARN: unable to read %s, error %s; it is left out.\n", name, plc_tag_decode_error(rc));
+            continue;
+        }
+
+        queue_udt_ids(udt_json, seen, queue, &queue_len);
+
+        printf("%s%s", (printed > 0) ? "," : "", udt_json);
+        printed++;
+        free(udt_json);
     }
 
-    /* the end of the @udts document ends this one too. */
-    printf("{\"format\":\"libplctag.listing\",\"version\":1,\"tags\":%s,%s\n", tags_json, udts);
-
-    free(tags_json);
-    free(udts_json);
+    printf("]}\n");
 
     return 0;
 }
@@ -189,4 +208,22 @@ static char *read_json(const char *base, const char *name, int32_t *rc_out) {
     plc_tag_destroy(tag);
 
     return json;
+}
+
+
+/* queue every UDT id in the JSON that is not queued yet.  System structures are not UDTs. */
+static void queue_udt_ids(const char *json, bool *seen, uint16_t *queue, int32_t *queue_len) {
+    const char *cur = strstr(json, UDT_ID_MARKER);
+
+    while(cur) {
+        unsigned long id = strtoul(cur + strlen(UDT_ID_MARKER), NULL, 10);
+
+        if(id < MAX_UDTS && !seen[id]) {
+            seen[id] = true;
+            queue[*queue_len] = (uint16_t)id;
+            (*queue_len)++;
+        }
+
+        cur = strstr(cur + 1, UDT_ID_MARKER);
+    }
 }

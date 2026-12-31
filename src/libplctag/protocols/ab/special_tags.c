@@ -152,6 +152,7 @@ static int32_t entry_size(const uint8_t *entry);
 static int32_t checked_entry_size(const uint8_t *data, int32_t size, int32_t offset);
 static int32_t parse_entry(const uint8_t *data, int32_t size, int32_t offset, special_tag_entry_t *entry);
 static void append_dims(json_buf_t *buf, const uint32_t *dims, uint16_t num_dims);
+static bool fits_tag_string(const uint8_t *name, int32_t name_len);
 
 
 /* each listing entry: instance (4), type (2), element size (2), three dimensions (4 each), name length (2), name. */
@@ -160,6 +161,8 @@ static void append_dims(json_buf_t *buf, const uint32_t *dims, uint16_t num_dims
 #define ENTRY_ELEM_SIZE_OFFSET (6)
 #define ENTRY_DIMS_OFFSET (8)
 #define ENTRY_NAME_LEN_OFFSET (20)
+/* what the listing request adds to the encoded name: service, path size, class and instance, and the four attributes. */
+#define LISTING_REQUEST_FIXED_SIZE (18)
 #define TYPE_BIT_SHIFT (8)
 #define TYPE_BIT_MASK ((uint16_t)0x7)
 
@@ -644,6 +647,15 @@ int listing_tag_build_read_request(ab_tag_p tag) {
         return rc;
     }
 
+    /* a program's name can be longer than the buffer: the PLC chooses the connection's size. */
+    if(LISTING_REQUEST_FIXED_SIZE + tag->encoded_name_size > req->request_capacity) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
+               "Encoded name of %d bytes does not fit a buffer of %d bytes!", tag->encoded_name_size, req->request_capacity);
+        rc_dec(req); /* the new request is still only ours. */
+        ab_tag_abort_request_unsafe(tag);
+        return PLCTAG_ERR_TOO_LARGE;
+    }
+
     /* point the request struct at the buffer */
 
     /* point to the end of the struct */
@@ -992,7 +1004,8 @@ extern int special_tags_set_tag_string_base(ab_tag_p tag, attr attribs) {
  * With data_format=json, rewrite a finished listing as
  * {"format":"libplctag.tags","version":1,"tags":[{"name":...,"instance_id":...,"type":{...},
  * "data_type":...,"elem_size":...,"dims":[...],"dim_starts":[...],"tag_string":...},...]}.  elem_count stays the
- * number of entries.  dim_starts is the first index of each dimension, always 0 on Logix.
+ * number of entries.  dim_starts is the first index of each dimension, always 0 on Logix.  tag_string is null for a name
+ * that cannot be put in one.
  */
 extern int special_tags_to_json(ab_tag_p tag) {
     json_buf_t buf = {0};
@@ -1071,6 +1084,14 @@ extern void special_tags_json_append(json_buf_t *buf, ab_tag_p tag, const specia
     append_dims(buf, entry->dims, entry->num_dims);
     json_append_text(buf, ",\"dim_starts\":");
     append_dims(buf, entry->dim_starts, entry->num_dims);
+
+    if(!fits_tag_string(entry->name, entry->name_len)) {
+        pdebug(DEBUG_MODULE_AB_EIP_CIP_SPECIAL, DEBUG_WARN, tag->tag_id,
+               "The name of the tag with instance ID %" PRIu32 " cannot go in a tag string!", entry->instance_id);
+        json_append_text(buf, ",\"tag_string\":null}");
+        return;
+    }
+
     json_append_text(buf, ",\"tag_string\":\"");
     json_append_escaped(buf, (const uint8_t *)tag->tag_string_base, str_length(tag->tag_string_base));
 
@@ -1145,4 +1166,17 @@ static void append_dims(json_buf_t *buf, const uint32_t *dims, uint16_t num_dims
     }
 
     json_append_text(buf, "]");
+}
+
+
+/*
+ * A tag string has no escaping, and the last value of an attribute wins.  A name from the PLC with a & in it could so set any
+ * attribute, the gateway too, and one with a zero byte could name another tag.
+ */
+static bool fits_tag_string(const uint8_t *name, int32_t name_len) {
+    for(int32_t i = 0; i < name_len; i++) {
+        if(name[i] == '&' || name[i] < ' ') { return false; }
+    }
+
+    return true;
 }

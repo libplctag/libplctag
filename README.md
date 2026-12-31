@@ -100,7 +100,7 @@ Thanks to our $25+/month sponsors:
   - read/write 8, 16, 32, and 64-bit signed and unsigned integers.
   - read/write single bits/booleans.
   - read/write 32-bit and 64-bit IEEE format (little endian) floating point.
-  - raw support for user-defined structures (you need to pull out the data piece by piece).  UDT definitions can be read as JSON with `@udts` (all of them) or `@udt/N`, which also has raw data (deprecated).
+  - raw support for user-defined structures (you need to pull out the data piece by piece).  UDT definitions can be read as JSON with `@udt/N`, which also has raw data (deprecated).
   - read/write arrays of the above.
   - multiple-request support per packet.
   - packet size negotiation with newer firmware (version 20+) and hardware.

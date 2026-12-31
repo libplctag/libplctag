@@ -32,16 +32,16 @@
  ***************************************************************************/
 
 /*
- * data_format on @tags, @udts and @udt/N.
+ * data_format on @tags and @udt/N.
  *
  * Without --expect: create the tag, read it twice, and check that both reads agree on the size,
  * the bytes and elem_count.  It prints the data_format attribute and, for json, the data on one
- * line after "JSON: " for the test runner to parse.  For a json @tags or @udts read, elem_count must
- * be the number of entries.
+ * line after "JSON: " for the test runner to parse.  For a json @tags read, elem_count must be
+ * the number of entries.
  *
  * With --expect=<error name>, e.g. --expect=PLCTAG_ERR_BAD_PARAM, the create must fail with
  * that error.  With --expect=PLCTAG_STATUS_OK the create must succeed, and the tag is not read: a
- * tag other than @tags, @udts or @udt/N ignores data_format.
+ * tag other than @tags or @udt/N ignores data_format.
  *
  * Usage: test_data_format --tag=<attribs> [--expect=<error name>]
  */
@@ -55,22 +55,18 @@
 #include <string.h>
 
 
-#define REQUIRED_VERSION 2, 7, 5
-
-/* @udts asks a Logix PLC about each of 4095 possible UDTs. */
+#define REQUIRED_VERSION 2, 7, 3
+/* a listing as JSON also reads the UDTs that can be strings. */
 #define DATA_TIMEOUT_MS (120000)
 #define FORMAT_NAME_SIZE (16)
 #define TAGS_JSON_PREFIX "{\"format\":\"libplctag.tags\""
 #define TAGS_JSON_ENTRY "\"instance_id\":"
-#define UDTS_JSON_PREFIX "{\"format\":\"libplctag.udts\""
-#define UDTS_JSON_ENTRY "{\"format\":\"libplctag.udt\""
 
 
 static int32_t check_create(const char *tag_attribs, const char *expect);
 static int32_t check_reads(const char *tag_attribs);
 static bool read_data(int32_t tag, int32_t *size, int32_t *elem_count, uint8_t **data);
 static bool check_json(const uint8_t *data, int32_t size, int32_t elem_count);
-static bool check_entries(const uint8_t *data, int32_t size, const char *prefix, const char *entry, int32_t elem_count);
 static int32_t count_text(const uint8_t *data, int32_t size, const char *text);
 
 
@@ -192,8 +188,11 @@ static bool read_data(int32_t tag, int32_t *size, int32_t *elem_count, uint8_t *
 }
 
 
-/* print the JSON on one line; it has no zero byte, and a @tags or @udts listing has elem_count entries. */
+/* print the JSON on one line; it has no zero byte, and a @tags listing has elem_count entries. */
 static bool check_json(const uint8_t *data, int32_t size, int32_t elem_count) {
+    bool is_tags = (size >= (int32_t)strlen(TAGS_JSON_PREFIX) && memcmp(data, TAGS_JSON_PREFIX, strlen(TAGS_JSON_PREFIX)) == 0);
+    int32_t entries = count_text(data, size, TAGS_JSON_ENTRY);
+
     fprintf(stderr, "JSON: ");
     fwrite(data, 1, (size_t)size, stderr);
     fprintf(stderr, "\n");
@@ -203,20 +202,12 @@ static bool check_json(const uint8_t *data, int32_t size, int32_t elem_count) {
         return false;
     }
 
-    return check_entries(data, size, TAGS_JSON_PREFIX, TAGS_JSON_ENTRY, elem_count)
-           && check_entries(data, size, UDTS_JSON_PREFIX, UDTS_JSON_ENTRY, elem_count);
-}
+    if(is_tags && entries != elem_count) {
+        fprintf(stderr, "FAIL: the listing has %" PRId32 " entries but elem_count is %" PRId32 ".\n", entries, elem_count);
+        return false;
+    }
 
-
-/* JSON that starts with prefix has elem_count entries; any other is not checked. */
-static bool check_entries(const uint8_t *data, int32_t size, const char *prefix, const char *entry, int32_t elem_count) {
-    int32_t entries = count_text(data, size, entry);
-
-    if(size < (int32_t)strlen(prefix) || memcmp(data, prefix, strlen(prefix)) != 0 || entries == elem_count) { return true; }
-
-    fprintf(stderr, "FAIL: the listing has %" PRId32 " entries but elem_count is %" PRId32 ".\n", entries, elem_count);
-
-    return false;
+    return true;
 }
 
 

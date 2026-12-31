@@ -96,7 +96,7 @@ static void test_tags_json(void **state) {
     assert_int_equal(special_tags_to_json(&tag), PLCTAG_STATUS_OK);
     assert_data(&tag, "{\"format\":\"libplctag.tags\",\"version\":1,\"tags\":["
                       "{\"name\":\"a\\\"b\\\\\\u0001\",\"instance_id\":7,\"type\":{\"kind\":\"atomic\",\"code\":196,\"name\":\"DINT\"},\"data_type\":\"INT32\",\"is_system\":false,\"elem_size\":4,\"dims\":[],\"dim_starts\":[],"
-                      "\"tag_string\":\"p=1&g=\\\"x&elem_count=1&name=a\\\"b\\\\\\u0001\"},"
+                      "\"tag_string\":null},"
                       "{\"name\":\"Arr\",\"instance_id\":8,\"type\":{\"kind\":\"atomic\",\"code\":195,\"name\":\"INT\"},\"data_type\":\"INT16\",\"is_system\":false,\"elem_size\":2,\"dims\":[2,3],\"dim_starts\":[0,0],"
                       "\"tag_string\":\"p=1&g=\\\"x&elem_count=6&name=Arr\"},"
                       "{\"name\":\"Sys\",\"instance_id\":9,\"type\":{\"kind\":\"system\",\"udt_id\":4046},\"data_type\":\"STRING\",\"udt_id\":4046,\"is_system\":true,\"string\":{\"str_is_counted\":1,\"str_count_word_bytes\":4,\"str_is_fixed_length\":1,\"str_is_zero_terminated\":0,\"str_is_byte_swapped\":0,\"str_max_capacity\":82,\"str_pad_bytes\":2,\"str_total_length\":88},\"elem_size\":88,\"dims\":[],\"dim_starts\":[],"
@@ -106,6 +106,45 @@ static void test_tags_json(void **state) {
                       "{\"name\":\"Bit\",\"instance_id\":70001,\"type\":{\"kind\":\"atomic\",\"code\":193,\"name\":\"BOOL\"},\"data_type\":\"BOOL\",\"is_system\":false,\"bit\":5,\"elem_size\":1,\"dims\":[],\"dim_starts\":[],"
                       "\"tag_string\":\"p=1&g=\\\"x&elem_count=1&name=Bit\"}"
                       "]}");
+}
+
+
+/* a tag string has no escaping: a name that would add attributes to it, or end it, gets none.  The entry stays. */
+static void test_unsafe_name_has_no_tag_string(void **state) {
+    const struct {
+        const char *name;
+        int32_t name_len;
+        const char *expected;
+    } cases[] = {
+        {"T&gateway=127.0.0.1:46021", 25, "\"tag_string\":null}"},
+        {"T&", 2, "\"tag_string\":null}"},
+        {"&", 1, "\"tag_string\":null}"},
+        {"Program:X.T&path=1,5", 20, "\"tag_string\":null}"},
+        {"T\x01", 2, "\"tag_string\":null}"},
+        {"T\x1f", 2, "\"tag_string\":null}"},
+        {"T\0U", 3, "\"tag_string\":null}"},
+        {"a\"b\\", 4, "\"tag_string\":\"base&elem_count=1&name=a\\\"b\\\\\"}"},
+        {"T=5 \xc3\xa9", 6, "\"tag_string\":\"base&elem_count=1&name=T=5 \xc3\xa9\"}"},
+    };
+    static const uint32_t no_dims[3] = {0, 0, 0};
+
+    (void)state;
+
+    for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct ab_tag_t tag;
+        uint8_t raw[BUF_SIZE];
+        char expected[BUF_SIZE];
+        int32_t size = put_entry(raw, 0, 1, 0x00C4, 4, no_dims, cases[i].name, cases[i].name_len);
+
+        size = put_entry(raw, size, 2, 0x00C4, 4, no_dims, "Next", 4);
+        set_data(&tag, raw, size, AB_DATA_FORMAT_JSON);
+        tag.tag_string_base = (char *)"base";
+
+        snprintf(expected, sizeof(expected), "\"dim_starts\":[],%s,{\"name\":\"Next\",\"instance_id\":2,", cases[i].expected);
+
+        assert_int_equal(special_tags_to_json(&tag), PLCTAG_STATUS_OK);
+        assert_contains(&tag, expected);
+    }
 }
 
 
@@ -719,6 +758,7 @@ static void test_udt_too_short_for_its_members(void **state) {
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_tags_json),
+        cmocka_unit_test(test_unsafe_name_has_no_tag_string),
         cmocka_unit_test(test_program_entries_are_prefixed),
         cmocka_unit_test(test_failed_program_is_dropped),
         cmocka_unit_test(test_tags_entry_past_the_end),

@@ -4,8 +4,7 @@
 
 ### Added
 
-- `@udts` reads every UDT definition in a ControlLogix, CompactLogix, Micro800 or Omron NJ/NX PLC, whether a tag uses it or not.  The data is always JSON: an array of what `@udt/N` gives with `data_format=json`.  A Rockwell PLC that does not list its UDTs is asked for each of the 4095 possible UDT IDs, which can take a minute.
-- Each tag and UDT field in the `@tags`, `@udts` and `@udt/N` JSON has a `data_type` that is the same for every PLC type, such as `INT32`, `FLOAT32`, `BOOL_ARRAY`, `STRING` or `UDT`.  The new `plctag_type_t` enum in `libplctag.h` lists them.  `udt_id`, `is_system` and, for a Rockwell BOOL tag, `bit` go with it.
+- Each tag and UDT field in the `@tags` and `@udt/N` JSON has a `data_type` that is the same for every PLC type, such as `INT32`, `FLOAT32`, `BOOL_ARRAY`, `STRING` or `UDT`.  The new `plctag_type_t` enum in `libplctag.h` lists them.  `udt_id`, `is_system` and, for a Rockwell BOOL tag, `bit` go with it.
 - `conn_max_buffer_size` in the tag string limits the size, in bytes, of the connection that the library asks a CIP PLC for: 128 to 4000, default 4000.  The tag that creates the connection sets it; another value from a tag that joins is ignored with a warning.  The size that the PLC accepted is `forward_open_size` on an `@connection` tag, as before.
 - `ab_server --max-conn-size=<n>` refuses connections of more than `<n>` bytes and offers that size instead, as a PLC with a smaller limit does.
 - Strings in that JSON have a `string` object with the layout, under the names of the `str_*` tag attributes.  On ControlLogix and CompactLogix a UDT with the two members `LEN` and `DATA` is a string too, and its `tag_string` has the `str_*` attributes it needs.  To find those, a JSON read of `@tags` or `@udt/N` also reads the definitions of the UDTs that the tags or fields use, so it takes longer than before.
@@ -19,7 +18,6 @@
 
 - `@tags` with `data_format=json` has a new field, `dim_starts`: the first index of each dimension.  It is always 0 on Rockwell PLCs; an Omron array can start at another index.
 - On Omron NJ/NX, the `tag_string` of an array in the `@tags` JSON has `elem_count=1`.  The PLC refuses any other count for a variable read by name, and sends the whole array for a count of one.
-- `list_tags_cip` prints every UDT in the PLC, the predefined ones included, not only those that tags use.
 - Strings on Omron NJ/NX are no longer taken to end in a zero byte: the default is now `str_is_zero_terminated=0`, because the PLC sends none.  `plc_tag_get_string_total_length()` is one less than before, and a string write no longer has an extra byte.  Tags that already set `str_is_zero_terminated=0` do not change.
 - `ab_server --plc=Omron` answers as the NJ and NX PLCs in the logs and packet captures of issues #381, #430, #434 and #466 do.  Among other things, it refuses an element count above one for a variable read by name, takes one string at a time and sends it without a zero at the end.  Its `VSTRING` type is gone: use `STRING`.
 - Creating a tag on an Omron NJ/NX takes one more request: the library first asks the PLC for the variable's type, dimensions and size.  An array element, such as `MyArray[3]`, does not need it.  If the PLC does not answer it for a tag, the library logs a warning and reads the tag as before.
@@ -30,6 +28,8 @@
 - `plc_tag_get_string()` returns `PLCTAG_ERR_TOO_SMALL` if the buffer has no room for the string and its zero byte.  Before, it returned `PLCTAG_STATUS_OK` with the characters that fit and no zero byte.  **A program that passes exactly the string's length must now pass one more.**
 - `plc_tag_get_string_capacity()` and `plc_tag_get_string_total_length()` return `PLCTAG_ERR_OUT_OF_BOUNDS` if there is no whole string at the offset.  Before, they accepted any offset for a fixed-size string.
 - `plc_tag_set_size()` and the `size` attribute return `PLCTAG_ERR_TOO_LARGE` for more than 8 MB, the most data a tag can hold.
+- A program can no longer change the data or the size of a tag that cannot be written: `@connection`, `@identity`, `@tags` and `@udt/N`.  The setters, `plc_tag_set_size()` and the `size` attribute return `PLCTAG_ERR_UNSUPPORTED`.  Before, a setter called while a listing was read could crash the program or make the library hang, and setting the size of an `@connection` tag could crash the program.
+- The number, bit and string getters return their error value and set the tag's status to `PLCTAG_ERR_UNSUPPORTED` on `@connection` tags and on listings in JSON: `@tags` and `@udt/N` with `data_format=json`.  Get the JSON with `plc_tag_get_raw_bytes()`.  All getters still work on the raw data of `@tags` and `@udt/N`.
 - A tag string can have at most 65535 characters and an attribute name at most 255.  A longer one returns `PLCTAG_ERR_TOO_LARGE`; `plc_tag_get_int_attribute()` and `plc_tag_get_int64_attribute()` return the default value.  Before, the library read until it found a zero byte, however far that was.
 
 ### Fixed
@@ -39,6 +39,8 @@
 - The library did not connect to a CIP PLC that offers a connection of less than 500 bytes.  It now accepts an offer of 128 bytes or more.
 - The library did not try a smaller connection if a CIP PLC refused the size with the error codes that replace 0x0109 in the current CIP specification, 0x0127 and 0x0128.
 - A request too large for the connection that the PLC gave, such as a long `@raw` request sent while the connection opens, kept the connection busy until the request timed out.  It now fails with `PLCTAG_ERR_TOO_LARGE`.
+- A CIP PLC that reconnected with a larger connection size just as the library built a write could make that write go past the end of its buffer.
+- A write of a single bit, such as `MyDINT.31` or `B3:0/15` on a PLC/5, after `plc_tag_set_size()` had made the tag too small to hold that bit, read past the end of the tag's data and sent what it found there to the PLC.  It now fails with `PLCTAG_ERR_OUT_OF_BOUNDS`.
 - A PLC could keep the library busy while a connection opened or closed, and `plc_tag_shutdown()` waiting, by sending connected messages without end.  The library now gives up after ten.
 - The library gives up on opening a connection after ten refusals of any kind that ask it to try again, and waits before it starts again with a new count.  Dropping the network connection early does not start the count over.  Before, there was a limit of 20 for one kind of refusal, and it started over with each attempt.
 - `@tags` on Omron NJ/NX listed some variables more than once on PLCs with more variables than fit in one reply.
@@ -54,6 +56,7 @@
 - A call to `plc_tag_get_string()` or `plc_tag_set_string()` that fails no longer changes the buffer or the tag's data.
 - `tag_rw2 --type=string` stops with an error if the tag's data cannot hold a string.  On a single bit, it printed errors without end.
 - 32-bit builds of `ab_server` check the byte offset in a request correctly.  Before, a request could read or change memory outside a tag's data.
+- The library checks each name in the `@tags` JSON before it makes a `tag_string` from it.  A name that contains `&` or a control character, which a malicious PLC could send, could change the other attributes in the string.  Such a tag is still listed, but its `tag_string` is now `null`.  A program that makes its own tag strings from listed names must make the same check.
 
 ## 2.7.4 (changes since 2.7.3)
 

@@ -322,6 +322,8 @@ typedef void (*tag_extended_callback_func)(int32_t tag_id, int event, int status
     uint8_t event_head;  /* next to deliver */ \
     /* created with find_or_create_tag=1. */ \
     bool find_or_create_tag;                 \
+    /* of the getters only plc_tag_get_raw_bytes() works: data is text, or there is none.  Set during create. */ \
+    bool raw_bytes_only;                     \
     /* plc_tag_lock() calls not yet unlocked, and the thread that made them.  Not an OS mutex: a locked tag can \
      * be destroyed, and a locked mutex cannot.  Under api_mutex. */ \
     uint32_t ext_lock_count;                 \

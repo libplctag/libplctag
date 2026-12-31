@@ -354,7 +354,7 @@ void usage(void) {
                     "                               --tag=P:Point[1].\n"
                     "                               A tag with one dimension of 1 is a scalar.\n"
                     "                               Omron, ControlLogix and Micro800 also list their\n"
-                    "                               tags (@tags) and UDTs (@udts).  A Micro800 does\n"
+                    "                               tags (@tags) and UDTs (@udt/N).  A Micro800 does\n"
                     "                               not list its BOOL arrays.\n"
                     "\n"
                     "Example: ab_server --plc=ControlLogix --path=1,0 --tag=MyTag:DINT[10,10]\n"

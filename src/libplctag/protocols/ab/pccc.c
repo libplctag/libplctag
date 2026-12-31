@@ -2010,6 +2010,14 @@ int plc5_tag_write_bit_start_unsafe(ab_tag_p tag) {
             break;
         }
 
+        /* the data can be smaller than the bit's element, after plc_tag_set_size(). */
+        if(tag->bit / 8 >= tag->size) {
+            pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_WARN, tag->tag_id, "Bit %d is past the end of %d bytes of data!", tag->bit,
+                   tag->size);
+            rc = PLCTAG_ERR_OUT_OF_BOUNDS;
+            break;
+        }
+
         tag->write_in_progress = 1;
 
         /* How much overhead? */

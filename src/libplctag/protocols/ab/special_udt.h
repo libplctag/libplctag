@@ -87,7 +87,7 @@
 #define UDT_MEMBER_TYPE_OFFSET (2)
 #define UDT_MEMBER_OFFSET_OFFSET (4)
 
-/* @udts or @udt/N. */
+/* @udt/N. */
 extern bool is_udt_tag_name(const char *name);
 
 extern int setup_udt_tag(ab_tag_p tag, const char *name);
