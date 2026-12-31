@@ -386,7 +386,10 @@ int str_to_int(const char *str, int *val) {
      * range check below catches it.  Writing errno here also trips TSan on macOS, which does
      * not reset its view of a dead thread's errno when a new thread reuses that memory.
      */
-    tmp_val = strtoll(str, &endptr, 0);
+    tmp_val = strtoll(str, &endptr, 10);
+
+    /* Hexadecimal needs 0x.  Not base 0: that also takes a leading zero as octal, so 010 would be 8. */
+    if(tmp_val == 0 && (*endptr == 'x' || *endptr == 'X')) { tmp_val = strtoll(str, &endptr, 16); }
 
     if(endptr == str) { return -1; }
 

@@ -282,8 +282,12 @@ static void *worker_thread(void *arg) {
     int64_t start_time = 0;
     int need_recreate = 0;
 
-    /* Build tag string with unique array index */
-    snprintf(tag_string, sizeof(tag_string), "%s[%d]", base_tag_path, stats->thread_id);
+    /* A tag of its own for each thread: an array element, or on Modbus a register, hr90 with 0 to 9 after it. */
+    if(strstr(base_tag_path, "protocol=modbus")) {
+        snprintf(tag_string, sizeof(tag_string), "%s%d", base_tag_path, stats->thread_id);
+    } else {
+        snprintf(tag_string, sizeof(tag_string), "%s[%d]", base_tag_path, stats->thread_id);
+    }
 
     fprintf(stderr, "Thread %d: Starting with tag string: %s\n", stats->thread_id, tag_string);
 

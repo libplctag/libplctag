@@ -2349,7 +2349,7 @@ def build_manifest() -> Manifest:
                                 args_template=["--listen=127.0.0.1:{PORT}", "--listen=127.0.0.1:{PORT2}", "--delay-ms=300"],
                                 startup_wait_s=3))
     sec.test("connection statistics: error responses (Modbus)",
-              [exe("test_conn_stats"), "--mode=errors", mb_conn_stats_tag, "--error-attrs=name=hr65530&elem_count=20"], F)
+              [exe("test_conn_stats"), "--mode=errors", mb_conn_stats_tag, "--error-attrs=name=hr65510&elem_count=20"], F)
     sec.test("connection statistics: idle disconnect and reconnect (Modbus)",
               [exe("test_conn_stats"), "--mode=idle", mb_conn_stats_tag], T)
     sec.test("connection statistics: failed connects and retry wait (Modbus)",
@@ -2546,7 +2546,7 @@ def build_manifest() -> Manifest:
                f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=1&name=hr40&auto_sync_read_ms=600&auto_sync_write_ms=20",
                "--run-ms=10000"], T)
     sec.test("restart the library after shutdown (Modbus)",
-              [exe("test_shutdown_restart"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=1&name=hr2"], F)
+              [exe("test_shutdown_restart"), f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=1&name=hr90"], F)
     sec.test("holding register int16 array write and read back (Modbus)",
               [exe("tag_rw2"), "--type=sint16", f"--tag=protocol=modbus-tcp&gateway={mbgw}&path=0&elem_count=4&name=hr100",
                "--write=1,-2,300,-4000", "--check"], F)

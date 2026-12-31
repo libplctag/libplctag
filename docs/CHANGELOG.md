@@ -16,6 +16,11 @@
 
 ### Changed
 
+- **A number with a leading zero in a tag string is now decimal.**  Before, the library read it as octal, which was a bug and was never documented: the Modbus name `hr0100` was register 64, not 100.  Reading also stopped at the first digit that is not octal, so `hr08` was register 0.  Every release with Modbus support, 2.1.10 to 2.7.4, does this.
+  - **Check your tag strings before you upgrade.**  A program that uses a leading zero now reads and writes another register, and the library gives no warning.  To keep the register it uses today, write that number without the zero: `hr64` for what was `hr0100`.
+  - Affected: Modbus register names (`co`, `di`, `hr`, `ir`), the Modbus unit ID in `path`, the port in `gateway`, the number in `@udt/N`, and every attribute that takes an integer.  `elem_count=010` was 8 elements and is now 10.
+  - Not affected: numbers without a leading zero, hexadecimal numbers with `0x` (`hr0x10` is still register 16), and the tag names, data file addresses and `path` of Rockwell and Omron PLCs, which were already decimal.
+- A Modbus tag must lie within registers 0 to 65535, and the register number must be the end of its name.  Otherwise the create fails with `PLCTAG_ERR_CREATE`.  Before, such a tag used another register without an error: `hr70000` was register 4464, `hr-5` was 65531, and `hr10.3` and `hr10[3]` were 10.  A tag whose last element was past 65535 went on at register 0 or later.
 - `@tags` with `data_format=json` has a new field, `dim_starts`: the first index of each dimension.  It is always 0 on Rockwell PLCs; an Omron array can start at another index.
 - On Omron NJ/NX, the `tag_string` of an array in the `@tags` JSON has `elem_count=1`.  The PLC refuses any other count for a variable read by name, and sends the whole array for a count of one.
 - Strings on Omron NJ/NX are no longer taken to end in a zero byte: the default is now `str_is_zero_terminated=0`, because the PLC sends none.  `plc_tag_get_string_total_length()` is one less than before, and a string write no longer has an extra byte.  Tags that already set `str_is_zero_terminated=0` do not change.

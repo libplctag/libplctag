@@ -32,7 +32,7 @@
  ***************************************************************************/
 
 /*
- * Modbus create and destroy safety (review M1, M2, plan step 1.8), and the size of read replies.  modbus.c is
+ * Modbus create and destroy safety (review M1, M2, plan step 1.8), register numbers, and the size of read replies.  modbus.c is
  * compiled in so the test can fail vector_create() on demand and call the static functions.
  */
 
@@ -90,6 +90,48 @@ static void test_destructors_null(void) {
 
     modbus_tag_destructor(NULL);
     modbus_plc_destructor(NULL);
+}
+
+
+/* a tag must stay in registers 0 to 65535, and its name must be a number up to the end. */
+static void test_register_range(void) {
+    const struct {
+        const char *name;
+        int32_t elem_count;
+        int32_t expected; /* the first register, or -1 if the create has to fail */
+    } cases[] = {
+        {"hr0", 1, 0},        {"hr0", 65536, 0},  {"hr65535", 1, 65535}, {"hr65500", 36, 65500}, {"co65535", 1, 65535},
+        {"IR0100", 1, 100},   {"di0x10", 1, 16},  {"hr0XfFfF", 1, 65535},
+        {"hr65536", 1, -1},   {"hr65536", 0, -1}, {"hr70000", 1, -1},    {"hr0x10000", 1, -1},
+        {"hr65535", 2, -1},   {"hr65500", 37, -1}, {"hr1", 65536, -1},   {"co65500", 200, -1},
+        {"hr99999999999999999999", 1, -1},
+        {"hr-5", 1, -1},      {"hr+5", 1, -1},    {"hr 5", 1, -1},       {"hr10x7", 1, -1},      {"hr10.3", 1, -1},
+        {"hr10a", 1, -1},     {"hr0x", 1, -1},    {"hr0x-5", 1, -1},     {"hr0x1g", 1, -1},      {"hrx", 1, -1},
+    };
+
+    printf("register numbers.\n");
+
+    for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        attr attribs = attr_create();
+        modbus_tag_p tag = NULL;
+        int32_t rc = PLCTAG_STATUS_OK;
+
+        check(attribs && attr_set_str(attribs, "name", cases[i].name) == 0, cases[i].name);
+        check(attr_set_int(attribs, "elem_count", cases[i].elem_count) == 0, cases[i].name);
+
+        rc = create_tag_object(attribs, &tag);
+
+        if(cases[i].expected >= 0) {
+            check(rc == PLCTAG_STATUS_OK, cases[i].name);
+            check(tag && tag->reg_base == cases[i].expected, cases[i].name);
+        } else {
+            check(rc == PLCTAG_ERR_BAD_PARAM, cases[i].name);
+            check(tag == NULL, cases[i].name);
+        }
+
+        if(tag) { rc_dec(tag); }
+        attr_destroy(attribs);
+    }
 }
 
 
@@ -202,6 +244,7 @@ int main(void) {
 
     test_create_fails_on_no_mem();
     test_destructors_null();
+    test_register_range();
     test_read_reply_size();
 
     plc_tag_destroy(id);

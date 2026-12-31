@@ -110,6 +110,27 @@ static void test_str_to_int_rejects_values_wider_than_int(void **state) {
 }
 
 
+/* A leading zero does not make a number octal.  Only 0x changes the base. */
+static void test_str_to_int_leading_zero_is_decimal(void **state) {
+    (void)state;
+
+    const struct {
+        const char *str;
+        int32_t expected;
+    } cases[] = {
+        {"0", 0},      {"000", 0},     {"010", 10},     {"08", 8},       {"00100", 100},   {"-010", -10},
+        {"0x10", 16},  {"0X1f", 31},   {"-0x10", -16},  {" 0x10", 16},   {"0xFFFF", 65535},
+    };
+
+    for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int val = 12345;
+
+        assert_int_equal(str_to_int(cases[i].str, &val), 0);
+        assert_int_equal(val, cases[i].expected);
+    }
+}
+
+
 /* A string with no digits at all is still an error. */
 static void test_str_to_int_rejects_non_numeric(void **state) {
     (void)state;
@@ -156,6 +177,7 @@ int main(void) {
         cmocka_unit_test(test_str_to_int_ignores_stale_errno),
         cmocka_unit_test(test_str_to_int_still_detects_overflow),
         cmocka_unit_test(test_str_to_int_rejects_values_wider_than_int),
+        cmocka_unit_test(test_str_to_int_leading_zero_is_decimal),
         cmocka_unit_test(test_str_to_int_rejects_non_numeric),
         cmocka_unit_test(test_mem_realloc_zeroes_new_bytes),
     };

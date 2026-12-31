@@ -40,6 +40,7 @@
 #include <limits.h>
 #include <platform.h>
 #include <stdlib.h>
+#include <string.h>
 #include <utils/atomic_utils.h>
 #include <utils/attr.h>
 #include <utils/backoff.h>
@@ -537,6 +538,13 @@ int create_tag_object(attr attribs, modbus_tag_p *tag) {
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Error parsing base register name!");
         return rc;
+    }
+
+    /* a register address has 16 bits, for the last element too. */
+    if(reg_base >= MAX_MODBUS_ELEM_COUNT || elem_count > MAX_MODBUS_ELEM_COUNT - reg_base) {
+        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "%d elements from register %d do not fit in registers 0 to 65535!", elem_count,
+               reg_base);
+        return PLCTAG_ERR_BAD_PARAM;
     }
 
     /* determine register type. */
@@ -3170,8 +3178,9 @@ int translate_modbus_error(uint8_t err_code) {
 
 
 int parse_register_name(attr attribs, modbus_reg_type_t *reg_type, int *reg_base) {
-    int rc = PLCTAG_STATUS_OK;
     const char *reg_name = attr_get_str(attribs, "name", NULL);
+    const char *digits = NULL;
+    const char *allowed = "0123456789";
 
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_INFO, 0, "Starting.");
 
@@ -3180,13 +3189,18 @@ int parse_register_name(attr attribs, modbus_reg_type_t *reg_type, int *reg_base
         return PLCTAG_ERR_BAD_PARAM;
     }
 
-    /* see if we can parse the register number. */
-    rc = str_to_int(&reg_name[2], reg_base);
-    if(rc != PLCTAG_STATUS_OK) {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Unable to parse register number!");
+    /* str_to_int() also takes a sign or spaces before the number, and ignores what follows it. */
+    digits = &reg_name[2];
+    if(digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X')) {
+        digits += 2;
+        allowed = "0123456789abcdefABCDEF";
+    }
+
+    if(!*digits || digits[strspn(digits, allowed)] || str_to_int(&reg_name[2], reg_base) != PLCTAG_STATUS_OK) {
+        pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Unable to parse register number in \"%s\"!", reg_name);
         *reg_base = 0;
         *reg_type = MB_REG_UNKNOWN;
-        return rc;
+        return PLCTAG_ERR_BAD_PARAM;
     }
 
     /* get the register type. */
