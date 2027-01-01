@@ -357,6 +357,21 @@ target_link_libraries(test_modbus_safety PRIVATE plctag_static ${EXTRA_LINKER_LI
 
 add_test(NAME unit_test_modbus_safety COMMAND test_modbus_safety)
 
+# test_connect_log: each connection's thread logs its own address.  Compiles platform.c in for
+# its DETAIL lines.
+add_executable(test_connect_log test_connect_log.c)
+
+target_include_directories(test_connect_log PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libplctag/modules
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
+    ${PLATFORM_SHIM_PATH}
+)
+
+target_link_libraries(test_connect_log PRIVATE plctag_static ${EXTRA_LINKER_LIBS})
+
+add_test(NAME unit_test_connect_log COMMAND test_connect_log)
+
 # test_eip_response_validation: checks that a response whose EIP header does not answer the
 # request we sent is rejected. It uses POSIX sockets directly to stand up a hostile server,
 # because the library's own socket shim is internal, so it is skipped on Windows.
@@ -522,7 +537,7 @@ add_test(NAME unit_test_debug_limit COMMAND test_debug_limit)
 # Create a convenient `make unit_tests` target
 add_custom_target(unit_tests
 # DISABLED until rolled-back code returns: DEPENDS test_init test_platform_str test_tag_name_bounds test_backoff test_byte_slice test_byte_buffer test_udt_size test_tag_schedule test_debug_limit test_cip_status ${EXTRA_UNIT_TESTS}
-    DEPENDS test_platform_str test_fo_classify test_tag_name_bounds test_backoff test_byte_slice test_byte_buffer test_debug_limit test_bounded_copy test_conn_path_fc test_cip_build_leak test_cip_special_build_leak test_udt_size test_lib_safety test_modbus_safety ${EXTRA_UNIT_TESTS}
+    DEPENDS test_platform_str test_fo_classify test_tag_name_bounds test_backoff test_byte_slice test_byte_buffer test_debug_limit test_bounded_copy test_conn_path_fc test_cip_build_leak test_cip_special_build_leak test_udt_size test_lib_safety test_modbus_safety test_connect_log ${EXTRA_UNIT_TESTS}
     COMMAND ${CMAKE_CTEST_COMMAND} -R "unit_test" --output-on-failure
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     COMMENT "Running unit tests"

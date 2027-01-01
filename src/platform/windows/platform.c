@@ -632,6 +632,7 @@ int socket_connect_tcp_start(sock_p s, const char *host, int port) {
     int done = 0;
     SOCKET fd;
     struct timeval timeout; /* used for timing out connections etc. */
+    char ip_str[INET_ADDRSTRLEN] = {0};
 
     pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Starting.");
 
@@ -759,7 +760,8 @@ int socket_connect_tcp_start(sock_p s, const char *host, int port) {
         /* try each IP until we run out or get a connection. */
         gw_addr.sin_addr.s_addr = ips[i].s_addr;
 
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Attempting to connect to %s", inet_ntoa(*((struct in_addr *)&ips[i])));
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Attempting to connect to %s",
+               inet_ntop(AF_INET, &ips[i], ip_str, sizeof(ip_str)));
 
         rc = connect(fd, (struct sockaddr *)&gw_addr, sizeof(gw_addr));
 

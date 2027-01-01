@@ -631,6 +631,7 @@ extern int socket_create(sock_p *s) {
 int socket_connect_tcp_start(sock_p s, const char *host, int port) {
     int rc = PLCTAG_STATUS_OK;
     struct in_addr ips[MAX_IPS];
+    char ip_str[INET_ADDRSTRLEN] = {0};
     int num_ips = 0;
     struct sockaddr_in gw_addr;
     int sock_opt = 1;
@@ -773,27 +774,26 @@ int socket_connect_tcp_start(sock_p s, const char *host, int port) {
         /* try each IP until we run out or get a connection started. */
         gw_addr.sin_addr.s_addr = ips[i].s_addr;
 
-        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Attempting to connect to %s:%d", inet_ntoa(*((struct in_addr *)&ips[i])),
-               port);
+        /* not inet_ntoa(): threads can share its buffer. */
+        inet_ntop(AF_INET, &ips[i], ip_str, sizeof(ip_str));
+        pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Attempting to connect to %s:%d", ip_str, port);
 
         /* this is done non-blocking. Could be interrupted, so restart if needed.*/
         do { rc = connect(fd, (struct sockaddr *)&gw_addr, sizeof(gw_addr)); } while(rc < 0 && errno == EINTR);
 
         if(rc == 0) {
             /* instantly connected. */
-            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Connected instantly to %s:%d.",
-                   inet_ntoa(*((struct in_addr *)&ips[i])), port);
+            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Connected instantly to %s:%d.", ip_str, port);
             done = 1;
             rc = PLCTAG_STATUS_OK;
         } else if(rc < 0 && (errno == EINPROGRESS)) {
             /* the connection has started. */
-            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Started connecting to %s:%d successfully.",
-                   inet_ntoa(*((struct in_addr *)&ips[i])), port);
+            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Started connecting to %s:%d successfully.", ip_str, port);
             done = 1;
             rc = PLCTAG_STATUS_PENDING;
         } else {
-            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Attempt to connect to %s:%d failed, errno: %d",
-                   inet_ntoa(*((struct in_addr *)&ips[i])), port, errno);
+            pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Attempt to connect to %s:%d failed, errno: %d", ip_str, port,
+                   errno);
             i++;
         }
     } while(!done && i < num_ips);

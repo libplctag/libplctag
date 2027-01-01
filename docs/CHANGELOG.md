@@ -44,6 +44,8 @@
 - 2.7.4 could not read a tag of CIP type 0xCC, `LDT` on ControlLogix and CompactLogix: the read failed with `PLCTAG_ERR_BAD_REPLY`.
 - Creating a tag when the program had no file descriptors left closed the program's own descriptor 0, usually standard input (Linux, macOS and BSD).  On Modbus the library could then use that number for its connection to the PLC.  The create now fails and leaves the descriptor alone.
 - A Modbus tag created while the program had no descriptors or sockets left never connected, also not when some were free again.  The create now fails, with `PLCTAG_ERR_NO_RESOURCES` on Linux, macOS and BSD and `PLCTAG_ERR_WINSOCK` on Windows, and can be tried again.
+- The log could name the wrong IP address for a connect when several connections started at the same time.  This happened on macOS and on Linux with musl, such as Alpine.  Only the log was wrong.
+- Building with Visual Studio gave warning C4996, because `inet_ntoa()` is deprecated.  The library and `scan_eip_network` use `inet_ntop()` now.
 - The library did not connect to a CIP PLC that offers a connection of less than 500 bytes.  It now accepts an offer of 128 bytes or more.
 - The library did not try a smaller connection if a CIP PLC refused the size with the error codes that replace 0x0109 in the current CIP specification, 0x0127 and 0x0128.
 - A request too large for the connection that the PLC gave, such as a long `@raw` request sent while the connection opens, kept the connection busy until the request timed out.  It now fails with `PLCTAG_ERR_TOO_LARGE`.

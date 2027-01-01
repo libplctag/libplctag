@@ -211,8 +211,11 @@ static util_err_t find_interface_windows(const cidr_net_t *net, struct in_addr *
                 uint32_t adapter_ip = ntohl(sa->sin_addr.s_addr);
 
                 if((adapter_ip & net->netmask) == net->network_base) {
+                    char addr_str[INET_ADDRSTRLEN] = {0};
+
                     *out_addr = sa->sin_addr;
-                    pdlog(LOG_MODULE_SCAN_EIP_NETWORK, LOG_LEVEL_INFO, "Found matching interface: %s", inet_ntoa(sa->sin_addr));
+                    pdlog(LOG_MODULE_SCAN_EIP_NETWORK, LOG_LEVEL_INFO, "Found matching interface: %s",
+                          inet_ntop(AF_INET, &sa->sin_addr, addr_str, sizeof(addr_str)));
                     free(adapters);
                     return UTIL_OK;
                 }
@@ -247,9 +250,11 @@ static util_err_t find_interface_posix(const cidr_net_t *net, struct in_addr *ou
             uint32_t iface_ip = ntohl(sa->sin_addr.s_addr);
 
             if((iface_ip & net->netmask) == net->network_base) {
+                char addr_str[INET_ADDRSTRLEN] = {0};
+
                 *out_addr = sa->sin_addr;
                 pdlog(LOG_MODULE_SCAN_EIP_NETWORK, LOG_LEVEL_INFO, "Found matching interface %s: %s", ifa->ifa_name,
-                      inet_ntoa(sa->sin_addr));
+                      inet_ntop(AF_INET, &sa->sin_addr, addr_str, sizeof(addr_str)));
                 freeifaddrs(ifaddr_list);
                 return UTIL_OK;
             }
