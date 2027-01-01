@@ -394,6 +394,8 @@ static int send_request(modbus_plc_p plc);
 static int check_read_response(modbus_plc_p plc, modbus_tag_p tag);
 static int create_read_request(modbus_plc_p plc, modbus_tag_p tag);
 static int check_write_response(modbus_plc_p plc, modbus_tag_p tag);
+static void finish_write_unsafe(modbus_plc_p plc, modbus_tag_p tag, int32_t rc);
+static void end_lost_writes(modbus_plc_p plc);
 static int create_write_request(modbus_plc_p plc, modbus_tag_p tag);
 static int translate_modbus_error(uint8_t err_code);
 static const char *op_to_str(tag_op_type_t op);
@@ -1079,6 +1081,43 @@ static int reset_plc(modbus_plc_p plc) {
 
 
 /*
+ * The connection failed.  A plc_tag_write() whose request the device can have ends here: sent again, the device could
+ * do it twice.  If anything is not acknowledged, there is no telling which request it belongs to, and reset_plc()
+ * sends them all again.  Handler thread only, with no lock held.
+ */
+static void end_lost_writes(modbus_plc_p plc) {
+    if(socket_discard_unacked(plc->sock)) { return; }
+
+    for(size_t i = 0; i < MAX_MODBUS_REQUESTS; i++) {
+        modbus_tag_p tag = NULL;
+
+        critical_block(&plc->mutex) {
+            modbus_tag_p owner = plc->slots[i].tag;
+            /* built, and not all of it went to the socket. */
+            bool unsent = (owner && atomic_get_bool(&plc->flags.request_ready) && plc->request_tag_id == owner->tag_id);
+
+            if(owner && !unsent && tag_op_get(owner) == TAG_OP_WRITE_RESPONSE) { tag = rc_inc(owner); }
+        }
+
+        if(!tag) { continue; }
+
+        critical_block(&tag->api_mutex) {
+            /* only this thread sets a RESPONSE state, so it is still the same write, or it was aborted. */
+            if(tag_op_get(tag) == TAG_OP_WRITE_RESPONSE) {
+                pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id,
+                       "The connection failed after this write was sent, so it is not sent again.");
+                finish_write_unsafe(plc, tag, PLCTAG_ERR_BAD_CONNECTION);
+                plc_tag_generic_handle_event_callbacks_unsafe((plc_tag_p)tag);
+                plc_tag_generic_wake_tag((plc_tag_p)tag);
+            }
+        }
+
+        rc_dec(tag);
+    }
+}
+
+
+/*
  * A failed connect or a lost connection: close it and wait in PLC_ERR_WAIT before connecting again.
  * The backoff makes a connection that keeps dropping wait longer and longer, so a device that
  * accepts and then closes at once does not get reconnected to hundreds of times a second.
@@ -1086,6 +1125,7 @@ static int reset_plc(modbus_plc_p plc) {
 static void retry_later(modbus_plc_p plc, backoff_t *retry_backoff, int64_t *err_delay_until) {
     int64_t retry_wait_ms = 0;
 
+    end_lost_writes(plc);
     reset_plc(plc);
     mb_plc_set_conn_status(plc, PLCTAG_CONN_STATUS_DOWN);
 
@@ -2268,29 +2308,38 @@ static int tag_op_write_response_unsafe(modbus_plc_p plc, modbus_tag_p tag) {
                        plc_tag_decode_error(rc), tag->tag_id);
             }
 
-            slot_release(plc, tag->pending_transaction_id);
-
             atomic_set_bool(&plc->flags.response_ready, false);
 
-            tag->pending_transaction_id = 0;
-            tag_op_set(tag, TAG_OP_IDLE);
-            tag->op_changed_time = now;
-            tag->write_complete = 1;
-            tag->write_in_flight = 0;
-            tag->status = (int8_t)rc;
-            conn_stats_tag_ops(&plc->stats, 1, (rc != PLCTAG_STATUS_OK) ? 1 : 0);
-
-            critical_block(&plc->mutex) { idle_tag_unsafe(plc, tag, now); }
-
-            tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_WRITE_COMPLETED, (int8_t)rc);
-
-            pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Write completed event raised for tag %d.", tag->tag_id);
+            finish_write_unsafe(plc, tag, rc);
 
             rc = PLCTAG_STATUS_OK;
             break;
     }
 
     return rc;
+}
+
+
+/* A write that was sent has ended with rc.  The caller holds the tag's api_mutex, not plc->mutex. */
+static void finish_write_unsafe(modbus_plc_p plc, modbus_tag_p tag, int32_t rc) {
+    int64_t now = time_ms();
+
+    slot_release(plc, tag->pending_transaction_id);
+
+    tag->pending_transaction_id = 0;
+    tag->request_num = 0;
+    tag_op_set(tag, TAG_OP_IDLE);
+    tag->op_changed_time = now;
+    tag->write_complete = 1;
+    tag->write_in_flight = 0;
+    tag->status = (int8_t)rc;
+    conn_stats_tag_ops(&plc->stats, 1, (rc != PLCTAG_STATUS_OK) ? 1 : 0);
+
+    critical_block(&plc->mutex) { idle_tag_unsafe(plc, tag, now); }
+
+    tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_WRITE_COMPLETED, (int8_t)rc);
+
+    pdebug(DEBUG_MODULE_MODBUS, DEBUG_SPEW, tag->tag_id, "Write completed event raised for tag %d.", tag->tag_id);
 }
 
 

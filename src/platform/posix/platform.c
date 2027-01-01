@@ -53,6 +53,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -1494,6 +1495,38 @@ int socket_write(sock_p s, uint8_t *buf, int size, int timeout_ms) {
     pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Done: result = %d.", rc);
 
     return rc;
+}
+
+
+/*
+ * The connection failed.  Is there anything that the other side has not acknowledged?  Then the close throws it away:
+ * the system would go on delivering it, and by then the caller may have sent it again.  False if everything was
+ * acknowledged, and also if the system cannot tell.
+ */
+extern bool socket_discard_unacked(sock_p s) {
+    struct linger linger = {.l_onoff = 1, .l_linger = 0};
+    int unacked = 0; /* what the system calls want */
+    int rc = -1;
+
+    if(!s || s->fd == INVALID_SOCKET) { return false; }
+
+#if defined(SO_NWRITE) /* macOS */
+    {
+        socklen_t size = sizeof(unacked);
+        rc = getsockopt(s->fd, SOL_SOCKET, SO_NWRITE, &unacked, &size);
+    }
+#elif defined(__linux__)
+    rc = ioctl(s->fd, TIOCOUTQ, &unacked);
+#endif
+
+    if(rc != 0 || unacked <= 0) { return false; }
+
+    /* macOS refuses this on a connection that was reset, which delivers nothing any more. */
+    setsockopt(s->fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
+
+    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "%d bytes were not acknowledged.", unacked);
+
+    return true;
 }
 
 

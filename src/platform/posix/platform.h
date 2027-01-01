@@ -192,6 +192,7 @@ extern int socket_wait_event(sock_p sock, int events, int timeout_ms);
 extern int socket_wake(sock_p sock);
 extern int socket_read(sock_p s, uint8_t *buf, int size, int timeout_ms);
 extern int socket_write(sock_p s, uint8_t *buf, int size, int timeout_ms);
+extern bool socket_discard_unacked(sock_p s);
 extern int socket_close(sock_p s);
 extern int socket_destroy(sock_p *s);
 

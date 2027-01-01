@@ -122,6 +122,7 @@ typedef struct {
     ex_state_t state;
     int64_t deadline;
     bool want_reply;
+    bool sent; /* all of the request went to the socket */
     int32_t rc; /* why it failed */
     uint32_t drained; /* connected replies read past */
     bool net_error; /* it failed on the wire: the socket is no good any more. */
@@ -1319,7 +1320,8 @@ typedef struct session_sm_s {
 
 static int fo_step(cip_conn_p session, session_sm_t *sm);
 static int requests_step(cip_conn_p session, session_sm_t *sm);
-static void requeue_batch(cip_conn_p session, req_batch_t *b);
+static bool may_have_arrived(cip_conn_p session, const exchange_t *ex);
+static void requeue_batch(cip_conn_p session, req_batch_t *b, bool arrived);
 
 
 static uint16_t min_u16(uint16_t a, uint16_t b) { return a < b ? a : b; }
@@ -2094,7 +2096,7 @@ THREAD_FUNC(session_handler) {
     }
 
     /* a batch in flight goes back on the queue, where the destructor releases it. */
-    requeue_batch(session, &sm.batch);
+    requeue_batch(session, &sm.batch, false);
 
     /* each handler says its own goodbye, so a shutdown closes every connection at once. */
     session_say_goodbye(session);
@@ -2232,8 +2234,22 @@ static int check_packed_reply(cip_conn_p session, req_batch_t *b, int *refused_r
 }
 
 
-/* put a batch back at the front of the queue, in order, after a failure. */
-static void requeue_batch(cip_conn_p session, req_batch_t *b) {
+/*
+ * The exchange failed.  Can the PLC have the request?  Not if only a part of it went out, and not if its end of the
+ * connection has not acknowledged all of it.
+ */
+static bool may_have_arrived(cip_conn_p session, const exchange_t *ex) {
+    return ex->sent && !(ex->net_error && socket_discard_unacked(session->sock));
+}
+
+
+/*
+ * Put a batch back at the front of the queue, in order, after a failure.  If the PLC can have the batch, the writes
+ * from plc_tag_write() end with an error instead: sent again, they could be done twice.
+ */
+static void requeue_batch(cip_conn_p session, req_batch_t *b, bool arrived) {
+    int32_t lost = 0;
+
     if(b->count > 0) {
         pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_INFO, 0, "Pushing %d requests back into the queue.", b->count);
     }
@@ -2241,9 +2257,21 @@ static void requeue_batch(cip_conn_p session, req_batch_t *b) {
     /* session->requests is also written by session_add_request() under the same mutex. */
     critical_block(&session->session_mutex) {
         for(int i = b->count - 1; i >= 0; i--) {
-            if(b->reqs[i]) { vector_insert(session->requests, 0, b->reqs[i]); }
+            if(b->reqs[i] && arrived && b->reqs[i]->write_once) {
+                pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, b->reqs[i]->tag_id,
+                       "The connection failed after this write was sent, so it is not sent again.");
+                fail_request_unsafe(b->reqs[i], PLCTAG_ERR_BAD_CONNECTION);
+                lost++;
+            } else if(b->reqs[i]) {
+                vector_insert(session->requests, 0, b->reqs[i]);
+            }
             b->reqs[i] = NULL;
         }
+    }
+
+    if(lost > 0) {
+        conn_stats_tag_ops(&session->stats, 0, lost);
+        plc_tag_tickler_wake();
     }
 
     b->count = 0;
@@ -2411,7 +2439,7 @@ static int deliver_batch(cip_conn_p session, req_batch_t *b) {
     plc_tag_tickler_wake();
 
     if(rc != PLCTAG_STATUS_OK) {
-        requeue_batch(session, b);
+        requeue_batch(session, b, true);
         return rc;
     }
 
@@ -2462,7 +2490,7 @@ static int requests_single_step(cip_conn_p session, session_sm_t *sm) {
         if(!take_batch(session, b)) { return PLCTAG_STATUS_OK; }
 
         if((rc = start_batch(session, sm)) != PLCTAG_STATUS_PENDING) {
-            requeue_batch(session, b);
+            requeue_batch(session, b, false);
             return rc;
         }
 
@@ -2471,7 +2499,7 @@ static int requests_single_step(cip_conn_p session, session_sm_t *sm) {
 
     switch(exchange_step(session, &sm->ex)) {
         case EX_PENDING: return PLCTAG_STATUS_PENDING;
-        case EX_FAILED: requeue_batch(session, b); return sm->ex.rc;
+        case EX_FAILED: requeue_batch(session, b, may_have_arrived(session, &sm->ex)); return sm->ex.rc;
         case EX_DONE: break;
     }
 
@@ -2494,7 +2522,7 @@ static int requests_packed_step(cip_conn_p session, session_sm_t *sm) {
         if(!take_batch(session, b)) { return PLCTAG_STATUS_OK; }
 
         if((rc = start_batch(session, sm)) != PLCTAG_STATUS_PENDING) {
-            requeue_batch(session, b);
+            requeue_batch(session, b, false);
             return rc;
         }
 
@@ -2503,13 +2531,13 @@ static int requests_packed_step(cip_conn_p session, session_sm_t *sm) {
 
     switch(exchange_step(session, &sm->ex)) {
         case EX_PENDING: return PLCTAG_STATUS_PENDING;
-        case EX_FAILED: requeue_batch(session, b); return sm->ex.rc;
+        case EX_FAILED: requeue_batch(session, b, may_have_arrived(session, &sm->ex)); return sm->ex.rc;
         case EX_DONE: break;
     }
 
     if((rc = check_packed_reply(session, b, &refused_rc)) != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, 0, "Bad packed reply, %s!", plc_tag_decode_error(rc));
-        requeue_batch(session, b);
+        requeue_batch(session, b, true);
         return rc;
     }
 
@@ -3164,6 +3192,7 @@ void exchange_start(cip_conn_p session, exchange_t *ex, bool want_reply) {
     ex->rc = send_begin(session);
     ex->net_error = false;
     ex->drained = 0;
+    ex->sent = false;
     ex->state = EX_SEND;
 }
 
@@ -3176,6 +3205,8 @@ ex_result_t exchange_step(cip_conn_p session, exchange_t *ex) {
         rc = send_some(session, 0);
 
         if(rc == PLCTAG_STATUS_OK) {
+            ex->sent = true;
+
             if(!ex->want_reply) {
                 ex->state = EX_IDLE;
                 conn_stats_requests_in_flight(&session->stats, 0);

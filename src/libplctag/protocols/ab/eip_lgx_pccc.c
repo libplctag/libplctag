@@ -477,6 +477,7 @@ int tag_write_start_unsafe(plc_tag_p tag_arg) {
 
         req->request_size = (int)(data - embed_start);
         req->connected = false;
+        req->write_once = !tag->write_is_automatic;
         req->allow_packing = tag->allow_packing;
         rc = session_add_request(tag->session, req);
         if(rc != PLCTAG_STATUS_OK) {

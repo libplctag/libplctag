@@ -44,7 +44,8 @@
  *   abort-storm   start a read on every tag and abort them at varying moments, many rounds;
  *                 then every tag reads its value, and every READ_STARTED had its completion.
  *   write-read    write then read back one register many times, each synchronously.  Against
- *                 a server that drops the connection, every operation still succeeds.
+ *                 a server that drops the connection, every operation still succeeds, if a write
+ *                 that ends with PLCTAG_ERR_BAD_CONNECTION is done again.  So for pipelined.
  *   tid-wrap      read --count tags at once until more than 65536 requests have gone out,
  *                 so the transaction ID wraps; every value checks.
  *   auto-dirty    a tag with auto-sync read and write gets new data while its reads run;
@@ -108,6 +109,7 @@ static int32_t run_split_pipelined(const char *base, int32_t count);
 static int32_t run_expire_busy(const char *base, int32_t count);
 static int32_t create_tag(const char *base, const char *name_and_count);
 static int32_t create_reg(const char *base, int32_t reg, const char *extra, event_counts_t *counts);
+static int32_t write_all(const int32_t *tag_ids, int32_t count);
 static int32_t wait_not_pending(const int32_t *tag_ids, int32_t count, int32_t timeout_ms);
 static int32_t check_reg(int32_t id, int32_t reg, int16_t expected);
 static int32_t check_balanced(const char *what, event_counts_t *counts);
@@ -190,10 +192,9 @@ static int32_t run_pipelined(const char *base, int32_t count) {
         /* every tag's write goes out at once, then every tag's read. */
         for(int32_t i = 0; i < count; i++) {
             plc_tag_set_int16(ids[i], 0, value_of(i, round));
-            plc_tag_write(ids[i], 0);
         }
 
-        if(wait_not_pending(ids, count, DATA_TIMEOUT) != PLCTAG_STATUS_OK) { failures++; }
+        if(write_all(ids, count) != PLCTAG_STATUS_OK) { failures++; }
 
         for(int32_t i = 0; i < count; i++) {
             plc_tag_set_int16(ids[i], 0, 0);
@@ -278,7 +279,7 @@ static int32_t run_write_read(const char *base) {
 
         plc_tag_set_int16(id, 0, value_of(reg, round));
 
-        rc = plc_tag_write(id, DATA_TIMEOUT);
+        rc = write_all(&id, 1);
         if(rc != PLCTAG_STATUS_OK) {
             printf("FAIL: write %" PRId32 " returned %s.\n", round, plc_tag_decode_error(rc));
             failures++;
@@ -593,6 +594,36 @@ static int32_t create_reg(const char *base, int32_t reg, const char *extra, even
     if(id < 0) { printf("FAIL: unable to create register %" PRId32 ", %s.\n", reg, plc_tag_decode_error(id)); }
 
     return id;
+}
+
+
+/* Write every tag at once.  The library does not send a write again that the server can have, so that is done here. */
+static int32_t write_all(const int32_t *tag_ids, int32_t count) {
+    int64_t end = compat_time_ms() + DATA_TIMEOUT;
+    int32_t lost = count;
+
+    for(int32_t i = 0; i < count; i++) { plc_tag_write(tag_ids[i], 0); }
+
+    while(lost > 0) {
+        int32_t rc = wait_not_pending(tag_ids, count, DATA_TIMEOUT);
+
+        if(rc != PLCTAG_STATUS_OK) { return rc; }
+        if(compat_time_ms() > end) { return PLCTAG_ERR_TIMEOUT; }
+
+        lost = 0;
+        for(int32_t i = 0; i < count; i++) {
+            rc = plc_tag_status(tag_ids[i]);
+
+            if(rc == PLCTAG_ERR_BAD_CONNECTION) {
+                plc_tag_write(tag_ids[i], 0);
+                lost++;
+            } else if(rc != PLCTAG_STATUS_OK) {
+                return rc;
+            }
+        }
+    }
+
+    return PLCTAG_STATUS_OK;
 }
 
 

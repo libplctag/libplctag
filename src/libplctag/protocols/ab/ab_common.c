@@ -1712,11 +1712,21 @@ int check_request_status_unsafe(ab_tag_p tag) {
     if(request) { request = rc_dec(request); }
 
     if(rc_is_error(rc)) {
+        /* an abort has stopped the operation already, and ends it in plc_tag_abort_impl_unsafe(). */
+        bool in_progress = (tag->read_in_progress || tag->write_in_progress);
+
         /* the request is dead, from session side. */
-        ab_tag_abort_unsafe(tag);
+        ab_tag_abort_request_unsafe(tag);
+
+        /* the application gets the error.  The request can be a read that a write needs first. */
+        if(in_progress) {
+            tag->status = (int8_t)rc;
+            if(tag->read_in_flight) { tag->read_complete = 1; }
+            if(tag->write_in_flight) { tag->write_complete = 1; }
+        }
 
         /* the create's own read failed, so the create did. */
-        if(tag->first_read) {
+        if(tag->first_read && !tag->write_in_flight) {
             tag->first_read = 0;
             tag->status = (int8_t)rc;
             tag->read_complete = 1;

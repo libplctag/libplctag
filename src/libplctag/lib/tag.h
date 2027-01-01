@@ -349,7 +349,9 @@ typedef void (*tag_extended_callback_func)(int32_t tag_id, int event, int status
     uint8_t read_in_flight : 1;              \
     uint8_t tag_is_dirty : 1;                \
     uint8_t write_complete : 1;              \
-    uint8_t write_in_flight : 1
+    uint8_t write_in_flight : 1;             \
+    /* auto_sync_write_ms started the write in flight, not plc_tag_write(). */ \
+    uint8_t write_is_automatic : 1
 
 
 struct plc_tag_t {

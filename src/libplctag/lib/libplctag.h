@@ -667,6 +667,15 @@ LIB_EXPORT int plc_tag_status(int32_t tag);
  * PLCTAG_ERR_TIMEOUT.  A write that times out is aborted.  The write is complete when the device
  * has acknowledged it.
  *
+ * If the connection fails when the device can already have the write, the write ends with
+ * PLCTAG_ERR_BAD_CONNECTION and is not sent again: the device may have done it, or a part of it.  The
+ * same is true after PLCTAG_ERR_TIMEOUT and PLCTAG_ERR_ABORT.  Read the value back before writing
+ * again.  A write that did not reach the device goes out when the device can be reached again, until it
+ * times out or is aborted.  This is best effort: in rare cases a device can still get a write twice.
+ *
+ * Automatic writes (auto_sync_write_ms) are sent again until the device answers, so the device can get a
+ * value more than once, or late.
+ *
  * This is a function provided by the underlying protocol implementation.
  */
 LIB_EXPORT int plc_tag_write(int32_t tag, int timeout);

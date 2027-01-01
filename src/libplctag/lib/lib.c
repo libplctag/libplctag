@@ -483,6 +483,7 @@ void plc_tag_generic_tickler(plc_tag_p tag) {
 
                     tag->tag_is_dirty = 0;
                     tag->write_in_flight = 1;
+                    tag->write_is_automatic = 1;
                     tag->status = PLCTAG_STATUS_PENDING;
                     tag->auto_sync_next_write = 0;
 
@@ -2634,6 +2635,7 @@ LIB_EXPORT int plc_tag_write(int32_t id, int timeout) {
          * abort from the callback ends this write with WRITE_COMPLETED and PLCTAG_ERR_ABORT.
          */
         tag->write_in_flight = 1;
+        tag->write_is_automatic = 0;
         tag->status = PLCTAG_STATUS_OK;
         writes_done_before = tag->writes_done;
         abort_count = tag->abort_count;

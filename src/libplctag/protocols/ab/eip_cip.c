@@ -678,6 +678,7 @@ int build_write_bit_request(ab_tag_p tag) {
     /* set the size of the request */
     req->request_size = (int)(data - (req->data));
     req->connected = (tag->use_connected_msg != 0);
+    req->write_once = !tag->write_is_automatic;
 
     /* allow packing if the tag allows it. */
     req->allow_packing = tag->allow_packing;
@@ -833,6 +834,7 @@ int build_write_request(ab_tag_p tag, int byte_offset) {
     /* set the size of the request */
     req->request_size = (int)(data - (req->data));
     req->connected = (tag->use_connected_msg != 0);
+    req->write_once = !tag->write_is_automatic;
 
     /* allow packing if the tag allows it. */
     req->allow_packing = tag->allow_packing;

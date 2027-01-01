@@ -356,7 +356,7 @@ REQUIRED_EXECUTABLES = [
     "test_tag_type_attribute", "thread_stress", "stress_rc_mem", "test_indexed_tags",
     "test_write_before_read", "test_lib_api_coverage", "test_attr_core", "test_attr_auto_sync_read", "test_attr_auto_sync_write",
     "test_bit_write", "test_auto_destroy", "test_reconnect_cycles", "test_find_or_create_tag", "test_many_tags", "test_request_churn",
-    "test_conn_stats",
+    "test_conn_stats", "test_write_once",
 ]
 
 
@@ -2476,7 +2476,7 @@ def build_manifest() -> Manifest:
     sec.test("check: the dropped-connection test's server dropped connections", None, F, depends_on=dropped.id,
               ports_needed=0, check=CheckSpec(log_file=dropped.server_log_file, pattern=r"Fault: closing the connection",
                                               expected=1, at_least=True))
-    dropped_pipelined = sec.test("pipelined operations resent after dropped connections (Modbus)",
+    dropped_pipelined = sec.test("pipelined operations recover from dropped connections (Modbus)",
               [exe("test_modbus_ops"), "--mode=pipelined", "--count=20", mb_inflight8 + mb_redial], F,
               server=mb_fault_server("--close-every=7"))
     sec.test("check: the pipelined dropped-connection test's server dropped connections", None, F,
@@ -2485,10 +2485,10 @@ def build_manifest() -> Manifest:
                               expected=1, at_least=True))
     # The server sends 40 bytes on each connection and closes: 12-byte write and 11-byte read replies
     # never fill that exactly, so every close cuts a reply short.  The client must drop the partial
-    # reply and resend.  One request in flight leaves nothing unread at the server, so the partial
+    # reply; the test does a lost write again.  One request in flight leaves nothing unread at the server, so the partial
     # reply always arrives; eight in flight also reads every whole reply in front of it.
     for inflight_name, inflight_base in (("one request", mb_ops_base), ("eight requests", mb_inflight8)):
-        cut = sec.test(f"operations resent after a reply is cut short, {inflight_name} in flight (Modbus)",
+        cut = sec.test(f"operations recover from a reply cut short, {inflight_name} in flight (Modbus)",
                   [exe("test_modbus_ops"), "--mode=pipelined", "--count=20", inflight_base + mb_redial], F,
                   server=mb_fault_server("--close-after-bytes=40"))
         sec.test(f"check: the cut-reply test's server cut replies short, {inflight_name} in flight", None, F,
@@ -2516,6 +2516,18 @@ def build_manifest() -> Manifest:
     # A request that arrives in pieces waits in the server's buffer until it is whole.
     sec.test("modbus_server request framing: requests split across reads",
               [exe("test_modbus_server_framing"), "{PORT}"], F, server=mb_fault_server())
+    # A plc_tag_write() is done once when its connection fails, on every protocol.  The test has its own proxy.
+    for family, server_args in (
+            ("logix", ["--plc=ControlLogix", "--path=1,0", "--tag=Big:DINT[2500]", "--tag=WrTag:DINT[1]",
+                       "--tag=RdTag:DINT[1]", "--tag=First:DINT[1]"]),
+            ("plc5", ["--plc=PLC/5", "--tag=N7[10]"]),
+            ("slc", ["--plc=SLC500", "--tag=N7[10]"]),
+            ("lgxpccc", ["--plc=LgxPccc", "--path=1,0", "--tag=N7[10]"]),
+            ("modbus", None)):
+        sec.test(f"a write is not done twice when its connection fails ({family})",
+                  [exe("test_write_once"), "{PORT}", family], F,
+                  server=mb_fault_server() if server_args is None else
+                  ServerSpec(exe_path=exe("ab_server"), args_template=["--port={PORT}", *server_args]))
     sec.test("transaction ID wraps past 65535 (Modbus)",
               [exe("test_modbus_ops"), "--mode=tid-wrap", "--count=16", f"{mb_ops_base}&max_requests_in_flight=16"], S,
               server=mb_fault_server("--reorder=true"))

@@ -1955,6 +1955,7 @@ int pccc_tag_write_start_unsafe(plc_tag_p tag_arg) {
         /* set request size */
         req->request_size = (int)cip_request_size;
         req->connected = (tag->session->is_dhp != 0); /* DH+ goes over the bridge's connection. */
+        req->write_once = !tag->write_is_automatic;
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "PCCC write request size set to %d bytes.", req->request_size);
 
         /* add request to session */
@@ -2139,6 +2140,7 @@ int plc5_tag_write_bit_start_unsafe(ab_tag_p tag) {
         /* set request size */
         req->request_size = (int)cip_request_size;
         req->connected = (tag->session->is_dhp != 0); /* DH+ goes over the bridge's connection. */
+        req->write_once = !tag->write_is_automatic;
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "PCCC write request size set to %d bytes.", req->request_size);
 
         /* add request to session */
@@ -2317,6 +2319,7 @@ int slc_tag_write_bit_start_unsafe(ab_tag_p tag) {
         /* set request size */
         req->request_size = (int)cip_request_size;
         req->connected = (tag->session->is_dhp != 0); /* DH+ goes over the bridge's connection. */
+        req->write_once = !tag->write_is_automatic;
         pdebug(DEBUG_MODULE_AB_PCCC, DEBUG_DETAIL, tag->tag_id, "PCCC write request size set to %d bytes.", req->request_size);
 
         /* add request to session */

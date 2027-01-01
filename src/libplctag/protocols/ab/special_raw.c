@@ -224,6 +224,7 @@ int raw_tag_build_write_request(ab_tag_p tag) {
     mem_copy(tag->req->data, tag->data, tag->size);
     tag->req->request_size = tag->size;
     tag->req->connected = (tag->use_connected_msg != 0);
+    tag->req->write_once = !tag->write_is_automatic;
 
     /* allow packing if the tag allows it. */
     tag->req->allow_packing = tag->allow_packing;

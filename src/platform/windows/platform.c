@@ -48,6 +48,7 @@
 #include <io.h>
 #include <limits.h>
 #include <math.h>
+#include <mstcpip.h>
 #include <process.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -501,6 +502,7 @@ struct sock_t {
     SOCKET fd;
     SOCKET wake_read_fd;
     SOCKET wake_write_fd;
+    uint64_t bytes_written; /* since the connect; see socket_discard_unacked() */
     int port;
     atomic_bool wake_pending; /* see socket_wake() */
 };
@@ -793,6 +795,7 @@ int socket_connect_tcp_start(sock_p s, const char *host, int port) {
     /* save the values */
     s->fd = fd;
     s->port = port;
+    s->bytes_written = 0;
 
     pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Done.");
 
@@ -1430,9 +1433,44 @@ int socket_write(sock_p s, uint8_t *buf, int size, int timeout_ms) {
         }
     }
 
+    s->bytes_written += (uint64_t)rc;
+
     pdebug(DEBUG_MODULE_PLATFORM, DEBUG_SPEW, 0, "Done: result = %d.", rc);
 
     return rc;
+}
+
+
+/*
+ * The connection failed.  Is there anything that the other side has not acknowledged?  Then the close throws it away:
+ * the system would go on delivering it, and by then the caller may have sent it again.  False if everything was
+ * acknowledged, and also if the system cannot tell.
+ */
+extern bool socket_discard_unacked(sock_p s) {
+#ifdef SIO_TCP_INFO
+    struct linger linger = {.l_onoff = 1, .l_linger = 0};
+    TCP_INFO_v0 info = {0};
+    DWORD version = 0;
+    DWORD size = 0;
+
+    if(!s || s->fd == INVALID_SOCKET) { return false; }
+
+    /* Windows 10 and later. */
+    if(WSAIoctl(s->fd, SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info), &size, NULL, NULL) != 0) { return false; }
+
+    /* what waits for room in the other side's window has not gone out, and is not in flight. */
+    if(info.BytesInFlight == 0 && info.BytesOut >= s->bytes_written) { return false; }
+
+    setsockopt(s->fd, SOL_SOCKET, SO_LINGER, (const char *)&linger, sizeof(linger));
+
+    pdebug(DEBUG_MODULE_PLATFORM, DEBUG_DETAIL, 0, "Not everything that was sent was acknowledged.");
+
+    return true;
+#else
+    (void)s;
+
+    return false;
+#endif
 }
 
 

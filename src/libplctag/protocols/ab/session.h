@@ -229,6 +229,9 @@ struct ab_request_t {
      */
     bool connected;
 
+    /* a write from plc_tag_write(): not sent again once the PLC can have it. */
+    bool write_once;
+
     /* allow requests to be packed in the session */
     int allow_packing;
 
