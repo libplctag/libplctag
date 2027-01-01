@@ -611,6 +611,7 @@ extern int socket_create(sock_p *s) {
     rc = sock_create_event_wakeup_channel((*s));
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Unable to create wake channel, error %s!", plc_tag_decode_error(rc));
+        socket_destroy(s);
         return rc;
     }
 

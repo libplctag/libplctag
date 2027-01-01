@@ -777,6 +777,15 @@ int find_or_create_plc(attr attribs, modbus_plc_p *plc, bool *out_is_new) {
                     rc = PLCTAG_ERR_MUTEX_INIT;
                 }
 
+                /*
+                 * Before the handler thread starts, as on CIP.  The socket object lives as long as the PLC: reconnects close
+                 * and reopen it, and its wake channel is how other threads wake the handler.
+                 */
+                if(rc == PLCTAG_STATUS_OK && (rc = socket_create(&((*plc)->sock))) != PLCTAG_STATUS_OK) {
+                    pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Unable to create PLC socket, error %s!",
+                           plc_tag_decode_error(rc));
+                }
+
                 if(rc == PLCTAG_STATUS_OK) {
                     /* the defaults; a value in the tag string is applied below, as for a joining tag. */
                     (*plc)->max_requests_in_flight = MB_DEFAULT_REQUESTS_IN_FLIGHT;
@@ -918,10 +927,7 @@ void modbus_plc_destructor(void *plc_arg) {
         /* set the flag to cause the thread to terminate. */
         atomic_set_bool(&plc->flags.terminate, true);
 
-        /* Signal the socket to free the thread. This happens before thread_join()
-         * below, so the handler thread may still be running (e.g. inside connect_plc()
-         * creating plc->sock for the first time) -- plc->mutex is required here, not
-         * optional, despite this being the destructor. */
+        /* Signal the socket to free the thread.  This is before thread_join(), so the handler may still be running. */
         pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Waking Modbus handler thread %p.", (void *)plc->handler_thread);
         critical_block(&plc->mutex) {
             if(plc->sock) {
@@ -1504,10 +1510,8 @@ void wake_plc_thread(modbus_plc_p plc) {
 
         /*
          * Holding a reference guarantees the destructor (and so socket_destroy()
-         * and mutex_destroy()) hasn't started, so plc_ref->mutex is still valid.
-         * It's still required here, though: the handler thread may be concurrently
-         * creating plc_ref->sock for the first time in connect_plc(), so reading it
-         * must be synchronized with that write.
+         * and mutex_destroy()) hasn't started, so plc_ref->mutex and plc_ref->sock
+         * are still valid.
          */
         critical_block(&plc_ref->mutex) {
             if(plc_ref->sock) {
@@ -1574,25 +1578,6 @@ int connect_plc(modbus_plc_p plc) {
     }
 
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Using server \"%s\" and port %d.", server, port);
-
-    if(!plc->sock) {
-        pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Creating new socket.");
-
-        /* plc->sock starts NULL and is only ever set here, once, for this PLC's whole
-         * lifetime (reconnects reuse the same socket object via socket_close/reconnect).
-         * wake_plc_thread() and the destructor's pre-join wake can read it from another
-         * thread while this handler thread is still running, so the write must be
-         * synchronized with those reads via plc->mutex. */
-        critical_block(&plc->mutex) { rc = socket_create(&(plc->sock)); }
-        if(rc != PLCTAG_STATUS_OK) {
-            /* done with the split string. */
-            mem_free(server_port);
-            server_port = NULL;
-
-            pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "Unable to create socket object, error %s!", plc_tag_decode_error(rc));
-            return rc;
-        }
-    }
 
     /* connect to the socket */
     pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Connecting to %s on port %d...", server, port);

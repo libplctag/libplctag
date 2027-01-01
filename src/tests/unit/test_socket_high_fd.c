@@ -44,6 +44,9 @@
  * The descriptor limit is a property of the process, so the padding has to come first and
  * stay open for the whole exchange -- descriptors are handed out lowest-free-first.
  *
+ * The tests at the end have no descriptor left at all.  The create must fail then, and leave
+ * the application's descriptor 0 alone: the library once closed it.
+ *
  * POSIX sockets and the platform shim are both internal to the library, so the unit test
  * CMakeLists.txt leaves this test out on Windows.
  */
@@ -62,6 +65,7 @@
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 
@@ -78,6 +82,9 @@
 #define FD_LIMIT_NEEDED (FD_PAD_TARGET + 1 + SHIM_FDS_PER_SOCKET + 1)
 
 #define TEST_TIMEOUT_MS (5000)
+
+/* few enough to use up, and more than the test has open. */
+#define LOW_FD_LIMIT (64)
 
 #define PING "PING"
 #define PONG "PONG"
@@ -281,10 +288,109 @@ static void test_peer_half_close_reports_disconnect(void **state) {
 }
 
 
+/* gives descriptor 0 a known file and uses up every other one.  Undo it with restore_descriptors(). */
+static void use_up_descriptors(struct rlimit *saved_limit, struct stat *fd_0) {
+    struct rlimit limit;
+    int32_t fd = (int32_t)open("/dev/null", O_RDONLY);
+
+    assert_true(fd >= 0);
+    assert_int_equal(dup2(fd, 0), 0);
+    if(fd != 0) { close(fd); }
+    assert_int_equal(fstat(0, fd_0), 0);
+
+    assert_int_equal(getrlimit(RLIMIT_NOFILE, saved_limit), 0);
+    limit = *saved_limit;
+    limit.rlim_cur = LOW_FD_LIMIT;
+    assert_int_equal(setrlimit(RLIMIT_NOFILE, &limit), 0);
+
+    while((fd = (int32_t)dup(0)) >= 0) {
+        pad_fds[num_pad_fds] = fd;
+        num_pad_fds++;
+    }
+}
+
+
+static void restore_descriptors(const struct rlimit *saved_limit) {
+    release_descriptors();
+    assert_int_equal(setrlimit(RLIMIT_NOFILE, saved_limit), 0);
+}
+
+
+static bool is_still_fd_0(const struct stat *fd_0) {
+    struct stat now;
+
+    return fstat(0, &now) == 0 && now.st_dev == fd_0->st_dev && now.st_ino == fd_0->st_ino;
+}
+
+
+static void test_socket_create_without_descriptors(void **state) {
+    sock_p client = NULL;
+    struct rlimit saved_limit;
+    struct stat fd_0;
+
+    (void)state;
+
+    use_up_descriptors(&saved_limit, &fd_0);
+
+    assert_true(socket_create(&client) != PLCTAG_STATUS_OK);
+    assert_true(is_still_fd_0(&fd_0));
+    assert_true(client == NULL);
+
+    restore_descriptors(&saved_limit);
+
+    assert_int_equal(socket_create(&client), PLCTAG_STATUS_OK);
+    socket_destroy(&client);
+}
+
+
+static void test_tag_create_without_descriptors(void **state) {
+    const char *const formats[] = {
+        "protocol=modbus-tcp&gateway=127.0.0.1:%u&path=1&elem_count=1&name=hr1",
+        "protocol=ab-eip&gateway=127.0.0.1:%u&path=1,0&plc=ControlLogix&elem_count=1&name=TestTag",
+    };
+    uint16_t port = 0;
+    int32_t listener = start_listener(&port);
+
+    (void)state;
+
+    assert_true(listener >= 0);
+
+    for(size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+        char tag_string[200];
+        struct rlimit saved_limit;
+        struct stat fd_0;
+        int32_t tag = 0;
+
+        snprintf(tag_string, sizeof(tag_string), formats[i], (unsigned int)port);
+        printf("    %s\n", tag_string);
+
+        use_up_descriptors(&saved_limit, &fd_0);
+
+        tag = plc_tag_create(tag_string, 0);
+        assert_true(tag < 0);
+        assert_true(is_still_fd_0(&fd_0));
+
+        restore_descriptors(&saved_limit);
+
+        /* nothing of the failed create is left, so the same tag can be made now. */
+        tag = plc_tag_create(tag_string, 0);
+        assert_true(tag > 0);
+        assert_int_equal(plc_tag_destroy(tag), PLCTAG_STATUS_OK);
+
+        /* waits until the connection's descriptors are closed; the next round must not find them free. */
+        plc_tag_shutdown();
+    }
+
+    close(listener);
+}
+
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_socket_ops_work_above_fd_setsize),
         cmocka_unit_test(test_peer_half_close_reports_disconnect),
+        cmocka_unit_test(test_socket_create_without_descriptors),
+        cmocka_unit_test(test_tag_create_without_descriptors),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

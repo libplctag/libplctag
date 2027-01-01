@@ -618,6 +618,7 @@ extern int socket_create(sock_p *s) {
     rc = sock_create_event_wakeup_channel((*s));
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Unable to create wake pipe, error %s!", plc_tag_decode_error(rc));
+        socket_destroy(s);
         return rc;
     }
 
@@ -1559,7 +1560,7 @@ int socket_destroy(sock_p *s) {
 int sock_create_event_wakeup_channel(sock_p sock) {
     int rc = PLCTAG_STATUS_OK;
     int flags = 0;
-    int wake_fds[2] = {0};
+    int wake_fds[2] = {INVALID_SOCKET, INVALID_SOCKET};
 #ifdef BSD_OS_TYPE
     int sock_opt = 1;
 #endif
@@ -1619,7 +1620,7 @@ int sock_create_event_wakeup_channel(sock_p sock) {
                 default: pdebug(DEBUG_MODULE_PLATFORM, DEBUG_WARN, 0, "Unexpected error %d!", errno); break;
             }
 
-            rc = PLCTAG_ERR_BAD_REPLY;
+            rc = PLCTAG_ERR_NO_RESOURCES;
             break;
         }
 
