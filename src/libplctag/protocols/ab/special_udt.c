@@ -150,7 +150,7 @@ tag_byte_order_t udt_tag_logix_byte_order = {.is_allocated = 0,
  */
 
 /* @udts is left out: no tag string sets all_udts until JSON has an accessor of its own.  The unit tests set it. */
-extern bool is_udt_tag_name(const char *name) { return str_str_cmp_i(name, "@udt/"); }
+extern bool is_udt_tag_name(const char *name) { return str_str_cmp_i(name, "@udt/") != NULL; }
 
 
 int setup_udt_tag(ab_tag_p tag, const char *name) {
