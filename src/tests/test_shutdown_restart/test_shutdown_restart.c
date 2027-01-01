@@ -89,6 +89,7 @@ static char *base_tag_path = NULL;
 /* Written by main thread and worker threads, read by worker threads -- needs real
  * atomics on TSan-checked platforms (Linux/macOS), see the _Atomic guard above. */
 static _Atomic int terminate_threads = 0;
+static _Atomic int shutdown_done = 0;
 
 /* Thread statistics */
 typedef struct {
@@ -100,6 +101,7 @@ typedef struct {
     int64_t recreate_time_ms;
     int read_count;
     int write_count;
+    int writes_after_shutdown;
     int error_count;
     int last_error;
 } thread_stats_t;
@@ -205,6 +207,7 @@ int main(int argc, char **argv) {
      */
     fprintf(stderr, "\n=== Step 3: Calling plc_tag_shutdown() ===\n");
     plc_tag_shutdown();
+    shutdown_done = 1;
     fprintf(stderr, "Library shutdown complete.\n");
 
     /*
@@ -252,6 +255,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "  Thread %d: FAILED to recreate tag after shutdown!\n", i);
             all_succeeded = 0;
         }
+        if(stats->writes_after_shutdown == 0) {
+            fprintf(stderr, "  Thread %d: FAILED to write after shutdown!\n", i);
+            all_succeeded = 0;
+        }
     }
 
     /*
@@ -278,7 +285,7 @@ static void *worker_thread(void *arg) {
     char tag_string[512];
     int32_t tag_id = 0;
     int rc = PLCTAG_STATUS_OK;
-    int32_t value = 0;
+    uint16_t value = 0;
     int64_t start_time = 0;
     int need_recreate = 0;
 
@@ -349,12 +356,12 @@ static void *worker_thread(void *arg) {
         }
         stats->read_count++;
 
-        /* Get value and increment */
-        value = plc_tag_get_int32(tag_id, 0);
+        /* Get value and increment.  16 bits, because a Modbus register has no more. */
+        value = plc_tag_get_uint16(tag_id, 0);
         value++;
 
         /* Set the new value */
-        rc = plc_tag_set_int32(tag_id, 0, value);
+        rc = plc_tag_set_uint16(tag_id, 0, value);
         if(rc != PLCTAG_STATUS_OK) {
             fprintf(stderr, "Thread %d: Set error: %s\n", stats->thread_id, plc_tag_decode_error(rc));
             stats->error_count++;
@@ -373,6 +380,7 @@ static void *worker_thread(void *arg) {
             continue;
         }
         stats->write_count++;
+        if(shutdown_done) { stats->writes_after_shutdown++; }
 
         /* Wait before next iteration */
         compat_sleep_ms(LOOP_INTERVAL_MS, NULL);
