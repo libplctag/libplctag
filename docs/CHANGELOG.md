@@ -42,6 +42,8 @@
 - 2.7.4 failed Omron NJ/NX reads that 2.7.3 did with `PLCTAG_ERR_BAD_REPLY`: a whole array read by name with `elem_count=1`, one element of a BOOL array, and strings of more than 82 characters.
 - 2.7.4 could not read some large UDTs, such as `AXIS_CIP_DRIVE`: `@udt/N` failed with `PLCTAG_ERR_BAD_REPLY`.  This was seen on a ControlLogix L81 with firmware v31.
 - 2.7.4 could not read a tag of CIP type 0xCC, `LDT` on ControlLogix and CompactLogix: the read failed with `PLCTAG_ERR_BAD_REPLY`.
+- Creating a tag when the program had no file descriptors left closed the program's own descriptor 0, usually standard input (Linux, macOS and BSD).  On Modbus the library could then use that number for its connection to the PLC.  The create now fails and leaves the descriptor alone.
+- A Modbus tag created while the program had no descriptors or sockets left never connected, also not when some were free again.  The create now fails, with `PLCTAG_ERR_NO_RESOURCES` on Linux, macOS and BSD and `PLCTAG_ERR_WINSOCK` on Windows, and can be tried again.
 - The library did not connect to a CIP PLC that offers a connection of less than 500 bytes.  It now accepts an offer of 128 bytes or more.
 - The library did not try a smaller connection if a CIP PLC refused the size with the error codes that replace 0x0109 in the current CIP specification, 0x0127 and 0x0128.
 - A request too large for the connection that the PLC gave, such as a long `@raw` request sent while the connection opens, kept the connection busy until the request timed out.  It now fails with `PLCTAG_ERR_TOO_LARGE`.
