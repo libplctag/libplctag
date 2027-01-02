@@ -265,6 +265,11 @@ LIB_EXPORT int plc_tag_check_lib_version(int req_major, int req_minor, int req_p
  *        or PLCTAG_ERR_TIMEOUT if it has not completed by then: a timed-out read or write is
  *        aborted, and a timed-out create destroys the new tag.
  *
+ * The attribute connection_max_reply_wait_ms is another limit, for the connection: the longest wait for
+ * it to open and for the device's reply to each request, 10 seconds by default.  If it passes, the
+ * library drops the connection and connects again.  Reads and writes that got no reply end with
+ * PLCTAG_ERR_BAD_CONNECTION, also in a call whose timeout is longer.  A create goes on.
+ *
  * A timeout greater than zero is refused with PLCTAG_ERR_NOT_ALLOWED inside a tag callback or
  * the logger callback.
  * @{
@@ -640,6 +645,9 @@ LIB_EXPORT int plc_tag_destroy(int32_t tag);
  * until the read completes or the timeout passes, whichever is first, and return the result or
  * PLCTAG_ERR_TIMEOUT.  A read that times out is aborted.
  *
+ * If the device does not answer within connection_max_reply_wait_ms, the read ends with
+ * PLCTAG_ERR_BAD_CONNECTION.  If the connection fails for another reason, the read is sent again.
+ *
  * This is a function provided by the underlying protocol implementation.
  */
 LIB_EXPORT int plc_tag_read(int32_t tag, int timeout);
@@ -671,10 +679,12 @@ LIB_EXPORT int plc_tag_status(int32_t tag);
  * PLCTAG_ERR_BAD_CONNECTION and is not sent again: the device may have done it, or a part of it.  The
  * same is true after PLCTAG_ERR_TIMEOUT and PLCTAG_ERR_ABORT.  Read the value back before writing
  * again.  A write that did not reach the device goes out when the device can be reached again, until it
- * times out or is aborted.  This is best effort: in rare cases a device can still get a write twice.
+ * times out or is aborted: with a timeout of zero, that can be much later.  This is best effort: in rare
+ * cases a device can still get a write twice.  With a timeout that is not longer than
+ * connection_max_reply_wait_ms, a missing reply never makes the library send the write again.
  *
- * Automatic writes (auto_sync_write_ms) are sent again until the device answers, so the device can get a
- * value more than once, or late.
+ * Automatic writes (auto_sync_write_ms) are sent again until the device answers, always with the newest
+ * data of the tag.  The device can get a value more than once, or late.
  *
  * This is a function provided by the underlying protocol implementation.
  */

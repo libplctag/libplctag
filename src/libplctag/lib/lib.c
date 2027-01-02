@@ -129,6 +129,7 @@ static int32_t reuse_existing(plc_tag_p tag, int timeout,
 static int32_t create_failed(plc_tag_p tag, int32_t rc);
 static void destroy_tag_common(plc_tag_p tag);
 static bool tag_idle_expired_unsafe(plc_tag_p tag, int64_t now);
+static void schedule_next_read_unsafe(plc_tag_p tag, int64_t now);
 static void auto_destroy_tag(lib_instance_p inst, plc_tag_p tag);
 static int tag_id_inc(int id);
 static THREAD_FUNC(tag_tickler_func);
@@ -434,6 +435,27 @@ int plc_tag_generic_wake_tag_impl(const char *func, int line_num, plc_tag_p tag)
 
 
 /*
+ * Move the time of the next automatic read past now.
+ *
+ * Note that there will be some jitter.  In that case we want to skip to the next read time that is a whole multiple of
+ * the read period.  This keeps the jitter from slowly moving the polling cycle.
+ */
+static void schedule_next_read_unsafe(plc_tag_p tag, int64_t now) {
+    /* round up to the next period. */
+    int64_t periods = (now - tag->auto_sync_next_read + (tag->auto_sync_read_ms - 1)) / tag->auto_sync_read_ms;
+
+    /* warn if we need to skip more than one period. */
+    if(periods > 1) {
+        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Skipping %" PRId64 " periods of %" PRId32 "ms.", periods,
+               tag->auto_sync_read_ms);
+    }
+
+    tag->auto_sync_next_read += (periods * tag->auto_sync_read_ms);
+    pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Scheduling next read at time %" PRId64 ".", tag->auto_sync_next_read);
+}
+
+
+/*
  * plc_tag_generic_tickler
  *
  * This implements the protocol-independent tickling functions such as handling
@@ -514,7 +536,6 @@ void plc_tag_generic_tickler(plc_tag_p tag) {
             if(tag->auto_sync_next_read < current_time) {
                 /* make sure that we do not have an outstanding read or write. */
                 if(!tag->read_in_flight && !tag->tag_is_dirty && !tag->write_in_flight) {
-                    int64_t periods = 0;
                     int32_t rc = PLCTAG_ERR_NOT_IMPLEMENTED;
 
                     pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Triggering automatic read start.");
@@ -533,31 +554,14 @@ void plc_tag_generic_tickler(plc_tag_p tag) {
                         tag_finish_read_unsafe(tag, rc);
                     }
 
-                    /*
-                     * schedule the next read.
-                     *
-                     * Note that there will be some jitter.  In that case we want to skip
-                     * to the next read time that is a whole multiple of the read period.
-                     *
-                     * This keeps the jitter from slowly moving the polling cycle.
-                     *
-                     * Round up to the next period.
-                     */
-                    periods = (current_time - tag->auto_sync_next_read + (tag->auto_sync_read_ms - 1)) / tag->auto_sync_read_ms;
-
-                    /* warn if we need to skip more than one period. */
-                    if(periods > 1) {
-                        pdebug(DEBUG_MODULE_LIB, DEBUG_WARN, tag->tag_id, "Skipping %" PRId64 " periods of %" PRId32 "ms.",
-                               periods, tag->auto_sync_read_ms);
-                    }
-
-                    tag->auto_sync_next_read += (periods * tag->auto_sync_read_ms);
-                    pdebug(DEBUG_MODULE_LIB, DEBUG_DETAIL, tag->tag_id, "Scheduling next read at time %" PRId64 ".",
-                           tag->auto_sync_next_read);
+                    schedule_next_read_unsafe(tag, current_time);
                 } else {
                     pdebug(DEBUG_MODULE_LIB, DEBUG_SPEW, tag->tag_id,
                            "Unable to start auto read tag->read_in_flight=%d, tag->tag_is_dirty=%d, tag->write_in_flight=%d!",
                            tag->read_in_flight, tag->tag_is_dirty, tag->write_in_flight);
+
+                    /* a read that takes longer than its period skips reads: they do not run back to back. */
+                    if(tag->read_in_flight) { schedule_next_read_unsafe(tag, current_time); }
                 }
             }
         }

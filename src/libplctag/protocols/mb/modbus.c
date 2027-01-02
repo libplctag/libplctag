@@ -157,8 +157,9 @@ struct modbus_plc_t {
      * by its transaction ID here, not by the tag's place in active_tags.
      */
     struct {
-        uint16_t tid;
+        int64_t deadline; /* for the reply, milliseconds */
         modbus_tag_p tag;
+        uint16_t tid;
     } slots[MAX_MODBUS_REQUESTS];
 
     /* Timing statistics - queue time (request to send) and network time (send to response) */
@@ -183,6 +184,7 @@ struct modbus_plc_t {
     /* comms timeout/disconnect - readable/writable by tags via atomics */
     atomic_int32_t connection_inactivity_timeout_ms; /* milliseconds */
     atomic_int32_t connection_retry_max_delay_ms;    /* the longest reconnect wait, milliseconds */
+    atomic_int32_t connection_max_reply_wait_ms;     /* the longest wait for a connect or a reply, milliseconds */
 
     /* statistics read by @connection tags; the handler thread writes them. */
     conn_stats_t stats;
@@ -360,6 +362,8 @@ static int32_t mb_connection_get_inactivity_timeout_ms(plc_tag_p tag, int32_t *r
 static int32_t mb_connection_set_inactivity_timeout_ms(plc_tag_p tag, int32_t value);
 static int32_t mb_connection_get_retry_max_delay_ms(plc_tag_p tag, int32_t *result);
 static int32_t mb_connection_set_retry_max_delay_ms(plc_tag_p tag, int32_t value);
+static int32_t mb_connection_get_max_reply_wait_ms(plc_tag_p tag, int32_t *result);
+static int32_t mb_connection_set_max_reply_wait_ms(plc_tag_p tag, int32_t value);
 static int32_t mb_connection_get_max_requests_in_flight(plc_tag_p tag, int32_t *result);
 static int32_t mb_connection_set_max_requests_in_flight(plc_tag_p tag, int32_t value);
 static int32_t mb_connection_get_io_events(plc_tag_p tag, int32_t *result);
@@ -385,6 +389,7 @@ static THREAD_LOCAL modbus_plc_p handler_plc = NULL;
 static int32_t mb_clamp(int32_t tag_id, const char *name, int32_t value, int32_t min_value, int32_t max_value, int32_t *result);
 static int32_t mb_plc_set_inactivity_timeout_ms(modbus_plc_p plc, int32_t tag_id, int32_t value);
 static int32_t mb_plc_set_retry_max_delay_ms(modbus_plc_p plc, int32_t tag_id, int32_t value);
+static int32_t mb_plc_set_max_reply_wait_ms(modbus_plc_p plc, int32_t tag_id, int32_t value);
 static int32_t mb_plc_set_max_requests_in_flight(modbus_plc_p plc, int32_t tag_id, int32_t value);
 static int connect_plc(modbus_plc_p plc);
 static int tickle_all_tags(modbus_plc_p plc, int64_t *out_wait_time_ms);
@@ -395,7 +400,10 @@ static int check_read_response(modbus_plc_p plc, modbus_tag_p tag);
 static int create_read_request(modbus_plc_p plc, modbus_tag_p tag);
 static int check_write_response(modbus_plc_p plc, modbus_tag_p tag);
 static void finish_write_unsafe(modbus_plc_p plc, modbus_tag_p tag, int32_t rc);
-static void end_lost_writes(modbus_plc_p plc);
+static void finish_read_unsafe(modbus_plc_p plc, modbus_tag_p tag, int32_t rc);
+static void end_lost_requests(modbus_plc_p plc);
+static bool slot_is_late_unsafe(modbus_plc_p plc, size_t slot);
+static bool reply_is_late_unsafe(modbus_plc_p plc);
 static int create_write_request(modbus_plc_p plc, modbus_tag_p tag);
 static int translate_modbus_error(uint8_t err_code);
 static const char *op_to_str(tag_op_type_t op);
@@ -797,6 +805,7 @@ int find_or_create_plc(attr attribs, modbus_plc_p *plc, bool *out_is_new) {
                     (*plc)->state = PLC_CONNECT_START;
                     atomic_init_int32(&(*plc)->connection_inactivity_timeout_ms, MODBUS_INACTIVITY_TIMEOUT);
                     atomic_init_int32(&(*plc)->connection_retry_max_delay_ms, RETRY_WAIT_MAX_MS);
+                    atomic_init_int32(&(*plc)->connection_max_reply_wait_ms, CONN_MAX_REPLY_WAIT_MS);
                     atomic_init_int32(&(*plc)->connection_status, PLCTAG_CONN_STATUS_DOWN);
                     conn_stats_init(&(*plc)->stats);
 
@@ -866,6 +875,10 @@ int find_or_create_plc(attr attribs, modbus_plc_p *plc, bool *out_is_new) {
 
         if(attr_get_str(attribs, "connection_retry_max_delay_ms", NULL)) {
             mb_plc_set_retry_max_delay_ms(*plc, 0, attr_get_int(attribs, "connection_retry_max_delay_ms", RETRY_WAIT_MAX_MS));
+        }
+
+        if(attr_get_str(attribs, "connection_max_reply_wait_ms", NULL)) {
+            mb_plc_set_max_reply_wait_ms(*plc, 0, attr_get_int(attribs, "connection_max_reply_wait_ms", CONN_MAX_REPLY_WAIT_MS));
         }
 
         if(attr_get_str(attribs, "max_requests_in_flight", NULL)) {
@@ -1081,34 +1094,53 @@ static int reset_plc(modbus_plc_p plc) {
 
 
 /*
- * The connection failed.  A plc_tag_write() whose request the device can have ends here: sent again, the device could
- * do it twice.  If anything is not acknowledged, there is no telling which request it belongs to, and reset_plc()
- * sends them all again.  Handler thread only, with no lock held.
+ * The connection failed.  These requests end with PLCTAG_ERR_BAD_CONNECTION, and reset_plc() sends all others again:
+ *   - a plc_tag_write() that the device can have: sent again, the device could do it twice.  If anything is not
+ *     acknowledged, there is no telling which request it belongs to, and every write is sent again.
+ *   - a read whose reply is later than connection_max_reply_wait_ms, but not the read of a create.
+ * A late request that is sent again goes behind the requests that wait: a device that never answers it does not stop
+ * the rest.  Handler thread only, with no lock held.
  */
-static void end_lost_writes(modbus_plc_p plc) {
-    if(socket_discard_unacked(plc->sock)) { return; }
+static void end_lost_requests(modbus_plc_p plc) {
+    bool arrived = !socket_discard_unacked(plc->sock);
 
     for(size_t i = 0; i < MAX_MODBUS_REQUESTS; i++) {
         modbus_tag_p tag = NULL;
+        bool unsent = false;
+        bool late = false;
 
         critical_block(&plc->mutex) {
-            modbus_tag_p owner = plc->slots[i].tag;
+            if(plc->slots[i].tag) { tag = rc_inc(plc->slots[i].tag); }
             /* built, and not all of it went to the socket. */
-            bool unsent = (owner && atomic_get_bool(&plc->flags.request_ready) && plc->request_tag_id == owner->tag_id);
-
-            if(owner && !unsent && tag_op_get(owner) == TAG_OP_WRITE_RESPONSE) { tag = rc_inc(owner); }
+            unsent = (tag && atomic_get_bool(&plc->flags.request_ready) && plc->request_tag_id == tag->tag_id);
+            late = slot_is_late_unsafe(plc, i);
         }
+
+        if(late) { conn_stats_request_timeout(&plc->stats); }
 
         if(!tag) { continue; }
 
         critical_block(&tag->api_mutex) {
-            /* only this thread sets a RESPONSE state, so it is still the same write, or it was aborted. */
-            if(tag_op_get(tag) == TAG_OP_WRITE_RESPONSE) {
+            /* only this thread sets a RESPONSE state, so it is still the same operation, or it was aborted. */
+            tag_op_type_t op = tag_op_get(tag);
+            bool is_read = (op == TAG_OP_READ_RESPONSE || op == TAG_OP_AUTO_READ_RESPONSE);
+            bool is_write = (op == TAG_OP_WRITE_RESPONSE || op == TAG_OP_AUTO_WRITE_RESPONSE);
+            bool lost_write = (op == TAG_OP_WRITE_RESPONSE && arrived && !unsent);
+
+            if(lost_write || (is_read && late && tag->create_done)) {
                 pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, tag->tag_id,
-                       "The connection failed after this write was sent, so it is not sent again.");
-                finish_write_unsafe(plc, tag, PLCTAG_ERR_BAD_CONNECTION);
+                       "The connection failed after this request was sent, so it is not sent again.");
+                if(is_read) {
+                    finish_read_unsafe(plc, tag, PLCTAG_ERR_BAD_CONNECTION);
+                } else {
+                    finish_write_unsafe(plc, tag, PLCTAG_ERR_BAD_CONNECTION);
+                }
                 plc_tag_generic_handle_event_callbacks_unsafe((plc_tag_p)tag);
                 plc_tag_generic_wake_tag((plc_tag_p)tag);
+            } else if((is_read || is_write) && late) {
+                critical_block(&plc->mutex) {
+                    move_tag_sorted_unsafe(plc, tag, vector_find_index(plc->active_tags, tag), time_ms());
+                }
             }
         }
 
@@ -1125,7 +1157,7 @@ static void end_lost_writes(modbus_plc_p plc) {
 static void retry_later(modbus_plc_p plc, backoff_t *retry_backoff, int64_t *err_delay_until) {
     int64_t retry_wait_ms = 0;
 
-    end_lost_writes(plc);
+    end_lost_requests(plc);
     reset_plc(plc);
     mb_plc_set_conn_status(plc, PLCTAG_CONN_STATUS_DOWN);
 
@@ -1165,6 +1197,7 @@ THREAD_FUNC(modbus_plc_handler) {
     while(!atomic_get_bool(&plc->flags.terminate) && atomic_get_bool(&lib_active)) {
         int64_t wait_time_ms = MODBUS_IDLE_WAIT_TIMEOUT;
         int64_t tickle_start_us, tickle_end_us;
+        bool late = false;
 
         /*
          * The safe point for max_requests_in_flight: between passes, so one pass sees one limit.  Every use is a
@@ -1197,6 +1230,14 @@ THREAD_FUNC(modbus_plc_handler) {
                 atomic_set_bool(&plc->flags.response_ready, false);
                 plc->read_data_len = 0;
             }
+
+            late = reply_is_late_unsafe(plc);
+        }
+
+        if(late) {
+            pdebug(DEBUG_MODULE_MODBUS, DEBUG_WARN, 0, "No reply within connection_max_reply_wait_ms, dropping the connection.");
+            retry_later(plc, &retry_backoff, &err_delay_until);
+            continue;
         }
 
         switch(plc->state) {
@@ -1268,7 +1309,8 @@ THREAD_FUNC(modbus_plc_handler) {
                     backoff_connected(&retry_backoff, time_ms());
 
                     plc->state = PLC_READY;
-                } else if(rc == PLCTAG_ERR_TIMEOUT) {
+                } else if(rc == PLCTAG_ERR_TIMEOUT
+                          && time_ms() - plc->last_packet_time_ms < atomic_get_int32(&plc->connection_max_reply_wait_ms)) {
                     pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, 0, "Still waiting for socket to connect.");
 
                     /* do not wait more.   The TCP connection check will wait in select(). */
@@ -2046,6 +2088,37 @@ static int tag_op_read_request_unsafe(modbus_plc_p plc, modbus_tag_p tag) {
 }
 
 
+/* a read has ended, one way or another.  Hold the tag's api_mutex. */
+static void finish_read_unsafe(modbus_plc_p plc, modbus_tag_p tag, int32_t rc) {
+    int64_t now = time_ms();
+
+    slot_release(plc, tag->pending_transaction_id);
+
+    tag->pending_transaction_id = 0;
+    tag->request_num = 0;
+    tag_op_set(tag, TAG_OP_IDLE);
+    tag->op_changed_time = now;
+    tag->read_in_flight = 0;
+    tag->read_complete = 1;
+    tag->status = (int8_t)rc;
+    conn_stats_tag_ops(&plc->stats, 1, (rc != PLCTAG_STATUS_OK) ? 1 : 0);
+
+    critical_block(&plc->mutex) {
+        /* a reply that took longer than the interval skips reads: they do not run back to back. */
+        if(tag->auto_sync_read_ms > 0) {
+            while(tag->auto_sync_next_read <= now) { tag->auto_sync_next_read += tag->auto_sync_read_ms; }
+        }
+
+        idle_tag_unsafe(plc, tag, now);
+    }
+
+    tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_COMPLETED, (int8_t)rc);
+
+    pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Read completed event raised for tag %d with status %s.", tag->tag_id,
+           plc_tag_decode_error((int8_t)rc));
+}
+
+
 static int tag_op_read_response_unsafe(modbus_plc_p plc, modbus_tag_p tag) {
     int rc = PLCTAG_STATUS_OK;
     int64_t now = time_ms();
@@ -2095,19 +2168,7 @@ static int tag_op_read_response_unsafe(modbus_plc_p plc, modbus_tag_p tag) {
                        plc_tag_decode_error(rc), tag->tag_id);
             }
 
-            tag->status = (int8_t)rc;
-            conn_stats_tag_ops(&plc->stats, 1, (rc != PLCTAG_STATUS_OK) ? 1 : 0);
-
-            slot_release(plc, tag->pending_transaction_id);
-
             atomic_set_bool(&plc->flags.response_ready, false);
-
-            tag->pending_transaction_id = 0;
-            tag_op_set(tag, TAG_OP_IDLE);
-            tag->op_changed_time = now;
-            tag->read_in_flight = 0;
-            tag->read_complete = 1;
-            tag->status = (int8_t)rc;
 
             /* Calculate and accumulate timing statistics */
             // #if 0
@@ -2161,19 +2222,7 @@ static int tag_op_read_response_unsafe(modbus_plc_p plc, modbus_tag_p tag) {
                 }
             }
             // #endif
-            critical_block(&plc->mutex) {
-                /* a reply that took longer than the interval skips reads: they do not run back to back. */
-                if(tag->auto_sync_read_ms > 0) {
-                    while(tag->auto_sync_next_read <= now) { tag->auto_sync_next_read += tag->auto_sync_read_ms; }
-                }
-
-                idle_tag_unsafe(plc, tag, now);
-            }
-
-            tag_raise_event((plc_tag_p)tag, PLCTAG_EVENT_READ_COMPLETED, (int8_t)rc);
-
-            pdebug(DEBUG_MODULE_MODBUS, DEBUG_DETAIL, tag->tag_id, "Read completed event raised for tag %d with status %s.",
-                   tag->tag_id, plc_tag_decode_error((int8_t)rc));
+            finish_read_unsafe(plc, tag, rc);
 
             rc = PLCTAG_STATUS_OK;
             break;
@@ -3500,6 +3549,7 @@ static void slot_acquire_unsafe(modbus_plc_p plc, modbus_tag_p tag, uint16_t tid
         if(plc->slots[i].tid == 0) {
             plc->slots[i].tid = tid;
             plc->slots[i].tag = tag;
+            plc->slots[i].deadline = time_ms() + atomic_get_int32(&plc->connection_max_reply_wait_ms);
             atomic_add_int32(&plc->pending_request_count, 1);
             return;
         }
@@ -3523,6 +3573,21 @@ static void slot_release_unsafe(modbus_plc_p plc, uint16_t tid) {
 
 static void slot_release(modbus_plc_p plc, uint16_t tid) {
     critical_block(&plc->mutex) { slot_release_unsafe(plc, tid); }
+}
+
+
+/* each request has its own deadline: other traffic does not put it off, and an idle connection has none. */
+static bool slot_is_late_unsafe(modbus_plc_p plc, size_t slot) {
+    return plc->slots[slot].tid != 0 && time_ms() >= plc->slots[slot].deadline;
+}
+
+
+static bool reply_is_late_unsafe(modbus_plc_p plc) {
+    for(size_t i = 0; i < MAX_MODBUS_REQUESTS; i++) {
+        if(slot_is_late_unsafe(plc, i)) { return true; }
+    }
+
+    return false;
 }
 
 
@@ -4125,6 +4190,16 @@ static int32_t mb_get_connection_retry_max_delay_ms(plc_tag_p raw_tag, int32_t *
 }
 
 
+static int32_t mb_get_connection_max_reply_wait_ms(plc_tag_p raw_tag, int32_t *result) {
+    modbus_tag_p tag = (modbus_tag_p)raw_tag;
+
+    /* no PLC means the PLC that will be created uses the default. */
+    *result = (tag->plc ? atomic_get_int32(&tag->plc->connection_max_reply_wait_ms) : (int32_t)CONN_MAX_REPLY_WAIT_MS);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
 /*
  * Set a connection value, clamped to its range.  Any tag on the connection, data or @connection, can do this at any
  * time, at create or later; the newest value wins.  Returns PLCTAG_ERR_OUT_OF_BOUNDS, with a warning, when clamped.
@@ -4170,6 +4245,20 @@ static int32_t mb_plc_set_retry_max_delay_ms(modbus_plc_p plc, int32_t tag_id, i
 }
 
 
+static int32_t mb_plc_set_max_reply_wait_ms(modbus_plc_p plc, int32_t tag_id, int32_t value) {
+    int32_t clamped = 0;
+    int32_t rc = mb_clamp(tag_id, "connection_max_reply_wait_ms", value, CONN_MAX_REPLY_WAIT_MIN_MS,
+                          CONN_MAX_REPLY_WAIT_LIMIT_MS, &clamped);
+
+    if(!plc) { return PLCTAG_ERR_NOT_FOUND; }
+
+    /* the handler reads it when it sends, so a request already sent keeps its deadline. */
+    atomic_set_int32(&plc->connection_max_reply_wait_ms, clamped);
+
+    return rc;
+}
+
+
 static int32_t mb_plc_set_max_requests_in_flight(modbus_plc_p plc, int32_t tag_id, int32_t value) {
     int32_t clamped = 0;
     int32_t rc = mb_clamp(tag_id, "max_requests_in_flight", value, 1, MAX_MODBUS_REQUESTS, &clamped);
@@ -4195,6 +4284,13 @@ static int32_t mb_set_connection_retry_max_delay_ms(plc_tag_p raw_tag, int32_t v
     modbus_tag_p tag = (modbus_tag_p)raw_tag;
 
     return mb_plc_set_retry_max_delay_ms(tag->plc, tag->tag_id, value);
+}
+
+
+static int32_t mb_set_connection_max_reply_wait_ms(plc_tag_p raw_tag, int32_t value) {
+    modbus_tag_p tag = (modbus_tag_p)raw_tag;
+
+    return mb_plc_set_max_reply_wait_ms(tag->plc, tag->tag_id, value);
 }
 
 
@@ -4276,6 +4372,12 @@ static const attr_def_t mb_attribs[] = {
      .description = "The longest wait between reconnect attempts, in milliseconds.",
      .get_int = mb_get_connection_retry_max_delay_ms,
      .set_int = mb_set_connection_retry_max_delay_ms},
+
+    {.name = "connectionmaxreplywaitms",
+     .type = ATTR_TYPE_INT,
+     .description = "Drop the connection when the device takes longer than this many milliseconds to answer.",
+     .get_int = mb_get_connection_max_reply_wait_ms,
+     .set_int = mb_set_connection_max_reply_wait_ms},
 
     {.name = "gateway",
      .type = ATTR_TYPE_STRING,
@@ -4468,6 +4570,12 @@ static const attr_def_t mb_connection_tag_attribs[] = {
      .get_int = mb_connection_get_retry_max_delay_ms,
      .set_int = mb_connection_set_retry_max_delay_ms},
 
+    {.name = "connectionmaxreplywaitms",
+     .type = ATTR_TYPE_INT,
+     .description = "Drop the connection when the device takes longer than this many milliseconds to answer.",
+     .get_int = mb_connection_get_max_reply_wait_ms,
+     .set_int = mb_connection_set_max_reply_wait_ms},
+
     {.name = "maxrequestsinflight",
      .type = ATTR_TYPE_INT,
      .description = "How many requests the PLC will have outstanding at once.",
@@ -4529,6 +4637,20 @@ static int32_t mb_connection_set_retry_max_delay_ms(plc_tag_p tag, int32_t value
     modbus_connection_tag_p dt = (modbus_connection_tag_p)tag;
 
     return mb_plc_set_retry_max_delay_ms(dt->plc, tag->tag_id, value);
+}
+
+static int32_t mb_connection_get_max_reply_wait_ms(plc_tag_p tag, int32_t *result) {
+    modbus_connection_tag_p dt = (modbus_connection_tag_p)tag;
+
+    *result = (dt->plc ? atomic_get_int32(&dt->plc->connection_max_reply_wait_ms) : (int32_t)CONN_MAX_REPLY_WAIT_MS);
+
+    return PLCTAG_STATUS_OK;
+}
+
+static int32_t mb_connection_set_max_reply_wait_ms(plc_tag_p tag, int32_t value) {
+    modbus_connection_tag_p dt = (modbus_connection_tag_p)tag;
+
+    return mb_plc_set_max_reply_wait_ms(dt->plc, tag->tag_id, value);
 }
 
 static int32_t mb_connection_get_max_requests_in_flight(plc_tag_p tag, int32_t *result) {

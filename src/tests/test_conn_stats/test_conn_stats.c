@@ -597,7 +597,7 @@ int main(int argc, char **argv) {
     } else if(strcmp(mode, "separate-cip") == 0) {
         rc = run_separate_cip(tag_string, cip_string, other_first);
     } else {
-        /* timeout mode: the server's first unanswered request costs a 2 s wait and a reconnect. */
+        /* timeout mode: the server's first unanswered request costs one connection_max_reply_wait_ms and a reconnect. */
         data_tag = plc_tag_create(tag_string, (strcmp(mode, "timeout") == 0) ? DATA_TIMEOUT * 2 : DATA_TIMEOUT);
         if(data_tag < 0) {
             printf("FAIL: data tag create returned %s.\n", plc_tag_decode_error(data_tag));

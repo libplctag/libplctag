@@ -393,6 +393,11 @@ extern void lib_instance_discard_pending(void);
 /* zero, or at least this many seconds. */
 #define TAG_AUTO_DESTROY_MIN_SEC (10)
 
+/* the default and the bounds of the connection_max_reply_wait_ms attribute, for every protocol. */
+#define CONN_MAX_REPLY_WAIT_MS (10000)
+#define CONN_MAX_REPLY_WAIT_MIN_MS (100)
+#define CONN_MAX_REPLY_WAIT_LIMIT_MS (300000)
+
 extern void plc_tag_generic_tickler(plc_tag_p tag);
 /* Destroy a tag that has idled past destroy_tag_after_idle_sec.  Call holding no tag or PLC lock. */
 extern void plc_tag_generic_auto_destroy(plc_tag_p tag);

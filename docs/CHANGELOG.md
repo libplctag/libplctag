@@ -6,6 +6,7 @@
 
 - Each tag and UDT field in the `@tags` and `@udt/N` JSON has a `data_type` that is the same for every PLC type, such as `INT32`, `FLOAT32`, `BOOL_ARRAY`, `STRING` or `UDT`.  The new `plctag_type_t` enum in `libplctag.h` lists them.  `udt_id`, `is_system` and, for a Rockwell BOOL tag, `bit` go with it.
 - `conn_max_buffer_size` in the tag string limits the size, in bytes, of the connection that the library asks a CIP PLC for: 128 to 4000, default 4000.  The tag that creates the connection sets it; another value from a tag that joins is ignored with a warning.  The size that the PLC accepted is `forward_open_size` on an `@connection` tag, as before.
+- `connection_max_reply_wait_ms` (`ConnectionMaxReplyWaitMs`) is the longest time the library waits for a PLC: for the connection to open, and for the reply to each request.  If it passes, the library drops the connection with an error and connects again.  The default is 10000, 10 seconds, and the range 100 to 300000.  It is the same on AB, Omron and Modbus PLCs, and can be set in the tag string or at runtime.  See "When the PLC Does Not Answer" on the wiki page API.
 - `ab_server --max-conn-size=<n>` refuses connections of more than `<n>` bytes and offers that size instead, as a PLC with a smaller limit does.
 - Strings in that JSON have a `string` object with the layout, under the names of the `str_*` tag attributes.  On ControlLogix and CompactLogix a UDT with the two members `LEN` and `DATA` is a string too, and its `tag_string` has the `str_*` attributes it needs.  To find those, a JSON read of `@tags` or `@udt/N` also reads the definitions of the UDTs that the tags or fields use, so it takes longer than before.
 
@@ -20,10 +21,15 @@
   - **Check your tag strings before you upgrade.**  A program that uses a leading zero now reads and writes another register, and the library gives no warning.  To keep the register it uses today, write that number without the zero: `hr64` for what was `hr0100`.
   - Affected: Modbus register names (`co`, `di`, `hr`, `ir`), the Modbus unit ID in `path`, the port in `gateway`, the number in `@udt/N`, and every attribute that takes an integer.  `elem_count=010` was 8 elements and is now 10.
   - Not affected: numbers without a leading zero, hexadecimal numbers with `0x` (`hr0x10` is still register 16), and the tag names, data file addresses and `path` of Rockwell and Omron PLCs, which were already decimal.
-- **A `plc_tag_write()` that the PLC may have done already is not sent again when the connection fails.**  It ends with `PLCTAG_ERR_BAD_CONNECTION`.  Before, the library sent it again on each new connection, so the PLC could do one write several times, and the program saw `PLCTAG_STATUS_OK`.
+- **A `plc_tag_write()` that the PLC may have done already is not sent again when the connection fails.**  It ends with `PLCTAG_ERR_BAD_CONNECTION`.  Before, the library sent it again on each new connection, so the PLC could do one write several times, and the program saw `PLCTAG_STATUS_OK`.  AB and Omron PLCs had this since 2.6.6.  (#705; thanks to @boeboe for reporting this!)
   - **Handle the error:** read the value back before you write again, because the PLC may have done the write, or a part of it if the tag needs more than one packet.
-  - A write that did not reach the PLC is still sent when the connection is back.  So are reads and automatic writes (`auto_sync_write_ms`): the PLC can get an automatic write more than once.
+  - A write that did not reach the PLC is still sent when the connection is back.  So are automatic writes (`auto_sync_write_ms`), which the PLC can get more than once, and reads, but for those that got no reply in time (next entry).
   - This covers all protocols, writes of a single bit and `@raw` requests.  It is best effort: in rare cases, when a connection fails at the wrong moment, the PLC can still get a write twice.
+- **A PLC now has 10 seconds to answer a request.**  Before, it had 2 seconds on AB and Omron PLCs, and no limit on Modbus.  Set `connection_max_reply_wait_ms` for another limit.
+  - **On Modbus, raise it if a device needs more than 10 seconds for a reply.**
+  - A read without a reply ends with `PLCTAG_ERR_BAD_CONNECTION`, also if the timeout of the call is longer.  Before, AB and Omron PLCs got it again every 2 seconds, until the call timed out.
+  - An automatic read without a reply is tried again in its next period.  On AB and Omron PLCs, an automatic read that takes longer than its period now skips periods, as it did on Modbus, and does not start again at once.
+  - To find out sooner that an AB or Omron PLC is gone, set a lower value: 2000 is the old limit.
 - A Modbus tag must lie within registers 0 to 65535, and the register number must be the end of its name.  Otherwise the create fails with `PLCTAG_ERR_CREATE`.  Before, such a tag used another register without an error: `hr70000` was register 4464, `hr-5` was 65531, and `hr10.3` and `hr10[3]` were 10.  A tag whose last element was past 65535 went on at register 0 or later.
 - `@tags` with `data_format=json` has a new field, `dim_starts`: the first index of each dimension.  It is always 0 on Rockwell PLCs; an Omron array can start at another index.
 - On Omron NJ/NX, the `tag_string` of an array in the `@tags` JSON has `elem_count=1`.  The PLC refuses any other count for a variable read by name, and sends the whole array for a count of one.
@@ -43,6 +49,10 @@
 
 ### Fixed
 
+- A Modbus device that did not answer one request, with the network connection still up, stopped all tags on that connection for good.
+- An AB or Omron PLC that needed more than 2 seconds for a reply got the same read again and again, and the read never succeeded.  A `plc_tag_write()` ended with `PLCTAG_ERR_BAD_CONNECTION` after 2 seconds, whatever its timeout.
+- On AB and Omron PLCs, one automatic read or write that the PLC never answered stopped all other tags on the connection.
+- On AB and Omron PLCs, an automatic write that waited for the connection sent its old value first and then the newest one.  Only the newest one is sent now, as on Modbus.
 - 2.7.4 failed Omron NJ/NX reads that 2.7.3 did with `PLCTAG_ERR_BAD_REPLY`: a whole array read by name with `elem_count=1`, one element of a BOOL array, and strings of more than 82 characters.
 - 2.7.4 could not read some large UDTs, such as `AXIS_CIP_DRIVE`: `@udt/N` failed with `PLCTAG_ERR_BAD_REPLY`.  This was seen on a ControlLogix L81 with firmware v31.
 - 2.7.4 could not read a tag of CIP type 0xCC, `LDT` on ControlLogix and CompactLogix: the read failed with `PLCTAG_ERR_BAD_REPLY`.

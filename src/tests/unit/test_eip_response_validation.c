@@ -304,7 +304,9 @@ static client_result_t run_against_hostile_server(corruption_t corruption) {
 
     // NOLINTNEXTLINE
     snprintf(attribs, sizeof(attribs),
-             "protocol=ab-eip&gateway=127.0.0.1:%d&path=1,0&plc=ControlLogix&elem_count=1&name=DummyTag", state.port);
+             "protocol=ab-eip&gateway=127.0.0.1:%d&path=1,0&plc=ControlLogix&elem_count=1&name=DummyTag"
+             "&connection_max_reply_wait_ms=1000",
+             state.port);
 
     /* the create is expected to fail; we care about how the server saw the client behave. */
     tag_id = plc_tag_create(attribs, 3000);

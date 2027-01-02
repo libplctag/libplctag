@@ -1199,6 +1199,16 @@ static int32_t ab_get_connection_retry_max_delay_ms(plc_tag_p raw_tag, int32_t *
 }
 
 
+static int32_t ab_get_connection_max_reply_wait_ms(plc_tag_p raw_tag, int32_t *result) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    /* no session means the session that will be created uses the default. */
+    *result = (tag->session ? atomic_get_int32(&tag->session->connection_max_reply_wait_ms) : (int32_t)CONN_MAX_REPLY_WAIT_MS);
+
+    return PLCTAG_STATUS_OK;
+}
+
+
 static int32_t ab_set_connection_inactivity_timeout_ms(plc_tag_p raw_tag, int32_t value) {
     ab_tag_p tag = (ab_tag_p)raw_tag;
 
@@ -1210,6 +1220,13 @@ static int32_t ab_set_connection_retry_max_delay_ms(plc_tag_p raw_tag, int32_t v
     ab_tag_p tag = (ab_tag_p)raw_tag;
 
     return session_set_retry_max_delay_ms(tag->session, tag->tag_id, value);
+}
+
+
+static int32_t ab_set_connection_max_reply_wait_ms(plc_tag_p raw_tag, int32_t value) {
+    ab_tag_p tag = (ab_tag_p)raw_tag;
+
+    return session_set_max_reply_wait_ms(tag->session, tag->tag_id, value);
 }
 
 
@@ -1468,6 +1485,12 @@ const attr_def_t ab_attribs[] = {
      .get_int = ab_get_connection_retry_max_delay_ms,
      .set_int = ab_set_connection_retry_max_delay_ms},
 
+    {.name = "connectionmaxreplywaitms",
+     .type = ATTR_TYPE_INT,
+     .description = "Drop the connection when the PLC takes longer than this many milliseconds to answer.",
+     .get_int = ab_get_connection_max_reply_wait_ms,
+     .set_int = ab_set_connection_max_reply_wait_ms},
+
     {.name = "rawtagtypebytes",
      .type = ATTR_TYPE_BYTES,
      .description = "The encoded CIP type information for this tag.",
@@ -1649,6 +1672,8 @@ int check_tag_name(ab_tag_p tag, const char *name) {
 int check_request_status_unsafe(ab_tag_p tag) {
     int rc = PLCTAG_STATUS_OK;
     ab_request_p request = NULL;
+    bool conn_failed = false;
+    bool in_progress = false;
 
     /* check early for null pointers */
     if(!tag) {
@@ -1697,6 +1722,7 @@ int check_request_status_unsafe(ab_tag_p tag) {
                 pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_WARN, tag->tag_id, "Request completed with error status %s.",
                        plc_tag_decode_error(request->status));
                 rc = request->status;
+                conn_failed = request->conn_failed;
                 break;
             }
         }
@@ -1711,10 +1737,30 @@ int check_request_status_unsafe(ab_tag_p tag) {
     /* if this is still hanging around, release the reference */
     if(request) { request = rc_dec(request); }
 
-    if(rc_is_error(rc)) {
-        /* an abort has stopped the operation already, and ends it in plc_tag_abort_impl_unsafe(). */
-        bool in_progress = (tag->read_in_progress || tag->write_in_progress);
+    /* an abort has stopped the operation already, and ends it in plc_tag_abort_impl_unsafe(). */
+    in_progress = (tag->read_in_progress || tag->write_in_progress);
 
+    /*
+     * An automatic write and the read of a create go on until the PLC answers.  Each starts again when its connection
+     * failed, the write also when there is new data while it still waits for a connection: the PLC gets the newest data
+     * only.  It is still the same operation: no events.
+     */
+    if(tag->write_in_flight && tag->write_is_automatic
+       && (conn_failed
+           || (rc == PLCTAG_STATUS_PENDING && tag->tag_is_dirty
+               && atomic_get_int32(&tag->session->connection_status) != PLCTAG_CONN_STATUS_UP))) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, tag->tag_id, "Starting the automatic write again.");
+        ab_tag_abort_request_unsafe(tag);
+        tag->tag_is_dirty = 0;
+        tag->auto_sync_next_write = 0;
+        rc = tag->vtable->write((plc_tag_p)tag);
+    } else if(conn_failed && !tag->create_done) {
+        pdebug(DEBUG_MODULE_AB_COMMON, DEBUG_INFO, tag->tag_id, "Starting the read of the create again.");
+        ab_tag_abort_request_unsafe(tag);
+        rc = tag->vtable->read((plc_tag_p)tag);
+    }
+
+    if(rc_is_error(rc)) {
         /* the request is dead, from session side. */
         ab_tag_abort_request_unsafe(tag);
 

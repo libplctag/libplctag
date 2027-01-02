@@ -34,6 +34,7 @@
 #include <inttypes.h>
 #include <libplctag/lib/libplctag.h>
 #include <libplctag/lib/conn_stats.h>
+#include <libplctag/lib/tag.h>
 #include <libplctag/protocols/ab/ab_common.h>
 #include <libplctag/protocols/ab/cip.h>
 #include <libplctag/protocols/ab/defs.h>
@@ -188,7 +189,8 @@ static int send_some(cip_conn_p session, int timeout_ms);
 static void recv_begin(cip_conn_p session);
 static int recv_some(cip_conn_p session, int timeout_ms);
 static int recv_finish(cip_conn_p session);
-static void exchange_start(cip_conn_p session, exchange_t *ex, bool want_reply);
+static void exchange_start(cip_conn_p session, exchange_t *ex, bool want_reply, int32_t limit_ms);
+static int32_t reply_limit_ms(cip_conn_p session);
 static ex_result_t exchange_step(cip_conn_p session, exchange_t *ex);
 static int exchange_wait_events(const exchange_t *ex);
 static int unpack_response(cip_conn_p session, ab_request_p request, int sub_packet, bool packed);
@@ -380,6 +382,20 @@ extern int32_t session_set_retry_max_delay_ms(cip_conn_p session, int32_t tag_id
 }
 
 
+extern int32_t session_set_max_reply_wait_ms(cip_conn_p session, int32_t tag_id, int32_t value) {
+    int32_t clamped = 0;
+    int32_t rc = session_clamp(tag_id, "connection_max_reply_wait_ms", value, CONN_MAX_REPLY_WAIT_MIN_MS,
+                               CONN_MAX_REPLY_WAIT_LIMIT_MS, &clamped);
+
+    if(!session) { return PLCTAG_ERR_NOT_FOUND; }
+
+    /* the handler reads it when it sends, so a request already sent keeps its limit. */
+    atomic_set_int32(&session->connection_max_reply_wait_ms, clamped);
+
+    return rc;
+}
+
+
 extern int32_t session_set_only_use_old_forward_open(cip_conn_p session, int32_t tag_id, int32_t value) {
     if(value != 0 && value != 1) {
         pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, tag_id, "conn_only_use_old_forward_open must be 0 or 1, not %d.", value);
@@ -481,6 +497,7 @@ int session_find_or_create(cip_conn_p *tag_session, attr attribs, int *is_new_se
                 /* the defaults; a value in the tag string is applied below, as for a joining tag. */
                 atomic_init_int32(&session->connection_inactivity_timeout_ms, SESSION_DISCONNECT_TIMEOUT);
                 atomic_init_int32(&session->connection_retry_max_delay_ms, RETRY_WAIT_MAX_MS);
+                atomic_init_int32(&session->connection_max_reply_wait_ms, CONN_MAX_REPLY_WAIT_MS);
 
                 new_session = 1;
             }
@@ -509,6 +526,11 @@ int session_find_or_create(cip_conn_p *tag_session, attr attribs, int *is_new_se
             if(attr_get_str(attribs, "connection_retry_max_delay_ms", NULL)) {
                 session_set_retry_max_delay_ms(session, 0,
                                                attr_get_int(attribs, "connection_retry_max_delay_ms", RETRY_WAIT_MAX_MS));
+            }
+
+            if(attr_get_str(attribs, "connection_max_reply_wait_ms", NULL)) {
+                session_set_max_reply_wait_ms(session, 0,
+                                              attr_get_int(attribs, "connection_max_reply_wait_ms", CONN_MAX_REPLY_WAIT_MS));
             }
 
             if(attr_get_str(attribs, "conn_only_use_old_forward_open", NULL)) {
@@ -1038,7 +1060,7 @@ int session_register(cip_conn_p session, exchange_t *ex) {
 
     session->data_size = sizeof(eip_session_reg_req);
 
-    exchange_start(session, ex, true);
+    exchange_start(session, ex, true, reply_limit_ms(session));
 
     return PLCTAG_STATUS_PENDING;
 }
@@ -1079,7 +1101,7 @@ int session_unregister(cip_conn_p session, exchange_t *ex) {
 
     session->data_size = sizeof(eip_encap);
 
-    exchange_start(session, ex, false);
+    exchange_start(session, ex, false, SESSION_CLOSE_TIMEOUT);
 
     return PLCTAG_STATUS_PENDING;
 }
@@ -1321,7 +1343,7 @@ typedef struct session_sm_s {
 static int fo_step(cip_conn_p session, session_sm_t *sm);
 static int requests_step(cip_conn_p session, session_sm_t *sm);
 static bool may_have_arrived(cip_conn_p session, const exchange_t *ex);
-static void requeue_batch(cip_conn_p session, req_batch_t *b, bool arrived);
+static void requeue_batch(cip_conn_p session, req_batch_t *b, const exchange_t *ex);
 
 
 static uint16_t min_u16(uint16_t a, uint16_t b) { return a < b ? a : b; }
@@ -1511,7 +1533,7 @@ static int fo_step(cip_conn_p session, session_sm_t *sm) {
                    (unsigned int)fo->size, (fo->size > CIP_FO_PLAIN_MAX_SIZE ? "Large" : "plain"));
 
             encode_forward_open(session, fo->size > CIP_FO_PLAIN_MAX_SIZE);
-            exchange_start(session, &sm->ex, true);
+            exchange_start(session, &sm->ex, true, reply_limit_ms(session));
             fo->state = FO_EXCHANGE;
 
             return PLCTAG_STATUS_PENDING;
@@ -1705,6 +1727,7 @@ static phase_t open_socket_phase(cip_conn_p session, session_sm_t *sm) {
     session_set_connection_status(session, PLCTAG_CONN_STATUS_CONNECTING, PLCTAG_STATUS_PENDING);
 
     rc = session_open_socket(session);
+    sm->timeout_time = time_ms() + reply_limit_ms(session);
 
     if(rc != PLCTAG_STATUS_OK && rc != PLCTAG_STATUS_PENDING) {
         pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, 0, "session connect failed %s!", plc_tag_decode_error(rc));
@@ -1724,7 +1747,7 @@ static phase_t connect_wait_phase(cip_conn_p session, session_sm_t *sm) {
 
     rc = socket_connect_tcp_check(session->sock, 20); /* MAGIC */
 
-    if(rc == PLCTAG_ERR_TIMEOUT) { return PHASE_PENDING; }
+    if(rc == PLCTAG_ERR_TIMEOUT && sm->now < sm->timeout_time) { return PHASE_PENDING; }
 
     if(rc != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, 0, "Session connect failed %s!", plc_tag_decode_error(rc));
@@ -2096,7 +2119,7 @@ THREAD_FUNC(session_handler) {
     }
 
     /* a batch in flight goes back on the queue, where the destructor releases it. */
-    requeue_batch(session, &sm.batch, false);
+    requeue_batch(session, &sm.batch, NULL);
 
     /* each handler says its own goodbye, so a shutdown closes every connection at once. */
     session_say_goodbye(session);
@@ -2244,10 +2267,16 @@ static bool may_have_arrived(cip_conn_p session, const exchange_t *ex) {
 
 
 /*
- * Put a batch back at the front of the queue, in order, after a failure.  If the PLC can have the batch, the writes
- * from plc_tag_write() end with an error instead: sent again, they could be done twice.
+ * Put a batch back on the queue, in order, after a failure.  ex is its exchange, or NULL if it was not sent.  These
+ * requests end with PLCTAG_ERR_BAD_CONNECTION instead:
+ *   - a write from plc_tag_write() that the PLC can have: sent again, it could be done twice.
+ *   - any other, if the reply was later than connection_max_reply_wait_ms.  check_request_status_unsafe() starts an
+ *     automatic write and the read of a create again.
+ * The batch goes to the front, and after a late reply to the back: a PLC that never answers it does not stop the rest.
  */
-static void requeue_batch(cip_conn_p session, req_batch_t *b, bool arrived) {
+static void requeue_batch(cip_conn_p session, req_batch_t *b, const exchange_t *ex) {
+    bool arrived = (ex && may_have_arrived(session, ex));
+    bool late = (ex && ex->rc == PLCTAG_ERR_TIMEOUT);
     int32_t lost = 0;
 
     if(b->count > 0) {
@@ -2256,14 +2285,17 @@ static void requeue_batch(cip_conn_p session, req_batch_t *b, bool arrived) {
 
     /* session->requests is also written by session_add_request() under the same mutex. */
     critical_block(&session->session_mutex) {
+        int place = late ? vector_length(session->requests) : 0;
+
         for(int i = b->count - 1; i >= 0; i--) {
-            if(b->reqs[i] && arrived && b->reqs[i]->write_once) {
+            if(b->reqs[i] && (b->reqs[i]->write_once ? arrived : late)) {
                 pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, b->reqs[i]->tag_id,
-                       "The connection failed after this write was sent, so it is not sent again.");
+                       "The connection failed after this request was sent, so it is not sent again.");
+                b->reqs[i]->conn_failed = true;
                 fail_request_unsafe(b->reqs[i], PLCTAG_ERR_BAD_CONNECTION);
                 lost++;
             } else if(b->reqs[i]) {
-                vector_insert(session->requests, 0, b->reqs[i]);
+                vector_insert(session->requests, place, b->reqs[i]);
             }
             b->reqs[i] = NULL;
         }
@@ -2403,7 +2435,7 @@ static int start_batch(cip_conn_p session, session_sm_t *sm) {
 
     if((rc = prepare_request(session)) != PLCTAG_STATUS_OK) { return rc; }
 
-    exchange_start(session, &sm->ex, true);
+    exchange_start(session, &sm->ex, true, reply_limit_ms(session));
     b->state = REQ_EXCHANGE;
 
     return PLCTAG_STATUS_PENDING;
@@ -2411,7 +2443,8 @@ static int start_batch(cip_conn_p session, session_sm_t *sm) {
 
 
 /* hand each request its reply.  One that cannot take it goes back on the queue with the rest. */
-static int deliver_batch(cip_conn_p session, req_batch_t *b) {
+static int deliver_batch(cip_conn_p session, session_sm_t *sm) {
+    req_batch_t *b = &sm->batch;
     int rc = PLCTAG_STATUS_OK;
     int32_t delivered = 0;
     int32_t aborted = 0;
@@ -2439,7 +2472,7 @@ static int deliver_batch(cip_conn_p session, req_batch_t *b) {
     plc_tag_tickler_wake();
 
     if(rc != PLCTAG_STATUS_OK) {
-        requeue_batch(session, b, true);
+        requeue_batch(session, b, &sm->ex);
         return rc;
     }
 
@@ -2490,7 +2523,7 @@ static int requests_single_step(cip_conn_p session, session_sm_t *sm) {
         if(!take_batch(session, b)) { return PLCTAG_STATUS_OK; }
 
         if((rc = start_batch(session, sm)) != PLCTAG_STATUS_PENDING) {
-            requeue_batch(session, b, false);
+            requeue_batch(session, b, NULL);
             return rc;
         }
 
@@ -2499,11 +2532,11 @@ static int requests_single_step(cip_conn_p session, session_sm_t *sm) {
 
     switch(exchange_step(session, &sm->ex)) {
         case EX_PENDING: return PLCTAG_STATUS_PENDING;
-        case EX_FAILED: requeue_batch(session, b, may_have_arrived(session, &sm->ex)); return sm->ex.rc;
+        case EX_FAILED: requeue_batch(session, b, &sm->ex); return sm->ex.rc;
         case EX_DONE: break;
     }
 
-    return deliver_batch(session, b);
+    return deliver_batch(session, sm);
 }
 
 
@@ -2522,7 +2555,7 @@ static int requests_packed_step(cip_conn_p session, session_sm_t *sm) {
         if(!take_batch(session, b)) { return PLCTAG_STATUS_OK; }
 
         if((rc = start_batch(session, sm)) != PLCTAG_STATUS_PENDING) {
-            requeue_batch(session, b, false);
+            requeue_batch(session, b, NULL);
             return rc;
         }
 
@@ -2531,13 +2564,13 @@ static int requests_packed_step(cip_conn_p session, session_sm_t *sm) {
 
     switch(exchange_step(session, &sm->ex)) {
         case EX_PENDING: return PLCTAG_STATUS_PENDING;
-        case EX_FAILED: requeue_batch(session, b, may_have_arrived(session, &sm->ex)); return sm->ex.rc;
+        case EX_FAILED: requeue_batch(session, b, &sm->ex); return sm->ex.rc;
         case EX_DONE: break;
     }
 
     if((rc = check_packed_reply(session, b, &refused_rc)) != PLCTAG_STATUS_OK) {
         pdebug(DEBUG_MODULE_AB_SESSION, DEBUG_WARN, 0, "Bad packed reply, %s!", plc_tag_decode_error(rc));
-        requeue_batch(session, b, true);
+        requeue_batch(session, b, &sm->ex);
         return rc;
     }
 
@@ -2546,7 +2579,7 @@ static int requests_packed_step(cip_conn_p session, session_sm_t *sm) {
         return PLCTAG_STATUS_OK;
     }
 
-    return deliver_batch(session, b);
+    return deliver_batch(session, sm);
 }
 
 
@@ -3183,10 +3216,14 @@ int recv_finish(cip_conn_p session) {
 }
 
 
-/* start an exchange of the packet in session->data. */
-void exchange_start(cip_conn_p session, exchange_t *ex, bool want_reply) {
+/* how long to wait for a connect or for the reply to a request that is sent now. */
+static int32_t reply_limit_ms(cip_conn_p session) { return atomic_get_int32(&session->connection_max_reply_wait_ms); }
+
+
+/* start an exchange of the packet in session->data.  It fails with PLCTAG_ERR_TIMEOUT after limit_ms. */
+void exchange_start(cip_conn_p session, exchange_t *ex, bool want_reply, int32_t limit_ms) {
     ex->want_reply = want_reply;
-    ex->deadline = time_ms() + SESSION_DEFAULT_TIMEOUT;
+    ex->deadline = time_ms() + limit_ms;
     ex->start_us = time_us();
     conn_stats_requests_in_flight(&session->stats, 1);
     ex->rc = send_begin(session);
@@ -3577,7 +3614,7 @@ int session_forward_close(cip_conn_p session, exchange_t *ex) {
     /* set the size of the request */
     session->data_size = (uint32_t)(data - (session->data));
 
-    exchange_start(session, ex, true);
+    exchange_start(session, ex, true, SESSION_CLOSE_TIMEOUT);
 
     return PLCTAG_STATUS_PENDING;
 }
@@ -3623,7 +3660,7 @@ int session_identify(cip_conn_p session, exchange_t *ex) {
         if(rc == PLCTAG_STATUS_OK) { rc = prepare_request(session); }
         if(rc != PLCTAG_STATUS_OK) { return rc; }
 
-        exchange_start(session, ex, true);
+        exchange_start(session, ex, true, reply_limit_ms(session));
 
         return PLCTAG_STATUS_PENDING;
     }

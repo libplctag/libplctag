@@ -65,6 +65,8 @@ static int32_t connection_get_inactivity_timeout_ms(plc_tag_p tag, int32_t *resu
 static int32_t connection_set_inactivity_timeout_ms(plc_tag_p tag, int32_t value);
 static int32_t connection_get_retry_max_delay_ms(plc_tag_p tag, int32_t *result);
 static int32_t connection_set_retry_max_delay_ms(plc_tag_p tag, int32_t value);
+static int32_t connection_get_max_reply_wait_ms(plc_tag_p tag, int32_t *result);
+static int32_t connection_set_max_reply_wait_ms(plc_tag_p tag, int32_t value);
 static int32_t connection_get_only_use_old_forward_open(plc_tag_p tag, int32_t *result);
 static int32_t connection_set_only_use_old_forward_open(plc_tag_p tag, int32_t value);
 static int32_t connection_get_max_buffer_size(plc_tag_p tag, int32_t *result);
@@ -94,6 +96,12 @@ static const attr_def_t connection_tag_attribs[] = {
      .description = "The longest wait between reconnect attempts, in milliseconds.",
      .get_int = connection_get_retry_max_delay_ms,
      .set_int = connection_set_retry_max_delay_ms},
+
+    {.name = "connectionmaxreplywaitms",
+     .type = ATTR_TYPE_INT,
+     .description = "Drop the connection when the PLC takes longer than this many milliseconds to answer.",
+     .get_int = connection_get_max_reply_wait_ms,
+     .set_int = connection_set_max_reply_wait_ms},
 
     {.name = "connonlyuseoldforwardopen",
      .type = ATTR_TYPE_INT,
@@ -373,6 +381,21 @@ static int32_t connection_set_retry_max_delay_ms(plc_tag_p tag, int32_t value) {
     ab_connection_tag_t *conn_tag = (ab_connection_tag_t *)tag;
 
     return session_set_retry_max_delay_ms(conn_tag->session, tag->tag_id, value);
+}
+
+static int32_t connection_get_max_reply_wait_ms(plc_tag_p tag, int32_t *result) {
+    ab_connection_tag_t *conn_tag = (ab_connection_tag_t *)tag;
+
+    *result = (conn_tag->session ? atomic_get_int32(&conn_tag->session->connection_max_reply_wait_ms)
+                                 : (int32_t)CONN_MAX_REPLY_WAIT_MS);
+
+    return PLCTAG_STATUS_OK;
+}
+
+static int32_t connection_set_max_reply_wait_ms(plc_tag_p tag, int32_t value) {
+    ab_connection_tag_t *conn_tag = (ab_connection_tag_t *)tag;
+
+    return session_set_max_reply_wait_ms(conn_tag->session, tag->tag_id, value);
 }
 
 static int32_t connection_get_only_use_old_forward_open(plc_tag_p tag, int32_t *result) {

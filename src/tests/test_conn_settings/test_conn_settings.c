@@ -35,8 +35,8 @@
 /*
  * Connection settings: the connection takes the latest value it is given, from any tag on it, at any time.
  *
- * The settings are connection_inactivity_timeout_ms, connection_retry_max_delay_ms and, on Modbus,
- * max_requests_in_flight.  A tag string sets them for the tag that creates the connection and for one that joins it;
+ * The settings are connection_inactivity_timeout_ms, connection_retry_max_delay_ms, connection_max_reply_wait_ms and, on
+ * Modbus, max_requests_in_flight.  A tag string sets them for the tag that creates the connection and for one that joins it;
  * plc_tag_set_int_attribute() sets them through any data tag or @connection tag on the connection.  Out of range is
  * clamped with a warning: create still succeeds, a set returns PLCTAG_ERR_OUT_OF_BOUNDS.
  *
@@ -100,17 +100,18 @@ typedef struct {
 static const setting_t settings[] = {
     {"connection_inactivity_timeout_ms", 100, 30000, 30000, 5000},
     {"connection_retry_max_delay_ms", 100, 300000, 10000, 2000},
+    {"connection_max_reply_wait_ms", 100, 300000, 10000, 3000},
     {"max_requests_in_flight", 1, 16, 1, 4},
 };
 
 static const char *tag_string = NULL;
 static const char *conn_tag_string = NULL;
 static const char *mode = "functional";
-static int32_t setting_count = 2; /* 3 with --max-requests */
+static int32_t setting_count = 3; /* 4 with --max-requests */
 
 /* filled by the logger callback, which runs on library threads. */
 static compat_mutex_t log_mutex;
-static int32_t warn_count[3];
+static int32_t warn_count[4];
 static int32_t max_size_warn_count = 0;
 static int32_t retry_count = 0;
 static int32_t retry_max_wait_ms = 0;
@@ -166,7 +167,7 @@ static void parse_args(int argc, char **argv) {
         } else if(!strncmp(argv[i], "--conn-tag=", 11)) {
             conn_tag_string = argv[i] + 11;
         } else if(!strcmp(argv[i], "--max-requests")) {
-            setting_count = 3;
+            setting_count = 4;
         } else if(!strncmp(argv[i], "--mode=", 7)) {
             mode = argv[i] + 7;
         } else {
@@ -193,7 +194,7 @@ static void logger(int32_t tag_id, int debug_level, const char *message) {
     compat_mutex_lock(&log_mutex);
 
     if(strstr(message, "must be between")) {
-        for(int32_t i = 0; i < 3; i++) {
+        for(int32_t i = 0; i < 4; i++) {
             if(strstr(message, settings[i].name)) { warn_count[i]++; }
         }
     }
@@ -489,7 +490,7 @@ static void check_max_requests_drain(void) {
     wait_reads(tags);
     run_batch(tags); /* and the connection goes on under the new limit */
 
-    expect_value(tags[0], &settings[2], 2, "after lowering with reads in flight");
+    expect_value(tags[0], &settings[3], 2, "after lowering with reads in flight");
 
     for(int32_t i = 0; i < BATCH_SIZE; i++) { plc_tag_destroy(tags[i]); }
     plc_tag_destroy(c);
@@ -884,7 +885,7 @@ int main(int argc, char **argv) {
         check_join_out_of_range();
         check_setters();
         check_conn_tag();
-        if(setting_count == 3) { check_max_requests_drain(); }
+        if(setting_count == 4) { check_max_requests_drain(); }
     } else if(!strcmp(mode, "idle-join")) {
         check_idle_join();
     } else if(!strcmp(mode, "retry-runtime")) {

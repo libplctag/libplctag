@@ -1056,7 +1056,7 @@ def build_manifest() -> Manifest:
     sec.test("connection statistics: idle disconnect and reconnect (AB ControlLogix)",
               [exe("test_conn_stats"), "--mode=idle", "--forward-open", conn_stats_tag], T, server=cip_ops_server(0))
     sec.test("connection statistics: request timeout (AB ControlLogix)",
-              [exe("test_conn_stats"), "--mode=timeout", conn_stats_tag], T,
+              [exe("test_conn_stats"), "--mode=timeout", f"{conn_stats_tag}&connection_max_reply_wait_ms=2000"], T,
               server=ServerSpec(exe_path=exe("ab_server"),
                                 args_template=["--debug", "--plc=ControlLogix", "--port={PORT}", "--path=1,0",
                                                "--tag=TestBigArray:DINT[2000]", "--no_reply=1"],
@@ -2519,15 +2519,16 @@ def build_manifest() -> Manifest:
     # A plc_tag_write() is done once when its connection fails, on every protocol.  The test has its own proxy.
     for family, server_args in (
             ("logix", ["--plc=ControlLogix", "--path=1,0", "--tag=Big:DINT[2500]", "--tag=WrTag:DINT[1]",
-                       "--tag=RdTag:DINT[1]", "--tag=First:DINT[1]"]),
+                       "--tag=RdTag:DINT[1]", "--tag=First:DINT[1]", "--tag=Other:DINT[10]"]),
             ("plc5", ["--plc=PLC/5", "--tag=N7[10]"]),
             ("slc", ["--plc=SLC500", "--tag=N7[10]"]),
             ("lgxpccc", ["--plc=LgxPccc", "--path=1,0", "--tag=N7[10]"]),
             ("modbus", None)):
-        sec.test(f"a write is not done twice when its connection fails ({family})",
-                  [exe("test_write_once"), "{PORT}", family], F,
-                  server=mb_fault_server() if server_args is None else
-                  ServerSpec(exe_path=exe("ab_server"), args_template=["--port={PORT}", *server_args]))
+        for name, mode in ((f"a write is not done twice when its connection fails ({family})", []),
+                           (f"connection_max_reply_wait_ms: a PLC that is slow or does not answer ({family})", ["no-reply"])):
+            sec.test(name, [exe("test_write_once"), "{PORT}", family, *mode], F,
+                      server=mb_fault_server() if server_args is None else
+                      ServerSpec(exe_path=exe("ab_server"), args_template=["--port={PORT}", *server_args]))
     sec.test("transaction ID wraps past 65535 (Modbus)",
               [exe("test_modbus_ops"), "--mode=tid-wrap", "--count=16", f"{mb_ops_base}&max_requests_in_flight=16"], S,
               server=mb_fault_server("--reorder=true"))

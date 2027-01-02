@@ -45,7 +45,8 @@
 
 /* #define MAX_SESSION_HOST    (128) */
 
-#    define SESSION_DEFAULT_TIMEOUT (2000)
+/* how long each step of closing a connection can take.  Closing is best effort, and a shutdown waits for it. */
+#    define SESSION_CLOSE_TIMEOUT (2000)
 /* the bounds of the conn_max_buffer_size attribute.  The top is also the default: no PLC type asks for more. */
 #    define CONN_MAX_BUFFER_SIZE_MIN (128)
 #    define CONN_MAX_BUFFER_SIZE_LIMIT MAX_CIP_LGX_MSG_SIZE_EX
@@ -140,6 +141,9 @@ struct cip_conn_t {
     /* the longest wait between reconnects, from the connection_retry_max_delay_ms attribute. */
     atomic_int32_t connection_retry_max_delay_ms;
 
+    /* the longest wait for a connect or a reply, from the connection_max_reply_wait_ms attribute. */
+    atomic_int32_t connection_max_reply_wait_ms;
+
     /* the route alone, which an Unconnected Send carries. */
     uint8_t *route_path;
     uint8_t route_path_size;
@@ -232,6 +236,9 @@ struct ab_request_t {
     /* a write from plc_tag_write(): not sent again once the PLC can have it. */
     bool write_once;
 
+    /* ended because its connection failed, not by an answer of the PLC. */
+    bool conn_failed;
+
     /* allow requests to be packed in the session */
     int allow_packing;
 
@@ -285,6 +292,7 @@ extern int session_find_or_create(cip_conn_p *session, attr attribs, int *is_new
 /* clamp, set on the shared connection, and return PLCTAG_ERR_OUT_OF_BOUNDS if clamped; any tag, any time. */
 extern int32_t session_set_inactivity_timeout_ms(cip_conn_p session, int32_t tag_id, int32_t value);
 extern int32_t session_set_retry_max_delay_ms(cip_conn_p session, int32_t tag_id, int32_t value);
+extern int32_t session_set_max_reply_wait_ms(cip_conn_p session, int32_t tag_id, int32_t value);
 /* 0 or 1, else PLCTAG_ERR_OUT_OF_BOUNDS; used from the next Forward Open, so after a reconnect from scratch. */
 extern int32_t session_set_only_use_old_forward_open(cip_conn_p session, int32_t tag_id, int32_t value);
 /* the setting, or 1 when the PLC type has no Large Forward Open. */

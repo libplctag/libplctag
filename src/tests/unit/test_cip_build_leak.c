@@ -603,6 +603,60 @@ static void test_payload_grows_after_buffer(void **state) {
 }
 
 
+static int start_fails(plc_tag_p tag) {
+    ((ab_tag_p)tag)->read_in_progress = 0;
+    ((ab_tag_p)tag)->write_in_progress = 0;
+
+    return PLCTAG_ERR_NO_MEM;
+}
+
+
+/*
+ * The connection failed, and the automatic write or the read of a create cannot start again: the operation ends with that
+ * error.  If it stayed in flight, the tag would refuse every later operation.
+ */
+static void test_restart_fails(void **state) {
+    struct tag_vtable_t vtable = {.read = start_fails, .write = start_fails};
+
+    (void)state;
+
+    for(int32_t is_write = 0; is_write < 2; is_write++) {
+        ab_tag_p tag = make_tag();
+        ab_request_p req = NULL;
+
+        assert_int_equal(test_reuse_request(NULL, NULL, 1, &req), PLCTAG_STATUS_OK);
+        req->status = PLCTAG_ERR_BAD_CONNECTION;
+        req->conn_failed = true;
+        req->resp_received = 1;
+
+        tag->req = req;
+        tag->vtable = &vtable;
+        tag->status = PLCTAG_STATUS_PENDING;
+        tag->create_done = (is_write != 0);
+        if(is_write) {
+            tag->write_in_flight = 1;
+            tag->write_is_automatic = 1;
+            tag->write_in_progress = 1;
+        } else {
+            tag->read_in_flight = 1;
+            tag->read_in_progress = 1;
+        }
+
+        assert_int_equal(check_request_status_unsafe(tag), PLCTAG_ERR_NO_MEM);
+        assert_int_equal(tag->status, PLCTAG_ERR_NO_MEM);
+        assert_int_equal(tag->read_complete, !is_write);
+        assert_int_equal(tag->write_complete, is_write);
+
+        if(tag->spare_req) {
+            REQUEST_SPARE_UNPOISON(tag->spare_req);
+            tag->spare_req = rc_dec(tag->spare_req);
+        }
+        mutex_destroy(&tag->api_mutex);
+        free(tag);
+    }
+}
+
+
 /* the longest name needs exactly this much: one byte less is refused, and this much is not. */
 static void test_exact_fit(void **state) {
     const int fragmented_read = 1 + MAX_NAME_SIZE + 2 + 4; /* service, name, element count, offset */
@@ -684,7 +738,7 @@ int main(void) {
         cmocka_unit_test(test_bit_write_too_small), cmocka_unit_test(test_bit_write_add_fails),
         cmocka_unit_test(test_name_stays_in_buffer), cmocka_unit_test(test_payload_grows_after_buffer),
         cmocka_unit_test(test_exact_fit),           cmocka_unit_test(test_bit_past_the_data),
-        cmocka_unit_test(test_bit_masks_stay_in_buffer),
+        cmocka_unit_test(test_bit_masks_stay_in_buffer), cmocka_unit_test(test_restart_fails),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);
